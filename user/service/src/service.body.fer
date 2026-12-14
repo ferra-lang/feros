@@ -1,0 +1,258 @@
+// ---- /bin/service: service control CLI (Group 2) ----
+// Manual control over the init supervisor (/etc/services/*.svc
+// declarations, auto-start + restart policies already exist):
+//   service list
+//   service status <name>
+//   service start|stop|restart <name>   (root)
+//   service enable|disable <name>       (root; autostart flag,
+//                                        persisted to the .svc
+//                                        file, does not start/
+//                                        stop the service)
+// Kernel side: SYS_SERVICE (49). Op 0 returns a supervisor
+// snapshot; control ops are deferred to init. This is not a
+// systemd clone: no units, dependencies, sockets or journal.
+
+fn svc_rec(buf: usize, i: usize) -> usize {
+    buf + 64 + i * 224
+}
+
+fn svc_word(buf: usize, i: usize, w: usize) -> usize {
+    read_u64(svc_rec(buf, i) + w * 8) as usize
+}
+
+fn svc_state_name(state: usize, want: usize) -> &str {
+    if state == 1 {
+        "running"
+    } else if state == 3 {
+        "restart-pending"
+    } else if state == 0 {
+        if want != 0 { "starting" } else { "idle" }
+    } else {
+        "stopped"
+    }
+}
+
+fn svc_policy_name(policy: usize) -> &str {
+    if policy == 1 {
+        "always"
+    } else if policy == 0 {
+        "never"
+    } else {
+        "on-failure"
+    }
+}
+
+// Snapshot into buf (1856 bytes); returns service count or <0.
+fn svc_snapshot(buf: usize) -> i64 {
+    let mut tries: usize = 0;
+    loop {
+        let r = sys_call(SYS_SERVICE, 0, buf, 1856);
+        if r != -11 || tries > 100 {
+            return r;
+        }
+        tries += 1;
+        sleep_ms(20);
+    }
+}
+
+fn svc_print_one(buf: usize, i: usize, ticks_now: usize) {
+    let rec = svc_rec(buf, i);
+    print_buf(rec + 80, buf_len(rec + 80));
+    print_str(" ");
+    print_str(svc_state_name(svc_word(buf, i, 0), svc_word(buf, i, 2)));
+    print_str(" enabled=");
+    print_str(if svc_word(buf, i, 1) != 0 { "true" } else { "false" });
+    print_str(" task=");
+    print_num(svc_word(buf, i, 3));
+    print_str(" uid=");
+    print_num(svc_word(buf, i, 4));
+    print_str(" restarts=");
+    print_num(svc_word(buf, i, 6));
+    print_str(" restart=");
+    print_str(svc_policy_name(svc_word(buf, i, 7)));
+    print_str(" user=");
+    print_buf(rec + 176, buf_len(rec + 176));
+    print_str(" command=");
+    print_buf(rec + 112, buf_len(rec + 112));
+    if svc_word(buf, i, 0) == 1 {
+        print_str(" uptime=");
+        let start = svc_word(buf, i, 8);
+        print_num(if ticks_now >= start {
+            (ticks_now - start) / 100
+        } else {
+            0
+        });
+        print_str("s");
+    }
+    print_str(" last_exit=");
+    print_num(svc_word(buf, i, 9));
+    print_str("\r\n");
+}
+
+fn svc_find_in(buf: usize, count: usize, name: usize) -> i64 {
+    let nlen = buf_len(name);
+    let mut i: usize = 0;
+    while i < count {
+        let rec = svc_rec(buf, i);
+        if buf_len(rec + 80) == nlen {
+            let mut same = true;
+            let mut q: usize = 0;
+            while q < nlen {
+                if peek(rec + 80, q) != peek(name, q) {
+                    same = false;
+                }
+                q += 1;
+            }
+            if same {
+                return i as i64;
+            }
+        }
+        i += 1;
+    }
+    let neg: i64 = -1;
+    neg
+}
+
+fn run() {
+    if argc() < 2 {
+        print_str("usage: service list|status|start|stop|restart|enable|disable [name]\r\n");
+        exit(1);
+    }
+    let cmd = argv_ptr(1);
+    let clen = buf_len(cmd);
+    let buf = scratch();
+    if buf_eq_str(cmd, clen, "list") {
+        let n = svc_snapshot(buf);
+        if n < 0 {
+            print_str("service: snapshot failed\r\n");
+            exit(1);
+        }
+        let ticks_now = read_u64(buf + 8) as usize;
+        let mut i: usize = 0;
+        while i < n as usize {
+            svc_print_one(buf, i, ticks_now);
+            i += 1;
+        }
+        if n == 0 {
+            print_str("(no services)\r\n");
+        }
+        exit(0);
+    }
+    if argc() < 3 {
+        print_str("usage: service status|start|stop|restart|enable|disable <name>\r\n");
+        exit(1);
+    }
+    let name = argv_ptr(2);
+    if buf_eq_str(cmd, clen, "status") {
+        let n = svc_snapshot(buf);
+        if n < 0 {
+            print_str("service: snapshot failed\r\n");
+            exit(1);
+        }
+        let idx = svc_find_in(buf, n as usize, name);
+        if idx < 0 {
+            print_str("service: unknown service ");
+            print_buf(name, buf_len(name));
+            print_str("\r\n");
+            exit(1);
+        }
+        svc_print_one(buf, idx as usize, read_u64(buf + 8) as usize);
+        // Exit status mirrors systemctl: 0 running, 3 stopped.
+        exit(if svc_word(buf, idx as usize, 0) == 1 { 0 } else { 3 });
+    }
+    let mut op: usize = 0;
+    if buf_eq_str(cmd, clen, "start") {
+        op = 1;
+    } else if buf_eq_str(cmd, clen, "stop") {
+        op = 2;
+    } else if buf_eq_str(cmd, clen, "restart") {
+        op = 3;
+    } else if buf_eq_str(cmd, clen, "enable") {
+        op = 4;
+    } else if buf_eq_str(cmd, clen, "disable") {
+        op = 5;
+    } else {
+        print_str("service: unknown command\r\n");
+        exit(1);
+    }
+    if my_uid() != 0 {
+        print_str("service: root only\r\n");
+        exit(1);
+    }
+    // Remember the restart counter so `restart` can wait for
+    // the new instance instead of reporting the old one.
+    let mut before_restarts: usize = 0;
+    let bn = svc_snapshot(buf);
+    if bn >= 0 {
+        let bidx = svc_find_in(buf, bn as usize, name);
+        if bidx >= 0 {
+            before_restarts = svc_word(buf, bidx as usize, 6);
+        }
+    }
+    let mut r: i64 = -11;
+    let mut tries: usize = 0;
+    while r == -11 && tries < 100 {
+        r = sys_call(SYS_SERVICE, op, name, 0);
+        if r == -11 {
+            tries += 1;
+            sleep_ms(20);
+        }
+    }
+    if r == -2 {
+        print_str("service: unknown service ");
+        print_buf(name, buf_len(name));
+        print_str("\r\n");
+        exit(1);
+    }
+    if r < 0 {
+        print_str("service: control failed (");
+        print_i64(r);
+        print_str(")\r\n");
+        exit(1);
+    }
+    // Show the resulting state (start/stop/restart settle in
+    // init's next supervision pass; poll briefly).
+    let mut waited: usize = 0;
+    loop {
+        let n = svc_snapshot(buf);
+        if n >= 0 {
+            let idx = svc_find_in(buf, n as usize, name);
+            if idx >= 0 {
+                let state = svc_word(buf, idx as usize, 0);
+                let settled = if op == 3 {
+                    state == 1
+                        && svc_word(buf, idx as usize, 6)
+                            > before_restarts
+                } else if op == 1 {
+                    state == 1
+                } else if op == 2 {
+                    state == 2
+                } else {
+                    true
+                };
+                if settled || waited >= 30000 {
+                    svc_print_one(
+                        buf,
+                        idx as usize,
+                        read_u64(buf + 8) as usize,
+                    );
+                    exit(0);
+                }
+            }
+        }
+        sleep_ms(100);
+        waited += 100;
+    }
+}
+
+fn main() {
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut si: usize = 0;
+    while si < 1024 {
+        scratch_vec.push(0u64);
+        si += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    run();
+}

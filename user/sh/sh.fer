@@ -1,0 +1,1022 @@
+// sh.fer — FerOS user-space shell (Phase C).
+//
+// ---- shared FerOS user-space prelude (Phase C) ----
+// Syscalls: int 128, number in rax, args rdi/rsi/rdx, result rax.
+// Buffers are packed byte buffers addressed by usize (Ferra
+// [u8; N] elements are 8-byte slots, so programs poke/peek).
+
+const SYS_EXIT: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_READ: usize = 2;
+const SYS_SPAWN: usize = 3;
+const SYS_YIELD: usize = 4;
+const SYS_SLEEP: usize = 5;
+const SYS_OPEN: usize = 8;
+const SYS_CLOSE: usize = 9;
+const SYS_MKDIR: usize = 10;
+const SYS_LIST: usize = 11;
+const SYS_EXEC: usize = 12;
+const SYS_WAIT: usize = 13;
+const SYS_TICKS: usize = 21;
+const SYS_GETUID: usize = 22;
+const SYS_SETUID: usize = 23;
+const SYS_CHMOD: usize = 24;
+const SYS_CHOWN: usize = 25;
+const SYS_UNLINK: usize = 26;
+const SYS_AUTH: usize = 27;
+const SYS_SETPASS: usize = 28;
+const SYS_FW_RELOAD: usize = 29;
+const SYS_TIME: usize = 30;
+const SYS_HALT: usize = 31;
+const SYS_EXEC_AS: usize = 32;
+const SYS_STAT: usize = 34;
+const SYS_PIPE: usize = 43; // Phase E
+const SYS_KILL: usize = 44;
+const SYS_STDIO_PIPE: usize = 45; // Desktop UI: stdio_pipe(op, ep)
+const SYS_STATS: usize = 46; // Group 1
+const SYS_RENAME: usize = 47; // Group 1
+const SYS_PTY: usize = 48; // Group 1
+const KEY_UP: usize = 128;
+const KEY_DOWN: usize = 129;
+const KEY_LEFT: usize = 130;
+const KEY_RIGHT: usize = 131;
+const KEY_SHIFT_TAB: usize = 132;
+const KEY_PAGE_UP: usize = 133;
+const KEY_PAGE_DOWN: usize = 134;
+const KEY_HOME: usize = 135;
+const KEY_END: usize = 136;
+const KEY_DELETE: usize = 137; // Phase E
+const KEY_F9: usize = 138;
+const KEY_F10: usize = 139;
+const KEY_CTRL_SPACE: usize = 140;
+
+const OPEN_READ: usize = 0;
+const OPEN_WRITE: usize = 1;
+const OPEN_RDWR: usize = 2;
+const OPEN_CREAT: usize = 64;
+const OPEN_TRUNC: usize = 512;
+const OPEN_APPEND: usize = 1024;
+
+const ARGV_PAGE: usize = 100663296; // 0x6000000
+
+fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    let mut ret: i64 = 0;
+    unsafe {
+        asm!("int 128\nmov {4}, rax", in("rax") nr, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") ret);
+    }
+    ret
+}
+
+fn poke(p: usize, i: usize, v: u8) {
+    unsafe {
+        (p as *mut u8).offset(i as isize).write(v);
+    }
+}
+
+fn peek(p: usize, i: usize) -> u8 {
+    unsafe { (p as *const u8).offset(i as isize).read() }
+}
+
+fn read_u64(p: usize) -> u64 {
+    unsafe { (p as *const u64).read() }
+}
+
+fn write_u64(p: usize, v: u64) {
+    unsafe {
+        (p as *mut u64).write(v);
+    }
+}
+
+// Scratch buffer (8 KiB on main's stack); its address is kept
+// in a spare argv-page slot so prelude helpers can find it.
+// main must call init_scratch() first.
+fn init_scratch(p: usize) {
+    write_u64(ARGV_PAGE + 2048, p as u64);
+}
+
+fn scratch() -> usize {
+    read_u64(ARGV_PAGE + 2048) as usize
+}
+
+fn print_buf(p: usize, len: usize) {
+    let mut done: usize = 0;
+    while done < len {
+        let n = sys_call(SYS_WRITE, 1, p + done, len - done);
+        if n == -11 {
+            // EAGAIN: pipe/log ring full; wait for the reader.
+            sys_call(SYS_SLEEP, 10, 0, 0);
+            continue;
+        }
+        if n <= 0 {
+            break;
+        }
+        done += n as usize;
+    }
+}
+
+fn print_str(s: &str) {
+    let buf = scratch() + 6144;
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        poke(buf, i, s[i] as u8);
+        i += 1;
+    }
+    print_buf(buf, i);
+}
+
+fn print_num(n: usize) {
+    let buf = scratch() + 6400;
+    if n == 0 {
+        poke(buf, 0, 48u8);
+        print_buf(buf, 1);
+        return;
+    }
+    let mut digits: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    let dp: usize = unsafe { (&raw const digits[0]) as usize };
+    let mut len: usize = 0;
+    let mut v = n;
+    while v > 0 {
+        poke(dp, len, (48usize + (v % 10)) as u8);
+        v = v / 10;
+        len += 1;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        poke(buf, i, peek(dp, len - 1 - i));
+        i += 1;
+    }
+    print_buf(buf, len);
+}
+
+fn print_i64(n: i64) {
+    if n < 0 {
+        print_str("-");
+        print_num((0i64 - n) as usize);
+    } else {
+        print_num(n as usize);
+    }
+}
+
+fn buf_len(p: usize) -> usize {
+    let mut n: usize = 0;
+    while peek(p, n) != 0u8 {
+        n += 1;
+    }
+    n
+}
+
+// Copy str into buf at off, NUL-terminate, return new offset.
+fn buf_put_str(p: usize, off: usize, s: &str) -> usize {
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        poke(p, off + i, s[i] as u8);
+        i += 1;
+    }
+    poke(p, off + i, 0u8);
+    off + i
+}
+
+fn buf_put_buf(p: usize, off: usize, src: usize, len: usize) -> usize {
+    let mut i: usize = 0;
+    while i < len {
+        poke(p, off + i, peek(src, i));
+        i += 1;
+    }
+    poke(p, off + i, 0u8);
+    off + i
+}
+
+fn buf_eq_str(p: usize, len: usize, s: &str) -> bool {
+    if len != s.len() as usize {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        if peek(p, i) != s[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_num(p: usize, len: usize) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < len {
+        let b = peek(p, i);
+        if b < 48u8 || b > 57u8 {
+            break;
+        }
+        n = n * 10 + (b - 48u8) as usize;
+        i += 1;
+    }
+    n
+}
+
+fn argc() -> usize {
+    let n = read_u64(ARGV_PAGE) as usize;
+    if n > 16 {
+        return 16;
+    }
+    n
+}
+
+fn argv_ptr(i: usize) -> usize {
+    read_u64(ARGV_PAGE + 8 + i * 8) as usize
+}
+
+// Read a line from the console into buf (NUL-terminated),
+// echoing when `echo` is true. Returns length without newline.
+fn read_line(buf: usize, max: usize, echo_in: bool) -> usize {
+    let echo = echo_in && sys_call(SYS_PTY, 3, 0, 0) < 0;
+    let mut len: usize = 0;
+    loop {
+        let mut ch: [u64; 1] = [0u64];
+        let cp: usize = unsafe { (&raw const ch[0]) as usize };
+        let n = sys_call(SYS_READ, 0, cp, 1);
+        if n == -32 {
+            // EPIPE: stdio pipe closed (Terminal went away).
+            poke(buf, 0, 0u8);
+            return 999999;
+        }
+        if n <= 0 {
+            sys_call(SYS_SLEEP, 10, 0, 0);
+            continue;
+        }
+        let b = peek(cp, 0);
+        if b == 3u8 {
+            print_str("^C\r\n");
+            poke(buf, 0, 0u8);
+            return 999998;
+        }
+        if b == 4u8 && len == 0 {
+            poke(buf, 0, 0u8);
+            return 999999;
+        }
+        if b == 10u8 || b == 13u8 {
+            if echo {
+                print_str("\r\n");
+            }
+            poke(buf, len, 0u8);
+            return len;
+        }
+        if b == 8u8 || b == 127u8 {
+            if len > 0 {
+                len -= 1;
+                while len > 0 && peek(buf, len) >= 128u8 && peek(buf, len) < 192u8 {
+                    len -= 1;
+                }
+                if echo {
+                    let bs = scratch() + 6912; poke(bs, 0, 8u8); poke(bs, 1, 32u8); poke(bs, 2, 8u8); print_buf(bs, 3);
+                }
+            }
+            continue;
+        }
+        if b < 32u8 || b == 127u8 {
+            continue; // control bytes; UTF-8 accepted
+        }
+        if len + 1 < max {
+            poke(buf, len, b);
+            len += 1;
+            if echo {
+                print_buf(cp, 1);
+            }
+        }
+    }
+}
+
+// Open path (packed, NUL-terminated) — returns fd or errno.
+fn open_path(path: usize, flags: usize) -> i64 {
+    // VFS lock contention returns EAGAIN; retry briefly.
+    let mut tries: usize = 0;
+    loop {
+        let r = sys_call(SYS_OPEN, path, flags, 0);
+        if r != -11 || tries > 200 {
+            return r;
+        }
+        tries += 1;
+        sys_call(SYS_SLEEP, 10, 0, 0);
+    }
+}
+
+fn open_str(path: &str, flags: usize) -> i64 {
+    let buf = scratch() + 6656;
+    let _n = buf_put_str(buf, 0, path);
+    open_path(buf, flags)
+}
+
+// Read whole file into buf; returns length or negative errno.
+fn read_file(path: &str, buf: usize, max: usize) -> i64 {
+    let fd = open_str(path, OPEN_READ);
+    if fd < 0 {
+        return fd;
+    }
+    let mut done: usize = 0;
+    loop {
+        if done >= max {
+            break;
+        }
+        let n = sys_call(SYS_READ, fd as usize, buf + done, max - done);
+        if n < 0 {
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+            return n;
+        }
+        if n == 0 {
+            break;
+        }
+        done += n as usize;
+    }
+    let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+    done as i64
+}
+
+// Write whole file (truncate/create). mode applies on create.
+fn write_file(path: &str, buf: usize, len: usize, mode: usize) -> i64 {
+    let pbuf = scratch() + 6656;
+    let _n = buf_put_str(pbuf, 0, path);
+    let fd = sys_call(
+        SYS_OPEN,
+        pbuf,
+        OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC,
+        mode,
+    );
+    if fd < 0 {
+        return fd;
+    }
+    let mut done: usize = 0;
+    while done < len {
+        let n = sys_call(SYS_WRITE, fd as usize, buf + done, len - done);
+        if n <= 0 {
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+            return n;
+        }
+        done += n as usize;
+    }
+    sys_call(SYS_CLOSE, fd as usize, 0, 0)
+}
+
+// Write buffer to a packed path (truncate or append).
+fn write_file_buf(path: usize, buf: usize, len: usize, append: bool) -> i64 {
+    let flags = if append {
+        OPEN_WRITE | OPEN_CREAT | OPEN_APPEND
+    } else {
+        OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC
+    };
+    let mut tries: usize = 0;
+    let mut fd: i64 = -11;
+    while fd == -11 && tries <= 200 {
+        fd = sys_call(SYS_OPEN, path, flags, 420);
+        tries += 1;
+        if fd == -11 {
+            sys_call(SYS_SLEEP, 10, 0, 0);
+        }
+    }
+    if fd < 0 {
+        return fd;
+    }
+    let mut done: usize = 0;
+    while done < len {
+        let n = sys_call(SYS_WRITE, fd as usize, buf + done, len - done);
+        if n <= 0 {
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+            return n;
+        }
+        done += n as usize;
+    }
+    sys_call(SYS_CLOSE, fd as usize, 0, 0)
+}
+
+fn my_uid() -> usize {
+    let r = sys_call(SYS_GETUID, 0, 0, 0);
+    (r as usize) & 4294967295
+}
+
+fn my_gid() -> usize {
+    let r = sys_call(SYS_GETUID, 0, 0, 0);
+    (r as usize) >> 32
+}
+
+fn exit(code: usize) {
+    sys_call(SYS_EXIT, code, 0, 0);
+    loop {
+        sys_call(SYS_SLEEP, 1000, 0, 0);
+    }
+}
+
+// ---- /bin/sh: the user-space shell (Phase C) ----
+// Built-ins: echo, ls, cat, id, whoami, help, exit/logout,
+// halt (root). Anything else execs /bin/<name> (or the path as
+// given when it contains '/') with up to 8 arguments and waits.
+
+fn sh_cat(path: usize) {
+    let fd = open_path(path, OPEN_READ);
+    if fd == -13 {
+        print_str("cat: permission denied\r\n");
+        return;
+    }
+    if fd < 0 {
+        print_str("cat: cannot open "); print_buf(path, buf_len(path)); print_str(" (errno ");
+        print_i64(fd);
+        print_str(")\r\n");
+        return;
+    }
+    let buf = scratch() + 1024;
+    loop {
+        let n = sys_call(SYS_READ, fd as usize, buf, 1024);
+        if n <= 0 {
+            break;
+        }
+        print_buf(buf, n as usize);
+    }
+    let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+}
+
+fn sh_ls(path: usize) {
+    let buf = scratch() + 1024;
+    let n = sys_call(SYS_LIST, path, buf, 1024);
+    if n == -13 {
+        print_str("ls: permission denied\r\n");
+        return;
+    }
+    if n < 0 {
+        print_str("ls: cannot list (errno ");
+        print_i64(n);
+        print_str(")\r\n");
+        return;
+    }
+    print_buf(buf, n as usize);
+}
+
+// Group 1 job control. Job table in scratch+2048: 8 entries
+// of (task, state) u64 pairs; state 1 running, 2 stopped.
+// Command names at scratch+2208, 32 bytes each.
+fn job_add(task: usize, state: usize, name: usize, nlen: usize) -> usize {
+    let tab = scratch() + 2048;
+    let mut i: usize = 0;
+    while i < 8 {
+        if read_u64(tab + i * 16) == 0 {
+            write_u64(tab + i * 16, task as u64);
+            write_u64(tab + i * 16 + 8, state as u64);
+            let dst = scratch() + 2208 + i * 32;
+            let mut j: usize = 0;
+            while j < nlen && j < 31 {
+                poke(dst, j, peek(name, j));
+                j += 1;
+            }
+            poke(dst, j, 0u8);
+            return i + 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn job_find(n: usize) -> usize {
+    // n = 1-based job number, or 0 for the current job:
+    // the most recent stopped job, else the most recent job.
+    let tab = scratch() + 2048;
+    if n >= 1 && n <= 8 {
+        if read_u64(tab + (n - 1) * 16) != 0 {
+            return n;
+        }
+        return 0;
+    }
+    let mut last: usize = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        if read_u64(tab + i * 16) != 0 {
+            last = i + 1;
+            if read_u64(tab + i * 16 + 8) == 2 {
+                // stopped: keep scanning for a later stopped job
+                last = i + 1;
+            }
+        }
+        i += 1;
+    }
+    // Prefer stopped: second pass from the end.
+    let mut j: usize = 8;
+    while j > 0 {
+        j -= 1;
+        if read_u64(tab + j * 16) != 0
+            && read_u64(tab + j * 16 + 8) == 2
+        {
+            return j + 1;
+        }
+    }
+    last
+}
+
+fn job_clear(n: usize) {
+    let tab = scratch() + 2048;
+    write_u64(tab + (n - 1) * 16, 0u64);
+    write_u64(tab + (n - 1) * 16 + 8, 0u64);
+}
+
+// Reap finished background jobs (via SYS_STATS state check,
+// then SYS_WAIT to collect them) before each prompt.
+fn job_reap() {
+    let tab = scratch() + 2048;
+    let mut any = false;
+    let mut i: usize = 0;
+    while i < 8 {
+        if read_u64(tab + i * 16) != 0 {
+            any = true;
+        }
+        i += 1;
+    }
+    if !any {
+        return;
+    }
+    let buf = scratch() + 3072;
+    if sys_call(SYS_STATS, buf, 2112, 0) < 0 {
+        return;
+    }
+    i = 0;
+    while i < 8 {
+        let task = read_u64(tab + i * 16) as usize;
+        if task != 0 && task < 16 {
+            let state = read_u64(buf + 64 + task * 128 + 24) as usize;
+            if state == 2 {
+                let _c = sys_call(SYS_WAIT, task, 0, 0);
+                print_str("[");
+                print_num(i + 1);
+                print_str("] done ");
+                let nm = scratch() + 2208 + i * 32;
+                print_buf(nm, buf_len(nm));
+                print_str("\r\n");
+                job_clear(i + 1);
+            } else if state == 4 {
+                write_u64(tab + i * 16 + 8, 2u64);
+            }
+        }
+        i += 1;
+    }
+}
+
+fn print_octal(n: usize) {
+    // 4-digit octal mode, e.g. 1777 / 0700.
+    let mut shift: usize = 9;
+    loop {
+        let d = (n >> shift) & 7;
+        let buf = scratch() + 6912;
+        poke(buf, 0, (48usize + d) as u8);
+        print_buf(buf, 1);
+        if shift == 0 {
+            break;
+        }
+        shift -= 3;
+    }
+}
+
+fn run() {
+    // No banner for `sh -c` (SSH exec output stays clean).
+    if read_u64(scratch() + 7680) == 0 {
+        print_str("FerOS shell (/bin/sh)\r\n");
+    }
+    let line = scratch();
+    let mut zi: usize = 0;
+    while zi < 8 {
+        job_clear(zi + 1);
+        zi += 1;
+    }
+    loop {
+        // Group 2: `sh -c <cmd>` preset line (SSH exec): run
+        // it once without a prompt, then exit with its code.
+        // scratch+7680: 0 none, 1 pending, 2 done; +7688 code.
+        if read_u64(scratch() + 7680) == 2 {
+            exit(read_u64(scratch() + 7688) as usize);
+        }
+        job_reap();
+        let mut len: usize = 0;
+        if read_u64(scratch() + 7680) == 1 {
+            write_u64(scratch() + 7680, 2u64);
+            len = buf_len(scratch() + 7168);
+            let mut ci: usize = 0;
+            while ci < len {
+                poke(line, ci, peek(scratch() + 7168, ci));
+                ci += 1;
+            }
+            poke(line, len, 0u8);
+        } else {
+            if my_uid() == 0 {
+                print_str("feros# ");
+            } else {
+                print_str("feros$ ");
+            }
+            len = read_line(line, 512, true);
+        }
+        if len == 999998 {
+            continue; // Ctrl-C cancelled the line
+        }
+        if len > 512 {
+            exit(0); // stdio pipe closed (Terminal closed)
+        }
+        if len == 0 {
+            continue;
+        }
+        // Tokenize into up to 16 words (offsets in line; 16 since
+        // Group 2 so kernel-install chunk lists fit).
+        let mut starts: [usize; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut lens: [usize; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut ntok: usize = 0;
+        let mut i: usize = 0;
+        while i < len && ntok < 16 {
+            while i < len && peek(line, i) == 32u8 {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            starts[ntok] = i;
+            while i < len && peek(line, i) != 32u8 {
+                i += 1;
+            }
+            lens[ntok] = i - starts[ntok];
+            poke(line, i, 0u8);
+            i += 1;
+            ntok += 1;
+        }
+        if ntok == 0 {
+            continue;
+        }
+        let cmd = line + starts[0];
+        let clen = lens[0];
+        if buf_eq_str(cmd, clen, "exit") || buf_eq_str(cmd, clen, "logout") {
+            print_str("logout\r\n");
+            exit(0);
+        } else if buf_eq_str(cmd, clen, "halt")
+            || buf_eq_str(cmd, clen, "poweroff")
+            || buf_eq_str(cmd, clen, "reboot")
+        {
+            // SYS_HALT arg: 0 halt, 1 ACPI poweroff, 2 reboot.
+            let mut mode: usize = 0;
+            if buf_eq_str(cmd, clen, "poweroff") {
+                mode = 1;
+            } else if buf_eq_str(cmd, clen, "reboot") {
+                mode = 2;
+            }
+            let r = sys_call(SYS_HALT, mode, 0, 0);
+            if r < 0 {
+                print_str("halt: root only\r\n");
+            } else {
+                print_str("halting\r\n");
+                loop {
+                    sys_call(SYS_SLEEP, 1000, 0, 0);
+                }
+            }
+        } else if buf_eq_str(cmd, clen, "echo") {
+            // echo args... [> file | >> file]
+            let mut redir: usize = 0;
+            let mut append = false;
+            if ntok >= 4 && lens[ntok - 2] == 1
+                && peek(line + starts[ntok - 2], 0) == 62u8
+            {
+                redir = ntok - 2;
+            } else if ntok >= 4 && lens[ntok - 2] == 2
+                && peek(line + starts[ntok - 2], 0) == 62u8
+                && peek(line + starts[ntok - 2], 1) == 62u8
+            {
+                redir = ntok - 2;
+                append = true;
+            }
+            let upto = if redir != 0 { redir } else { ntok };
+            if redir != 0 {
+                let buf = scratch() + 4096;
+                let mut off: usize = 0;
+                let mut t: usize = 1;
+                while t < upto {
+                    if t > 1 {
+                        poke(buf, off, 32u8);
+                        off += 1;
+                    }
+                    off = buf_put_buf(buf, off, line + starts[t], lens[t]);
+                    t += 1;
+                }
+                poke(buf, off, 10u8);
+                off += 1;
+                let r = write_file_buf(
+                    line + starts[ntok - 1],
+                    buf,
+                    off,
+                    append,
+                );
+                if r < 0 {
+                    print_str("echo: cannot write ");
+                    print_buf(line + starts[ntok - 1], lens[ntok - 1]);
+                    print_str("\r\n");
+                }
+            } else {
+                let mut t: usize = 1;
+                while t < ntok {
+                    if t > 1 {
+                        print_str(" ");
+                    }
+                    print_buf(line + starts[t], lens[t]);
+                    t += 1;
+                }
+                print_str("\r\n");
+            }
+        } else if buf_eq_str(cmd, clen, "id") || buf_eq_str(cmd, clen, "whoami") {
+            print_str("uid=");
+            print_num(my_uid());
+            print_str(" gid=");
+            print_num(my_gid());
+            print_str("\r\n");
+        } else if buf_eq_str(cmd, clen, "stty") {
+            // stty size: "rows cols" from the PTY winsize
+            // (Group 2: makes SSH window-change observable).
+            let v = sys_call(SYS_PTY, 3, 0, 0);
+            if v < 0 {
+                print_str("stty: not a tty\r\n");
+                write_u64(scratch() + 7688, 1u64);
+            } else {
+                print_num(((v as usize) >> 16) & 65535);
+                print_str(" ");
+                print_num((v as usize) & 65535);
+                print_str("\r\n");
+            }
+        } else if buf_eq_str(cmd, clen, "kill") {
+            if ntok < 2 {
+                print_str("usage: kill [-sig] <task-id>\r\n");
+            } else {
+                let mut sig: usize = 0;
+                let mut ti: usize = 1;
+                if peek(line + starts[1], 0) == 45u8 && ntok >= 3 {
+                    sig = parse_num(line + starts[1] + 1, lens[1] - 1);
+                    ti = 2;
+                }
+                let target = parse_num(line + starts[ti], lens[ti]);
+                let r = sys_call(SYS_KILL, target, sig, 0);
+                if r < 0 {
+                    print_str("kill: failed ");
+                    print_i64(r);
+                    print_str("\r\n");
+                }
+            }
+        } else if buf_eq_str(cmd, clen, "jobs") {
+            let tab = scratch() + 2048;
+            let mut i: usize = 0;
+            while i < 8 {
+                let task = read_u64(tab + i * 16) as usize;
+                if task != 0 {
+                    print_str("[");
+                    print_num(i + 1);
+                    print_str("] task=");
+                    print_num(task);
+                    if read_u64(tab + i * 16 + 8) == 2 {
+                        print_str(" stopped ");
+                    } else {
+                        print_str(" running ");
+                    }
+                    let nm = scratch() + 2208 + i * 32;
+                    print_buf(nm, buf_len(nm));
+                    print_str("\r\n");
+                }
+                i += 1;
+            }
+        } else if buf_eq_str(cmd, clen, "fg") || buf_eq_str(cmd, clen, "bg") {
+            let want_fg = buf_eq_str(cmd, clen, "fg");
+            let n = if ntok >= 2 {
+                parse_num(line + starts[1], lens[1])
+            } else {
+                0
+            };
+            let job = job_find(n);
+            if job == 0 {
+                print_str("sh: no such job\r\n");
+            } else {
+                let tab = scratch() + 2048;
+                let task = read_u64(tab + (job - 1) * 16) as usize;
+                let _c = sys_call(SYS_KILL, task, 18, 0); // SIGCONT
+                write_u64(tab + (job - 1) * 16 + 8, 1u64);
+                if want_fg {
+                    let _f = sys_call(SYS_PTY, 2, task + 1, 0);
+                    let code = sys_call(SYS_WAIT, task, 0, 0);
+                    let _f2 = sys_call(SYS_PTY, 2, 0, 0);
+                    if code == 1020 {
+                        write_u64(tab + (job - 1) * 16 + 8, 2u64);
+                        print_str("[");
+                        print_num(job);
+                        print_str("] stopped\r\n");
+                    } else {
+                        job_clear(job);
+                    }
+                } else {
+                    print_str("[");
+                    print_num(job);
+                    print_str("] background\r\n");
+                }
+            }
+        } else if buf_eq_str(cmd, clen, "stat") {
+            if ntok < 2 {
+                print_str("usage: stat <path>\r\n");
+            } else {
+                let sb = scratch() + 1024;
+                let r = sys_call(SYS_STAT, line + starts[1], sb, 0);
+                if r < 0 {
+                    print_str("stat: failed ");
+                    print_i64(r);
+                    print_str("\r\n");
+                } else {
+                    print_str("mode=");
+                    print_octal(read_u64(sb + 16) as usize);
+                    print_str(" uid=");
+                    print_num(read_u64(sb) as usize);
+                    print_str(" gid=");
+                    print_num(read_u64(sb + 8) as usize);
+                    print_str(" size=");
+                    print_num(read_u64(sb + 24) as usize);
+                    print_str(" type=");
+                    print_num(read_u64(sb + 32) as usize);
+                    print_str("\r\n");
+                }
+            }
+        } else if buf_eq_str(cmd, clen, "mv") {
+            if ntok < 3 {
+                print_str("usage: mv <old> <new>\r\n");
+            } else {
+                let r = sys_call(SYS_RENAME, line + starts[1], line + starts[2], 0);
+                if r < 0 {
+                    print_str("mv: failed ");
+                    print_i64(r);
+                    print_str("\r\n");
+                }
+            }
+        } else if buf_eq_str(cmd, clen, "rm") {
+            if ntok < 2 {
+                print_str("usage: rm <path>\r\n");
+            } else {
+                let r = sys_call(SYS_UNLINK, line + starts[1], 0, 0);
+                if r < 0 {
+                    print_str("rm: failed ");
+                    print_i64(r);
+                    print_str("\r\n");
+                }
+            }
+        } else if buf_eq_str(cmd, clen, "mkdir") {
+            if ntok < 2 {
+                print_str("usage: mkdir <path>\r\n");
+            } else {
+                let r = sys_call(SYS_MKDIR, line + starts[1], 0, 0);
+                if r < 0 {
+                    print_str("mkdir: failed ");
+                    print_i64(r);
+                    print_str("\r\n");
+                }
+            }
+        } else if buf_eq_str(cmd, clen, "help") {
+            print_str("builtins: echo ls cat id whoami kill jobs fg bg stat mv rm mkdir stty help exit logout halt poweroff reboot\r\n");
+            print_str("cmd & runs in background; Ctrl-C interrupts, Ctrl-Z stops\r\n");
+            print_str("other names run /bin/<name>\r\n");
+        } else if buf_eq_str(cmd, clen, "cat") {
+            if ntok < 2 {
+                print_str("usage: cat <file>\r\n");
+            } else {
+                sh_cat(line + starts[1]);
+            }
+        } else if buf_eq_str(cmd, clen, "ls") {
+            if ntok < 2 {
+                let root = scratch() + 512;
+                let _n = buf_put_str(root, 0, "/");
+                sh_ls(root);
+            } else {
+                sh_ls(line + starts[1]);
+            }
+        } else {
+            // External command: build path + argv pointer array.
+            let path = scratch() + 512;
+            let mut has_slash = false;
+            let mut q: usize = 0;
+            while q < clen {
+                if peek(cmd, q) == 47u8 {
+                    has_slash = true;
+                }
+                q += 1;
+            }
+            let mut poff: usize = 0;
+            if !has_slash {
+                poff = buf_put_str(path, 0, "/bin/");
+            }
+            let _e = buf_put_buf(path, poff, cmd, clen);
+            let argv = scratch() + 768;
+            let mut t: usize = 0;
+            while t < ntok {
+                write_u64(argv + t * 8, (line + starts[t]) as u64);
+                t += 1;
+            }
+            let mut bg = false;
+            let mut argc2 = ntok;
+            if ntok >= 2 && lens[ntok - 1] == 1 && peek(line + starts[ntok - 1], 0) == 38u8 {
+                bg = true;
+                argc2 = ntok - 1;
+            }
+            let id = sys_call(SYS_EXEC, path, argv, argc2);
+            if id < 0 {
+                write_u64(scratch() + 7688, 127u64);
+                print_str("sh: cannot exec ");
+                print_buf(cmd, clen);
+                print_str("\r\n");
+            } else if bg {
+                // Reclaim the console from the background job
+                // (exec hands it to the child; fg=0 takes it
+                // back so the shell can read the next line).
+                let _f = sys_call(SYS_PTY, 2, 0, 0);
+                let job = job_add(id as usize, 1, cmd, clen);
+                print_str("[");
+                print_num(job);
+                print_str("] task=");
+                print_num(id as usize);
+                print_str("\r\n");
+            } else {
+                let _f = sys_call(SYS_PTY, 2, id as usize + 1, 0);
+                let code = sys_call(SYS_WAIT, id as usize, 0, 0);
+                let _f2 = sys_call(SYS_PTY, 2, 0, 0);
+                if code >= 0 && code != 1020 {
+                    write_u64(scratch() + 7688, code as u64);
+                }
+                if code == 1020 {
+                    let job = job_add(id as usize, 2, cmd, clen);
+                    print_str("[");
+                    print_num(job);
+                    print_str("] stopped ");
+                    print_buf(cmd, clen);
+                    print_str("\r\n");
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut buf: [u64; 1024];
+    let bp: usize = unsafe { (&raw const buf[1023]) as usize };
+    init_scratch(bp);
+    // Desktop UI Terminal: sh --stdio-pipe <name> connects to
+    // the desktop's named pipe and redirects stdin/stdout to
+    // it (children inherit). No line discipline: the desktop
+    // sends whole lines, echo comes back through the pipe.
+    if argc() >= 3 {
+        let a1 = argv_ptr(1);
+        let mut alen: usize = 0;
+        while peek(a1, alen) != 0u8 {
+            alen += 1;
+        }
+        if buf_eq_str(a1, alen, "--stdio-pipe") {
+            let ep = sys_call(SYS_PIPE, 1, argv_ptr(2), 0);
+            if ep < 0 {
+                exit(1);
+            }
+            if sys_call(SYS_STDIO_PIPE, 2, ep as usize, 0) < 0 {
+                exit(1);
+            }
+        }
+    }
+    // Group 1 PTY: enable line discipline (echo, Ctrl-C/Z
+    // foreground signalling) on pipe and serial alike.
+    // Group 2: optional cols/rows argv (SSH pty-req size):
+    // sh --stdio-pipe <name> [cols rows]; default 96x32.
+    let mut cols: usize = 96;
+    let mut rows: usize = 32;
+    let mut no_pty = false;
+    if argc() >= 5 {
+        let c = parse_num(argv_ptr(3), 8);
+        let r = parse_num(argv_ptr(4), 8);
+        if c == 0 {
+            // cols=0: no PTY (SSH exec without pty-req; stdin
+            // must not be echoed into the channel).
+            no_pty = true;
+        }
+        if c >= 10 && c <= 500 {
+            cols = c;
+        }
+        if r >= 5 && r <= 200 {
+            rows = r;
+        }
+    }
+    if !no_pty {
+        let _p = sys_call(SYS_PTY, 1, cols | (rows << 16), 0);
+    }
+    // Group 2: `sh [opts] -c <cmd>` (SSH exec request).
+    write_u64(scratch() + 7680, 0u64);
+    write_u64(scratch() + 7688, 0u64);
+    let mut ai: usize = 1;
+    while ai + 1 < argc() {
+        let ap = argv_ptr(ai);
+        if peek(ap, 0) == 45u8 && peek(ap, 1) == 99u8
+            && peek(ap, 2) == 0u8
+        {
+            let src = argv_ptr(ai + 1);
+            let mut ci: usize = 0;
+            while ci < 500 && peek(src, ci) != 0u8 {
+                poke(scratch() + 7168, ci, peek(src, ci));
+                ci += 1;
+            }
+            poke(scratch() + 7168, ci, 0u8);
+            write_u64(scratch() + 7680, 1u64);
+            break;
+        }
+        ai += 1;
+    }
+    run();
+}

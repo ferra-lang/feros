@@ -1,0 +1,2013 @@
+// ---- /bin/mkimage: on-device FerOS image builder ----
+// Self-build subset (docs/SELFBUILD.md): FerOS assembles its
+// own FerFS disk image from an edition declaration, on FerOS
+// itself, in Ferra — no xorriso/grub-mkrescue, no host tools.
+//   mkimage check <decl.toml>
+//   mkimage build <decl.toml> <out.img> [options]
+//   mkimage send  <decl.toml> <ip:port> [options]
+//   options: --sectors N | --packages a,b,c | --name X
+// The declaration is validated against the embedded registry
+// (a copy of tools/packages.py edition names + requires; keep
+// in sync), every declared package must already be installed
+// under /bin on this system (mkimage assembles prebuilt
+// package ELFs, it does not compile — the Ferra compiler does
+// not run on FerOS yet, see docs/SELFBUILD.md), and the image
+// is streamed sector by sector to a file or a TCP peer. The
+// FerFS layout mirrors tools/mkferfs.py byte for byte in
+// structure (superblock, inode table, bitmap, direct +
+// indirect + chained-indirect files, directory blocks).
+// The kernel is NOT rebuilt: kernel modules / httpd_autostart
+// in the declaration only take effect with a kernel built for
+// them on the host; mkimage warns when they differ from the
+// running system's /etc/edition manifest. The image must be
+// booted at exactly its sector count (the superblock total
+// must match the disk capacity) — use --sectors to pad to a
+// target disk size (16384 for the usual 8 MiB disk; that only
+// fits via `send`, a FerFS file holds at most 2297 sectors).
+
+// Workspace offsets (scratch() base; prelude uses 0..8192).
+const W_DECL: usize = 8192; // declaration text, 16 KiB
+const W_MODS: usize = 24576; // 16 slots x 32
+const W_PKGS: usize = 25088; // 40 slots x 32
+const W_NAME: usize = 26368; // edition name, 64
+const W_DESC: usize = 26432; // description, 192
+const W_ENT: usize = 32768; // 96 entries x 256
+const W_SEG: usize = 57344; // 320 segments x 32
+const W_MANI: usize = 67584; // /etc/edition text, 4096
+const W_DGEN: usize = 71680; // generated declaration, 4096
+const W_FW: usize = 75776; // firewall text, 512
+const W_BOOTCONF: usize = 76288; // 128
+const W_SEC: usize = 76544; // sector buffer, 512
+const W_COPY: usize = 77056; // copy buffer, 8192
+const W_PATH: usize = 85248; // path buffer, 512
+const W_HDR: usize = 86016; // header words
+const W_TMP: usize = 86528; // misc, 4096
+const W_OUT: usize = 94208; // sink buffer, 32768
+
+const H_MOD_N: usize = 0;
+const H_PKG_N: usize = 8;
+const H_AUTOSTART: usize = 16;
+const H_ENT_N: usize = 24;
+const H_NEXT_BLK: usize = 32;
+const H_TOTAL: usize = 40;
+const H_DECL_LEN: usize = 48;
+const H_SINK_FD: usize = 56;
+const H_SINK_KIND: usize = 64; // 0 file, 1 socket
+const H_SECTORS_OPT: usize = 72;
+const H_NAME_LEN: usize = 80;
+const H_DESC_LEN: usize = 88;
+const H_MANI_LEN: usize = 96;
+const H_DGEN_LEN: usize = 104;
+const H_FW_LEN: usize = 112;
+const H_SEG_N: usize = 120;
+const H_CURSOR: usize = 128;
+const H_OUT_LEN: usize = 136;
+
+// Entry fields (u64 words from +128; path +0..64, src +64..128).
+const E_KIND: usize = 128; // 1 file, 2 dir
+const E_UID: usize = 136;
+const E_GID: usize = 144;
+const E_MODE: usize = 152;
+const E_SIZE: usize = 160;
+const E_INO: usize = 168;
+const E_FIRST: usize = 176;
+const E_NBLK: usize = 184;
+const E_SRC_KIND: usize = 192; // 0 copy file, 1 embedded id, 2 buffer
+const E_SRC_PTR: usize = 200;
+const E_SRC_LEN: usize = 208;
+const E_DONE: usize = 216; // ino/block assigned flag
+const E_DEPTH: usize = 224;
+
+fn hdr(off: usize) -> usize {
+    read_u64(scratch() + W_HDR + off) as usize
+}
+
+fn hdr_set(off: usize, v: usize) {
+    write_u64(scratch() + W_HDR + off, v as u64);
+}
+
+fn ent(i: usize) -> usize {
+    scratch() + W_ENT + i * 256
+}
+
+fn ew(i: usize, off: usize) -> usize {
+    read_u64(ent(i) + off) as usize
+}
+
+fn ew_set(i: usize, off: usize, v: usize) {
+    write_u64(ent(i) + off, v as u64);
+}
+
+fn err(msg: &str) {
+    print_str("mkimage: error: ");
+    print_str(msg);
+    print_str("\r\n");
+}
+
+fn err_name(msg: &str, p: usize, len: usize) {
+    print_str("mkimage: error: ");
+    print_str(msg);
+    print_buf(p, len);
+    print_str("\r\n");
+}
+
+// ---- embedded registry (sync with tools/packages.py) ----
+// "name" or "name>req,req", entries separated by ';'.
+fn module_table() -> &str {
+    "serial;timer;keyboard;virtio-blk;ferfs>virtio-blk;vfs>ferfs;virtio-net;networking>virtio-net;virtio-gpu"
+}
+
+fn package_table() -> &str {
+    "shell;hello;args;nettest>networking;dnstest>networking;netlisten>networking;httpd>networking;top;burn;service;crashy;sh;login>sh;useradd;passwd;setup>login,sh;ferra-pkg;fw>networking;cron;dhcp>networking;resolve>networking;v6test>networking;httpsd>networking;sshd>networking;fail2ban>networking;acme>networking;cryptotest;guitest>virtio-gpu;display-server>virtio-gpu;desktop>display-server;gui-apps>display-server;mkimage"
+}
+
+fn slice_eq(p: usize, len: usize, s: &str, start: usize, slen: usize) -> bool {
+    if len != slen {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        if peek(p, i) != s[start + i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Find `name` in a registry table; returns the offset just
+// past the name (at '>' or ';' or end), or 999999.
+fn table_find(table: &str, p: usize, len: usize) -> usize {
+    let tlen = table.len() as usize;
+    let mut i: usize = 0;
+    while i < tlen {
+        let start = i;
+        while i < tlen && table[i] as u8 != 62u8 && table[i] as u8 != 59u8 {
+            i += 1;
+        }
+        if slice_eq(p, len, table, start, i - start) {
+            return i;
+        }
+        while i < tlen && table[i] as u8 != 59u8 {
+            i += 1;
+        }
+        i += 1; // skip ';'
+    }
+    999999
+}
+
+fn list_base(which: usize) -> usize {
+    if which == 0 {
+        scratch() + W_MODS
+    } else {
+        scratch() + W_PKGS
+    }
+}
+
+fn list_count(which: usize) -> usize {
+    if which == 0 {
+        hdr(H_MOD_N)
+    } else {
+        hdr(H_PKG_N)
+    }
+}
+
+fn list_contains(which: usize, p: usize, len: usize) -> bool {
+    let base = list_base(which);
+    let n = list_count(which);
+    let mut i: usize = 0;
+    while i < n {
+        let slot = base + i * 32;
+        if buf_len(slot) == len {
+            let mut j: usize = 0;
+            let mut same = true;
+            while j < len {
+                if peek(slot, j) != peek(p, j) {
+                    same = false;
+                }
+                j += 1;
+            }
+            if same {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn declared_contains(p: usize, len: usize) -> bool {
+    list_contains(0, p, len) || list_contains(1, p, len)
+}
+
+fn list_add(which: usize, p: usize, len: usize) -> bool {
+    let cap: usize = if which == 0 { 16 } else { 40 };
+    let n = list_count(which);
+    if n >= cap || len == 0 || len > 31 {
+        return false;
+    }
+    let slot = list_base(which) + n * 32;
+    let mut j: usize = 0;
+    while j < len {
+        poke(slot, j, peek(p, j));
+        j += 1;
+    }
+    poke(slot, len, 0u8);
+    if which == 0 {
+        hdr_set(H_MOD_N, n + 1);
+    } else {
+        hdr_set(H_PKG_N, n + 1);
+    }
+    true
+}
+
+// Check the requires of one declared name against the
+// declared modules+packages. Prints and returns false on a
+// missing requirement.
+fn check_requires(table: &str, p: usize, len: usize) -> bool {
+    let at = table_find(table, p, len);
+    if at == 999999 {
+        return false;
+    }
+    let tlen = table.len() as usize;
+    if at >= tlen || table[at] as u8 != 62u8 {
+        return true; // no requirements
+    }
+    let mut i = at + 1;
+    while i < tlen && table[i] as u8 != 59u8 {
+        let start = i;
+        while i < tlen && table[i] as u8 != 44u8 && table[i] as u8 != 59u8 {
+            i += 1;
+        }
+        // Requirement name is table[start..i]; copy to W_TMP.
+        let tmp = scratch() + W_TMP;
+        let mut j: usize = 0;
+        while start + j < i {
+            poke(tmp, j, table[start + j] as u8);
+            j += 1;
+        }
+        if !declared_contains(tmp, j) {
+            print_str("mkimage: error: ");
+            print_buf(p, len);
+            print_str(" requires ");
+            print_buf(tmp, j);
+            print_str(", which is not declared\r\n");
+            return false;
+        }
+        if i < tlen && table[i] as u8 == 44u8 {
+            i += 1;
+        }
+    }
+    true
+}
+
+// ---- edition declaration parser ----
+// Small TOML subset: [section], key = "string" / true/false /
+// [ "a", "b" ] spanning lines, # comments. Enough for the
+// editions/*.toml format; anything else is ignored or an
+// error at validation.
+fn is_ident(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+fn parse_decl() -> bool {
+    let buf = scratch() + W_DECL;
+    let len = hdr(H_DECL_LEN);
+    let mut section: usize = 0; // 1 edition 2 kernel 3 packages 4 services
+    let mut pending: usize = 0; // 1 name 2 modules 3 include 4 autostart 5 desc
+    let mut in_list = false;
+    let mut i: usize = 0;
+    while i < len {
+        let b = peek(buf, i);
+        if b == 35u8 {
+            while i < len && peek(buf, i) != 10u8 {
+                i += 1;
+            }
+        } else if b == 34u8 {
+            // Quoted string.
+            let start = i + 1;
+            i = start;
+            while i < len && peek(buf, i) != 34u8 {
+                i += 1;
+            }
+            let slen = i - start;
+            if in_list && pending == 2 {
+                if !list_add(0, buf + start, slen) {
+                    err("too many kernel modules");
+                    return false;
+                }
+            } else if in_list && pending == 3 {
+                if !list_add(1, buf + start, slen) {
+                    err("too many packages");
+                    return false;
+                }
+            } else if pending == 1 {
+                if slen > 63 {
+                    err("edition name too long");
+                    return false;
+                }
+                let dst = scratch() + W_NAME;
+                let mut j: usize = 0;
+                while j < slen {
+                    poke(dst, j, peek(buf, start + j));
+                    j += 1;
+                }
+                poke(dst, slen, 0u8);
+                hdr_set(H_NAME_LEN, slen);
+            } else if pending == 5 {
+                let cap: usize = if slen > 191 { 191 } else { slen };
+                let dst = scratch() + W_DESC;
+                let mut j: usize = 0;
+                while j < cap {
+                    poke(dst, j, peek(buf, start + j));
+                    j += 1;
+                }
+                poke(dst, cap, 0u8);
+                hdr_set(H_DESC_LEN, cap);
+            }
+            if !in_list {
+                pending = 0;
+            }
+            i += 1;
+        } else if b == 91u8 {
+            // '[' — section header or list start. A section
+            // header is [ident] on its own; a list follows a
+            // modules/include key.
+            if pending == 2 || pending == 3 {
+                in_list = true;
+                i += 1;
+            } else {
+                let start = i + 1;
+                i = start;
+                while i < len && peek(buf, i) != 93u8 {
+                    i += 1;
+                }
+                let slen = i - start;
+                if buf_eq_str(buf + start, slen, "edition") {
+                    section = 1;
+                } else if buf_eq_str(buf + start, slen, "kernel") {
+                    section = 2;
+                } else if buf_eq_str(buf + start, slen, "packages") {
+                    section = 3;
+                } else if buf_eq_str(buf + start, slen, "services") {
+                    section = 4;
+                } else {
+                    err_name("unknown section ", buf + start, slen);
+                    return false;
+                }
+                i += 1;
+            }
+        } else if b == 93u8 {
+            in_list = false;
+            pending = 0;
+            i += 1;
+        } else if is_ident(b) {
+            let start = i;
+            while i < len && is_ident(peek(buf, i)) {
+                i += 1;
+            }
+            let slen = i - start;
+            if pending == 4 {
+                hdr_set(H_AUTOSTART, if buf_eq_str(buf + start, slen, "true") { 1 } else { 0 });
+                pending = 0;
+            } else if section == 1 && buf_eq_str(buf + start, slen, "name") {
+                pending = 1;
+            } else if section == 1 && buf_eq_str(buf + start, slen, "description") {
+                pending = 5;
+            } else if section == 2 && buf_eq_str(buf + start, slen, "modules") {
+                pending = 2;
+            } else if section == 3 && buf_eq_str(buf + start, slen, "include") {
+                pending = 3;
+            } else if section == 4 && buf_eq_str(buf + start, slen, "httpd_autostart") {
+                pending = 4;
+            } else {
+                pending = 0;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+fn valid_name(p: usize, len: usize) -> bool {
+    if len == 0 || len > 63 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        let b = peek(p, i);
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8;
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Validate the parsed declaration: names known, no
+// duplicates, required components present, dependencies
+// declared, autostart consistent. Mirrors tools/edition.py.
+fn validate_decl() -> bool {
+    if !valid_name(scratch() + W_NAME, hdr(H_NAME_LEN)) {
+        err("edition name missing or invalid ([a-z0-9-]+)");
+        return false;
+    }
+    let mut which: usize = 0;
+    while which < 2 {
+        let table = if which == 0 { module_table() } else { package_table() };
+        let base = list_base(which);
+        let n = list_count(which);
+        let mut i: usize = 0;
+        while i < n {
+            let slot = base + i * 32;
+            let slen = buf_len(slot);
+            if table_find(table, slot, slen) == 999999 {
+                err_name(if which == 0 { "unknown kernel module " } else { "unknown package " }, slot, slen);
+                return false;
+            }
+            let mut j: usize = 0;
+            while j < i {
+                let other = base + j * 32;
+                if buf_len(other) == slen && list_contains(which, slot, slen) {
+                    // list_contains finds itself; compare directly.
+                    let mut k: usize = 0;
+                    let mut same = true;
+                    while k < slen {
+                        if peek(other, k) != peek(slot, k) {
+                            same = false;
+                        }
+                        k += 1;
+                    }
+                    if same {
+                        err_name("duplicate ", slot, slen);
+                        return false;
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        which += 1;
+    }
+    // Required components (tools/packages.py status=required).
+    let req_mods = "serial,timer,keyboard,virtio-blk,ferfs,vfs";
+    let mut i: usize = 0;
+    let rlen = req_mods.len() as usize;
+    while i < rlen {
+        let start = i;
+        while i < rlen && req_mods[i] as u8 != 44u8 {
+            i += 1;
+        }
+        let tmp = scratch() + W_TMP;
+        let mut j: usize = 0;
+        while start + j < i {
+            poke(tmp, j, req_mods[start + j] as u8);
+            j += 1;
+        }
+        if !list_contains(0, tmp, j) {
+            err_name("required kernel module not declared: ", tmp, j);
+            return false;
+        }
+        i += 1;
+    }
+    let shell_tmp = scratch() + W_TMP;
+    let _n = buf_put_str(shell_tmp, 0, "shell");
+    if !list_contains(1, shell_tmp, 5) {
+        err("required package not declared: shell");
+        return false;
+    }
+    // Dependencies.
+    which = 0;
+    while which < 2 {
+        let table = if which == 0 { module_table() } else { package_table() };
+        let base = list_base(which);
+        let n = list_count(which);
+        let mut k: usize = 0;
+        while k < n {
+            let slot = base + k * 32;
+            if !check_requires(table, slot, buf_len(slot)) {
+                return false;
+            }
+            k += 1;
+        }
+        which += 1;
+    }
+    if hdr(H_AUTOSTART) != 0 {
+        let tmp = scratch() + W_TMP;
+        let _a = buf_put_str(tmp, 0, "httpd");
+        let has_httpd = list_contains(1, tmp, 5);
+        let _b = buf_put_str(tmp, 0, "networking");
+        if !has_httpd || !list_contains(0, tmp, 10) {
+            err("httpd_autostart=true requires httpd + networking");
+            return false;
+        }
+    }
+    true
+}
+
+fn pkg_declared(name: &str) -> bool {
+    let tmp = scratch() + W_TMP + 512;
+    let n = buf_put_str(tmp, 0, name);
+    list_contains(1, tmp, n)
+}
+
+// Warn when the declaration's kernel side differs from the
+// running system: mkimage cannot rebuild the kernel, so the
+// image must be booted with a kernel built for the declared
+// modules/autostart (host scripts/build.sh).
+fn warn_kernel_mismatch() {
+    let buf = scratch() + W_TMP + 1024;
+    let n = read_file("/etc/edition", buf, 2048);
+    if n <= 0 {
+        return;
+    }
+    let len = n as usize;
+    // Find "kernel modules: " and compare each listed module
+    // with the declaration, both ways via counts + membership.
+    let needle = "kernel modules: ";
+    let mut at: usize = 999999;
+    let mut i: usize = 0;
+    while i + 16 <= len {
+        if buf_eq_str(buf + i, 16, needle) {
+            at = i + 16;
+            i = len;
+        } else {
+            i += 1;
+        }
+    }
+    if at == 999999 {
+        return;
+    }
+    let mut listed: usize = 0;
+    let mut mismatch = false;
+    i = at;
+    while i < len && peek(buf, i) != 10u8 {
+        while i < len && peek(buf, i) == 32u8 {
+            i += 1;
+        }
+        let start = i;
+        while i < len && peek(buf, i) != 32u8 && peek(buf, i) != 10u8 && peek(buf, i) != 13u8 {
+            i += 1;
+        }
+        if i > start {
+            listed += 1;
+            if !list_contains(0, buf + start, i - start) {
+                mismatch = true;
+            }
+        }
+    }
+    if listed != hdr(H_MOD_N) {
+        mismatch = true;
+    }
+    if mismatch {
+        print_str("mkimage: warning: declared kernel modules differ from the running kernel;\r\n");
+        print_str("mkimage: warning: boot this image with a kernel built for the declaration\r\n");
+        print_str("mkimage: warning: (host ./scripts/build.sh); mkimage does not rebuild the kernel\r\n");
+    }
+}
+
+// ---- embedded default files (mirror tools/mkferfs.py) ----
+fn embedded(id: usize) -> &str {
+    if id == 0 {
+        "root:x:0:0:/root:/bin/sh\nwww:x:80:80:/www:/bin/sh\n"
+    } else if id == 1 {
+        "root:!:0:0\nwww:!:0:0\n"
+    } else if id == 2 {
+        "# Argon2id parameters for new password hashes\n# m_kib 8..32768, t 1..10, p 1..4, m*t <= 131072\nm_kib=8192\nt=2\np=1\n"
+    } else if id == 3 {
+        "# minute hour dom month dow user command\n"
+    } else if id == 4 {
+        "nameserver 10.0.2.3\n"
+    } else if id == 5 {
+        "ip 10.0.2.15\nmask 255.255.255.0\ngw 10.0.2.2\ndns 10.0.2.3\nlease 0\n"
+    } else if id == 6 {
+        "This file lives on the FerOS disk.\n"
+    } else if id == 7 {
+        "name=httpd\ncommand=/bin/httpd\nrestart=always\nlog=/var/log/httpd.log\nuser=www\nconsole=tee\n"
+    } else if id == 8 {
+        "name=cron\ncommand=/bin/cron\nrestart=always\nlog=/var/log/cron.log\nuser=root\n"
+    } else if id == 9 {
+        "name=dhcp\ncommand=/bin/dhcp daemon\nrestart=always\nlog=/var/log/dhcp.log\nuser=root\nconsole=tee\nenabled=false\n"
+    } else if id == 10 {
+        "name=httpsd\ncommand=/bin/httpsd\nrestart=always\nlog=/var/log/httpsd.log\nuser=www\nconsole=tee\n"
+    } else if id == 11 {
+        "name=sshd\ncommand=/bin/sshd\nrestart=always\nlog=/var/log/sshd.log\nuser=root\nconsole=tee\n"
+    } else if id == 12 {
+        "name=display-server\ncommand=/bin/display-server\nrestart=always\nlog=/var/log/display-server.log\nuser=root\nconsole=tee\n"
+    } else if id == 13 {
+        "name=fail2ban\ncommand=/bin/fail2ban\nrestart=always\nlog=/var/log/fail2ban-svc.log\nuser=root\nconsole=tee\n"
+    } else if id == 14 {
+        "maxretry=3\nfindtime=600\nbantime=600\n"
+    } else if id == 15 {
+        "feros-acme-http01-test\n"
+    } else {
+        ""
+    }
+}
+
+// ---- image tree entries ----
+fn find_entry(p: usize, len: usize) -> usize {
+    let n = hdr(H_ENT_N);
+    let mut i: usize = 0;
+    while i < n {
+        let e = ent(i);
+        if buf_len(e) == len {
+            let mut j: usize = 0;
+            let mut same = true;
+            while j < len {
+                if peek(e, j) != peek(p, j) {
+                    same = false;
+                }
+                j += 1;
+            }
+            if same {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    999999
+}
+
+fn new_entry(p: usize, len: usize) -> usize {
+    let at = find_entry(p, len);
+    if at != 999999 {
+        return at;
+    }
+    let n = hdr(H_ENT_N);
+    if n >= 96 || len > 63 {
+        return 999999;
+    }
+    let e = ent(n);
+    let mut j: usize = 0;
+    while j < 256 {
+        poke(e, j, 0u8);
+        j += 1;
+    }
+    j = 0;
+    while j < len {
+        poke(e, j, peek(p, j));
+        j += 1;
+    }
+    // Depth = number of '/' (root "/" is depth 0 here by the
+    // (depth, path) sort treating it first via ino 0 anyway).
+    let mut depth: usize = 0;
+    j = 0;
+    while j < len {
+        if peek(p, j) == 47u8 {
+            depth += 1;
+        }
+        j += 1;
+    }
+    ew_set(n, E_DEPTH, depth);
+    hdr_set(H_ENT_N, n + 1);
+    n
+}
+
+fn add_dir_str(path: &str, uid: usize, gid: usize, mode: usize) -> bool {
+    let tmp = scratch() + W_PATH;
+    let len = buf_put_str(tmp, 0, path);
+    let i = new_entry(tmp, len);
+    if i == 999999 {
+        err("too many entries or path too long");
+        return false;
+    }
+    if ew(i, E_KIND) == 0 {
+        ew_set(i, E_KIND, 2);
+        ew_set(i, E_UID, uid);
+        ew_set(i, E_GID, gid);
+        ew_set(i, E_MODE, mode);
+    }
+    true
+}
+
+// Create parent directories of `path` (packed, len) with
+// default root 0755 unless they already exist.
+fn ensure_parents(p: usize, len: usize) -> bool {
+    let mut i: usize = 1;
+    while i < len {
+        if peek(p, i) == 47u8 {
+            let at = new_entry(p, i);
+            if at == 999999 {
+                return false;
+            }
+            if ew(at, E_KIND) == 0 {
+                ew_set(at, E_KIND, 2);
+                ew_set(at, E_MODE, 493); // 0755
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn add_file_common(i: usize, uid: usize, gid: usize, mode: usize, size: usize) {
+    ew_set(i, E_KIND, 1);
+    ew_set(i, E_UID, uid);
+    ew_set(i, E_GID, gid);
+    ew_set(i, E_MODE, mode);
+    ew_set(i, E_SIZE, size);
+}
+
+fn add_file_embedded(path: &str, id: usize, uid: usize, gid: usize, mode: usize) -> bool {
+    let tmp = scratch() + W_PATH;
+    let len = buf_put_str(tmp, 0, path);
+    if !ensure_parents(tmp, len) {
+        return false;
+    }
+    let i = new_entry(tmp, len);
+    if i == 999999 {
+        err("too many entries or path too long");
+        return false;
+    }
+    add_file_common(i, uid, gid, mode, embedded(id).len() as usize);
+    ew_set(i, E_SRC_KIND, 1);
+    ew_set(i, E_SRC_PTR, id);
+    true
+}
+
+fn add_file_buf(path: &str, ptr: usize, len: usize, uid: usize, gid: usize, mode: usize) -> bool {
+    let tmp = scratch() + W_PATH;
+    let plen = buf_put_str(tmp, 0, path);
+    if !ensure_parents(tmp, plen) {
+        return false;
+    }
+    let i = new_entry(tmp, plen);
+    if i == 999999 {
+        err("too many entries or path too long");
+        return false;
+    }
+    add_file_common(i, uid, gid, mode, len);
+    ew_set(i, E_SRC_KIND, 2);
+    ew_set(i, E_SRC_PTR, ptr);
+    ew_set(i, E_SRC_LEN, len);
+    true
+}
+
+// Copy a file from the running system (same path, or srcpath
+// when given as a packed buffer). Size comes from SYS_STAT.
+fn stat_size(p: usize) -> i64 {
+    let sb = scratch() + W_TMP + 3072;
+    if sys_call(SYS_STAT, p, sb, 0) < 0 {
+        return -1;
+    }
+    read_u64(sb + 24) as i64
+}
+
+fn add_file_copy(path: &str, uid: usize, gid: usize, mode: usize) -> bool {
+    let tmp = scratch() + W_PATH;
+    let len = buf_put_str(tmp, 0, path);
+    if !ensure_parents(tmp, len) {
+        return false;
+    }
+    let size = stat_size(tmp);
+    if size < 0 {
+        err_name("missing on this system: ", tmp, len);
+        return false;
+    }
+    let i = new_entry(tmp, len);
+    if i == 999999 {
+        err("too many entries or path too long");
+        return false;
+    }
+    let e = ent(i);
+    let mut j: usize = 0;
+    while j < len {
+        poke(e + 64, j, peek(tmp, j));
+        j += 1;
+    }
+    poke(e + 64, len, 0u8);
+    add_file_common(i, uid, gid, mode, size as usize);
+    ew_set(i, E_SRC_KIND, 0);
+    true
+}
+
+// Append text to a generated buffer; returns new length.
+fn gen_put(buf: usize, len: usize, s: &str) -> usize {
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        poke(buf, len + i, s[i] as u8);
+        i += 1;
+    }
+    len + i
+}
+
+fn gen_put_buf(buf: usize, len: usize, p: usize, plen: usize) -> usize {
+    let mut i: usize = 0;
+    while i < plen {
+        poke(buf, len + i, peek(p, i));
+        i += 1;
+    }
+    len + plen
+}
+
+fn gen_list(buf: usize, len: usize, which: usize, sep: &str) -> usize {
+    let base = list_base(which);
+    let n = list_count(which);
+    let mut out = len;
+    let mut i: usize = 0;
+    while i < n {
+        if i > 0 {
+            out = gen_put(buf, out, sep);
+        }
+        let slot = base + i * 32;
+        out = gen_put_buf(buf, out, slot, buf_len(slot));
+        i += 1;
+    }
+    out
+}
+
+fn gen_num(buf: usize, len: usize, v: usize) -> usize {
+    if v == 0 {
+        poke(buf, len, 48u8);
+        return len + 1;
+    }
+    let tmp = scratch() + W_TMP + 3800;
+    let mut n: usize = 0;
+    let mut x = v;
+    while x > 0 {
+        poke(tmp, n, (48usize + x % 10) as u8);
+        x /= 10;
+        n += 1;
+    }
+    let mut out = len;
+    while n > 0 {
+        n -= 1;
+        poke(buf, out, peek(tmp, n));
+        out += 1;
+    }
+    out
+}
+
+// Generate /etc/edition (manifest) and the canonical
+// /etc/edition.toml declaration for the effective edition.
+fn generate_texts() {
+    let mani = scratch() + W_MANI;
+    let mut n: usize = 0;
+    n = gen_put(mani, n, "FerOS edition: ");
+    n = gen_put_buf(mani, n, scratch() + W_NAME, hdr(H_NAME_LEN));
+    n = gen_put(mani, n, "\ndescription: ");
+    n = gen_put_buf(mani, n, scratch() + W_DESC, hdr(H_DESC_LEN));
+    n = gen_put(mani, n, "\nkernel modules: ");
+    n = gen_list(mani, n, 0, " ");
+    n = gen_put(mani, n, "\npackages: ");
+    n = gen_list(mani, n, 1, " ");
+    n = gen_put(mani, n, "\nhttpd_autostart: ");
+    n = gen_put(mani, n, if hdr(H_AUTOSTART) != 0 { "true" } else { "false" });
+    n = gen_put(mani, n, "\nbuilt by: mkimage (on FerOS)\n");
+    hdr_set(H_MANI_LEN, n);
+
+    let dgen = scratch() + W_DGEN;
+    let mut m: usize = 0;
+    m = gen_put(dgen, m, "# FerOS edition declaration (generated by mkimage on FerOS).\n\n[edition]\nname = \"");
+    m = gen_put_buf(dgen, m, scratch() + W_NAME, hdr(H_NAME_LEN));
+    m = gen_put(dgen, m, "\"\ndescription = \"");
+    m = gen_put_buf(dgen, m, scratch() + W_DESC, hdr(H_DESC_LEN));
+    m = gen_put(dgen, m, "\"\n\n[kernel]\nmodules = [\"");
+    m = gen_list(dgen, m, 0, "\", \"");
+    m = gen_put(dgen, m, "\"]\n\n[packages]\ninclude = [\"");
+    m = gen_list(dgen, m, 1, "\", \"");
+    m = gen_put(dgen, m, "\"]\n\n[services]\nhttpd_autostart = ");
+    m = gen_put(dgen, m, if hdr(H_AUTOSTART) != 0 { "true" } else { "false" });
+    m = gen_put(dgen, m, "\n");
+    hdr_set(H_DGEN_LEN, m);
+
+    let fw = scratch() + W_FW;
+    let mut f: usize = 0;
+    f = gen_put(fw, f, "# FerOS firewall: default deny inbound\nallow tcp 80\n");
+    if pkg_declared("httpsd") {
+        f = gen_put(fw, f, "allow tcp 443\n");
+    }
+    if pkg_declared("sshd") {
+        f = gen_put(fw, f, "allow tcp 22\n");
+    }
+    hdr_set(H_FW_LEN, f);
+
+    let bc = scratch() + W_BOOTCONF;
+    let head = "active=a\nbooted=a\ntries=0\n";
+    let mut b: usize = 0;
+    while b < 128 {
+        poke(bc, b, 35u8); // '#'
+        b += 1;
+    }
+    let _x = gen_put(bc, 0, head);
+}
+
+// Build the entry tree for the effective edition. Mirrors
+// tools/mkferfs.py defaults and per-package extras.
+fn build_tree() -> bool {
+    let mut ok = true;
+    ok = ok && add_dir_str("/", 0, 0, 493);
+    ok = ok && add_dir_str("/bin", 0, 0, 493);
+    ok = ok && add_dir_str("/etc", 0, 0, 493);
+    ok = ok && add_dir_str("/etc/services", 0, 0, 493);
+    ok = ok && add_dir_str("/home", 0, 0, 493);
+    ok = ok && add_dir_str("/dev", 0, 0, 493);
+    ok = ok && add_dir_str("/tmp", 0, 0, 1023); // 01777 sticky
+    ok = ok && add_dir_str("/var", 0, 0, 493);
+    ok = ok && add_dir_str("/var/log", 0, 0, 488); // 0750
+    ok = ok && add_dir_str("/var/lib", 0, 0, 493);
+    ok = ok && add_dir_str("/var/lib/ferra-pkg", 0, 0, 493);
+    ok = ok && add_dir_str("/var/lib/ferra-pkg/registry", 0, 0, 493);
+    ok = ok && add_dir_str("/boot", 0, 0, 493);
+    ok = ok && add_dir_str("/root", 0, 0, 448); // 0700
+    if !ok {
+        return false;
+    }
+    // Declared packages from /bin (shell is kernel-embedded).
+    let base = list_base(1);
+    let n = list_count(1);
+    let mut i: usize = 0;
+    while i < n {
+        let slot = base + i * 32;
+        let slen = buf_len(slot);
+        if !buf_eq_str(slot, slen, "shell") {
+            let path = scratch() + W_PATH;
+            let mut plen = buf_put_str(path, 0, "/bin/");
+            let mut j: usize = 0;
+            while j < slen {
+                poke(path, plen + j, peek(slot, j));
+                j += 1;
+            }
+            plen += slen;
+            poke(path, plen, 0u8);
+            // add_file_copy takes &str; use the packed path via
+            // a manual entry instead.
+            if !ensure_parents(path, plen) {
+                return false;
+            }
+            let size = stat_size(path);
+            if size < 0 {
+                err_name("package not installed on this system: /bin/", slot, slen);
+                return false;
+            }
+            if size > 1176064 {
+                err_name("package exceeds the FerFS file cap: ", slot, slen);
+                return false;
+            }
+            let eidx = new_entry(path, plen);
+            if eidx == 999999 {
+                err("too many entries");
+                return false;
+            }
+            let e = ent(eidx);
+            j = 0;
+            while j < plen {
+                poke(e + 64, j, peek(path, j));
+                j += 1;
+            }
+            poke(e + 64, plen, 0u8);
+            add_file_common(eidx, 0, 0, 493, size as usize);
+            ew_set(eidx, E_SRC_KIND, 0);
+        }
+        i += 1;
+    }
+    // Per-package extras.
+    if pkg_declared("httpd") {
+        ok = ok && add_file_copy("/etc/httpd.conf", 0, 0, 420);
+        ok = ok && add_file_embedded("/etc/services/httpd.svc", 7, 0, 0, 420);
+        ok = ok && add_file_copy("/www/index.html", 0, 0, 420);
+        ok = ok && add_file_copy("/www/style.css", 0, 0, 420);
+        ok = ok && add_file_copy("/www/app.js", 0, 0, 420);
+        ok = ok && add_file_copy("/www/data.json", 0, 0, 420);
+        ok = ok && add_file_copy("/www/hello.txt", 0, 0, 420);
+        ok = ok && add_file_copy("/www/logo.png", 0, 0, 420);
+        ok = ok && add_file_copy("/www2/index.html", 0, 0, 420);
+        ok = ok && add_dir_str("/www/.well-known", 80, 80, 493);
+        ok = ok && add_dir_str("/www/.well-known/acme-challenge", 80, 80, 493);
+        ok = ok && add_file_embedded("/www/.well-known/acme-challenge/test-token", 15, 80, 80, 420);
+    }
+    if pkg_declared("cron") {
+        ok = ok && add_file_embedded("/etc/services/cron.svc", 8, 0, 0, 420);
+    }
+    if pkg_declared("dhcp") {
+        ok = ok && add_file_embedded("/etc/services/dhcp.svc", 9, 0, 0, 420);
+    }
+    if pkg_declared("httpsd") {
+        ok = ok && add_file_embedded("/etc/services/httpsd.svc", 10, 0, 0, 420);
+        ok = ok && add_dir_str("/etc/https", 80, 80, 448);
+    }
+    if pkg_declared("sshd") {
+        ok = ok && add_file_embedded("/etc/services/sshd.svc", 11, 0, 0, 420);
+        ok = ok && add_dir_str("/etc/ssh", 0, 0, 448);
+    }
+    if pkg_declared("display-server") {
+        ok = ok && add_file_embedded("/etc/services/display-server.svc", 12, 0, 0, 420);
+    }
+    if pkg_declared("fail2ban") {
+        ok = ok && add_file_embedded("/etc/services/fail2ban.svc", 13, 0, 0, 420);
+        ok = ok && add_file_embedded("/etc/fail2ban.conf", 14, 0, 0, 420);
+    }
+    if pkg_declared("desktop") {
+        ok = ok && add_dir_str("/share", 0, 0, 493);
+        ok = ok && add_dir_str("/share/feros", 0, 0, 493);
+        print_str("mkimage: warning: desktop wallpaper/icon assets are not copied\r\n");
+    }
+    // Edition manifest + declaration, Phase C defaults.
+    ok = ok && add_file_buf("/etc/edition", scratch() + W_MANI, hdr(H_MANI_LEN), 0, 0, 420);
+    ok = ok && add_file_buf("/etc/edition.toml", scratch() + W_DGEN, hdr(H_DGEN_LEN), 0, 0, 420);
+    ok = ok && add_file_embedded("/etc/passwd", 0, 0, 0, 420);
+    ok = ok && add_file_embedded("/etc/shadow", 1, 0, 0, 384); // 0600
+    ok = ok && add_file_embedded("/etc/argon2.conf", 2, 0, 0, 420);
+    ok = ok && add_file_buf("/etc/firewall", scratch() + W_FW, hdr(H_FW_LEN), 0, 0, 420);
+    ok = ok && add_file_embedded("/etc/crontab", 3, 0, 0, 420);
+    ok = ok && add_file_embedded("/etc/resolv.conf", 4, 0, 0, 420);
+    ok = ok && add_file_embedded("/etc/net.conf", 5, 0, 0, 420);
+    ok = ok && add_file_buf("/var/log/auth.log", scratch() + W_FW, 0, 0, 0, 384);
+    ok = ok && add_file_embedded("/home/readme.txt", 6, 0, 0, 420);
+    ok = ok && add_file_buf("/boot/boot.conf", scratch() + W_BOOTCONF, 128, 0, 0, 420);
+    ok
+}
+
+// Path comparison for layout ordering.
+fn path_cmp(a: usize, b: usize) -> i64 {
+    let ea = ent(a);
+    let eb = ent(b);
+    let mut i: usize = 0;
+    loop {
+        let ca = peek(ea, i);
+        let cb = peek(eb, i);
+        if ca != cb {
+            if (ca as usize) < (cb as usize) {
+                return -1;
+            }
+            return 1;
+        }
+        if ca == 0u8 {
+            return 0;
+        }
+        i += 1;
+    }
+}
+
+fn children_count(dir: usize) -> usize {
+    let de = ent(dir);
+    let dlen = buf_len(de);
+    let n = hdr(H_ENT_N);
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        if i != dir {
+            let e = ent(i);
+            let elen = buf_len(e);
+            // Parent = path up to last '/'; root children have
+            // exactly one '/' at position 0.
+            let mut last: usize = 999999;
+            let mut j: usize = 0;
+            while j < elen {
+                if peek(e, j) == 47u8 {
+                    last = j;
+                }
+                j += 1;
+            }
+            let plen: usize = if last == 0 { 1 } else { last };
+            if plen == dlen {
+                let mut k: usize = 0;
+                let mut same = true;
+                while k < dlen {
+                    if peek(e, k) != peek(de, k) {
+                        same = false;
+                    }
+                    k += 1;
+                }
+                if same {
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+// Assign inodes and data blocks, mirroring mkferfs.py: root
+// inode 0, directories by (depth, path), files by path; file
+// data blocks first (contiguous, then indirect/chain blocks),
+// directory blocks after. Sets H_NEXT_BLK.
+fn layout() -> bool {
+    let n = hdr(H_ENT_N);
+    if n > 120 {
+        err("too many files for FerFS (120 inodes)");
+        return false;
+    }
+    let mut next_ino: usize = 1;
+    let mut next_blk: usize = 32;
+    // Root.
+    let mut i: usize = 0;
+    while i < n {
+        if buf_len(ent(i)) == 1 {
+            ew_set(i, E_INO, 0);
+            ew_set(i, E_DONE, 2); // ino done, blocks pending
+        }
+        i += 1;
+    }
+    // Directories (except root) by (depth, path): selection.
+    loop {
+        let mut best: usize = 999999;
+        i = 0;
+        while i < n {
+            if ew(i, E_KIND) == 2 && ew(i, E_DONE) == 0 {
+                if best == 999999
+                    || ew(i, E_DEPTH) < ew(best, E_DEPTH)
+                    || (ew(i, E_DEPTH) == ew(best, E_DEPTH) && path_cmp(i, best) < 0)
+                {
+                    best = i;
+                }
+            }
+            i += 1;
+        }
+        if best == 999999 {
+            break;
+        }
+        ew_set(best, E_INO, next_ino);
+        next_ino += 1;
+        ew_set(best, E_DONE, 2); // ino done, blocks pending
+    }
+    // Files by path: inode + blocks.
+    loop {
+        let mut best: usize = 999999;
+        i = 0;
+        while i < n {
+            if ew(i, E_KIND) == 1 && ew(i, E_DONE) == 0 {
+                if best == 999999 || path_cmp(i, best) < 0 {
+                    best = i;
+                }
+            }
+            i += 1;
+        }
+        if best == 999999 {
+            break;
+        }
+        let size = ew(best, E_SIZE);
+        let nblk = (size + 511) / 512;
+        if nblk > 2297 {
+            err("a file exceeds the FerFS maximum size");
+            return false;
+        }
+        let mut span = nblk;
+        if nblk > 10 {
+            span += 1; // indirect[0]
+        }
+        if nblk > 138 {
+            span += 1; // indirect[1]
+        }
+        if nblk > 265 {
+            span += (nblk - 265 + 126) / 127; // chain blocks
+        }
+        ew_set(best, E_INO, next_ino);
+        next_ino += 1;
+        ew_set(best, E_FIRST, next_blk);
+        ew_set(best, E_NBLK, nblk);
+        ew_set(best, E_DONE, 1);
+        next_blk += span;
+    }
+    // Directory blocks by (depth, path), root included.
+    loop {
+        let mut best: usize = 999999;
+        i = 0;
+        while i < n {
+            if ew(i, E_KIND) == 2 && ew(i, E_DONE) != 1 {
+                if best == 999999
+                    || ew(i, E_DEPTH) < ew(best, E_DEPTH)
+                    || (ew(i, E_DEPTH) == ew(best, E_DEPTH) && path_cmp(i, best) < 0)
+                {
+                    best = i;
+                }
+            }
+            i += 1;
+        }
+        if best == 999999 {
+            break;
+        }
+        let kids = children_count(best);
+        let mut nblk = (kids + 7) / 8;
+        if nblk == 0 {
+            nblk = 1;
+        }
+        if nblk > 10 {
+            err("a directory has too many entries");
+            return false;
+        }
+        ew_set(best, E_FIRST, next_blk);
+        ew_set(best, E_NBLK, nblk);
+        ew_set(best, E_SIZE, nblk * 512);
+        ew_set(best, E_DONE, 1);
+        next_blk += nblk;
+    }
+    hdr_set(H_NEXT_BLK, next_blk);
+    true
+}
+
+// ---- streaming image writer ----
+// Segments (start_sector, sector_count, type, entry):
+// 0 superblock, 1 inode table, 2 bitmap, 3 file data,
+// 4 indirect block (entry + which in count field low bits:
+// use type 4/5/6+chain), 7 directory blocks.
+fn seg_add(start: usize, count: usize, typ: usize, idx: usize) {
+    let n = hdr(H_SEG_N);
+    if n >= 320 {
+        return;
+    }
+    let s = scratch() + W_SEG + n * 32;
+    write_u64(s, start as u64);
+    write_u64(s + 8, count as u64);
+    write_u64(s + 16, typ as u64);
+    write_u64(s + 24, idx as u64);
+    hdr_set(H_SEG_N, n + 1);
+}
+
+fn build_segments() {
+    hdr_set(H_SEG_N, 0);
+    seg_add(0, 1, 0, 0);
+    seg_add(1, 15, 1, 0);
+    seg_add(18, 4, 2, 0);
+    let n = hdr(H_ENT_N);
+    let mut i: usize = 0;
+    while i < n {
+        let first = ew(i, E_FIRST);
+        let nblk = ew(i, E_NBLK);
+        if ew(i, E_KIND) == 1 {
+            if nblk > 0 {
+                seg_add(first, nblk, 3, i);
+            }
+            if nblk > 10 {
+                seg_add(first + nblk, 1, 4, i); // indirect[0]
+            }
+            if nblk > 138 {
+                seg_add(first + nblk + 1, 1, 5, i); // indirect[1]
+            }
+            if nblk > 265 {
+                let chains: usize = (nblk - 265 + 126) / 127;
+                let mut c: usize = 0;
+                while c < chains {
+                    seg_add(first + nblk + 2 + c, 1, 100usize + c, i);
+                    c += 1;
+                }
+            }
+        } else if ew(i, E_KIND) == 2 {
+            seg_add(first, nblk, 7, i);
+        }
+        i += 1;
+    }
+    // Insertion sort by start sector.
+    let total = hdr(H_SEG_N);
+    let mut a: usize = 1;
+    while a < total {
+        let mut b = a;
+        while b > 0 {
+            let s0 = scratch() + W_SEG + (b - 1) * 32;
+            let s1 = scratch() + W_SEG + b * 32;
+            if read_u64(s0) <= read_u64(s1) {
+                b = 0;
+            } else {
+                let mut k: usize = 0;
+                while k < 4 {
+                    let t = read_u64(s0 + k * 8);
+                    write_u64(s0 + k * 8, read_u64(s1 + k * 8));
+                    write_u64(s1 + k * 8, t);
+                    k += 1;
+                }
+                b -= 1;
+            }
+        }
+        a += 1;
+    }
+}
+
+fn sink_flush() -> bool {
+    let len = hdr(H_OUT_LEN);
+    if len == 0 {
+        return true;
+    }
+    hdr_set(H_OUT_LEN, 0);
+    let fd = hdr(H_SINK_FD);
+    let kind = hdr(H_SINK_KIND);
+    let buf = scratch() + W_OUT;
+    if kind == 1 {
+        // TCP send protocol (docs/SELFBUILD.md): SYS_SEND
+        // takes at most 1024 bytes and resends unacked data,
+        // so send paced 1000-byte chunks (see send_chunk).
+        let mut done: usize = 0;
+        while done < len {
+            let mut chunk = len - done;
+            if chunk > 1000 {
+                chunk = 1000;
+            }
+            if !send_chunk(fd, buf + done, chunk) {
+                return false;
+            }
+            done += chunk;
+        }
+        return true;
+    }
+    let mut done: usize = 0;
+    while done < len {
+        let r = sys_call(SYS_WRITE, fd, buf + done, len - done);
+        if r == -11 {
+            sleep_ms(10);
+        } else if r <= 0 {
+            return false;
+        } else {
+            done += r as usize;
+        }
+    }
+    true
+}
+
+// Send one chunk (<=1000 bytes), paced: FerOS TCP keeps a
+// single unacked segment and a send while it is unacked
+// resends it instead of queueing new data, so wait between
+// chunks for the peer's TCP ACK to clear it. (An earlier
+// per-chunk application-ACK version stalled after ~20
+// chunks: the guest stopped seeing ACK bytes.)
+fn send_chunk(fd: usize, p: usize, len: usize) -> bool {
+    let mut tries: usize = 0;
+    while tries < 200 {
+        let r = sys_call(SYS_SEND, fd, p, len);
+        if r == len as i64 {
+            sleep_ms(30);
+            return true;
+        }
+        if r == 0 {
+            err("receiver closed the connection");
+            return false;
+        }
+        tries += 1;
+        sleep_ms(20);
+    }
+    err("send chunk failed (no ACK window)");
+    false
+}
+
+// Buffered sink: sector-sized writes to FerFS are slow
+// (per-write allocation + disk sync), so accumulate 32 KiB.
+fn sink_write(p: usize, len: usize) -> bool {
+    let mut done: usize = 0;
+    while done < len {
+        let cur = hdr(H_OUT_LEN);
+        let room: usize = 32768usize - cur;
+        let mut take = len - done;
+        if take > room {
+            take = room;
+        }
+        let buf = scratch() + W_OUT;
+        let mut j: usize = 0;
+        while j < take {
+            poke(buf, cur + j, peek(p, done + j));
+            j += 1;
+        }
+        hdr_set(H_OUT_LEN, cur + take);
+        done += take;
+        if hdr(H_OUT_LEN) >= 32768 {
+            if !sink_flush() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn zero_sector() {
+    let sec = scratch() + W_SEC;
+    let mut i: usize = 0;
+    while i < 512 {
+        poke(sec, i, 0u8);
+        i += 1;
+    }
+}
+
+fn write_zero_sectors(count: usize) -> bool {
+    zero_sector();
+    let mut i: usize = 0;
+    while i < count {
+        if !sink_write(scratch() + W_SEC, 512) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn put_u32le(p: usize, off: usize, v: usize) {
+    poke(p, off, (v & 255) as u8);
+    poke(p, off + 1, ((v >> 8) & 255) as u8);
+    poke(p, off + 2, ((v >> 16) & 255) as u8);
+    poke(p, off + 3, ((v >> 24) & 255) as u8);
+}
+
+fn put_u64le(p: usize, off: usize, v: usize) {
+    write_u64(p + off, v as u64);
+}
+
+fn write_superblock() -> bool {
+    zero_sector();
+    let sec = scratch() + W_SEC;
+    let magic = "FERFS001";
+    let mut i: usize = 0;
+    while i < 8 {
+        poke(sec, i, magic[i] as u8);
+        i += 1;
+    }
+    put_u64le(sec, 8, hdr(H_TOTAL));
+    put_u64le(sec, 16, 120);
+    put_u64le(sec, 24, 1);
+    put_u64le(sec, 32, 15);
+    put_u64le(sec, 40, 18);
+    put_u64le(sec, 48, 4);
+    put_u64le(sec, 56, 32);
+    put_u64le(sec, 64, 1);
+    put_u64le(sec, 72, 0);
+    sink_write(sec, 512)
+}
+
+fn write_itable() -> bool {
+    let n = hdr(H_ENT_N);
+    let mut s: usize = 0;
+    while s < 15 {
+        zero_sector();
+        let sec = scratch() + W_SEC;
+        let mut slot: usize = 0;
+        while slot < 8 {
+            let ino = s * 8 + slot;
+            // Find the entry with this inode.
+            let mut i: usize = 0;
+            while i < n {
+                if ew(i, E_INO) == ino && ew(i, E_KIND) != 0 {
+                    let off = slot * 64;
+                    poke(sec, off, ew(i, E_KIND) as u8);
+                    poke(sec, off + 1, 3u8); // legacy mode
+                    poke(sec, off + 2, (ew(i, E_UID) & 255) as u8);
+                    poke(sec, off + 3, ((ew(i, E_UID) >> 8) & 255) as u8);
+                    poke(sec, off + 4, (ew(i, E_GID) & 255) as u8);
+                    poke(sec, off + 5, ((ew(i, E_GID) >> 8) & 255) as u8);
+                    poke(sec, off + 6, (ew(i, E_MODE) & 255) as u8);
+                    poke(sec, off + 7, ((ew(i, E_MODE) >> 8) & 255) as u8);
+                    put_u64le(sec, off + 8, ew(i, E_SIZE));
+                    let first = ew(i, E_FIRST);
+                    let nblk = ew(i, E_NBLK);
+                    let mut d: usize = 0;
+                    while d < 10 {
+                        let v: usize = if d < nblk { first + d } else { 0 };
+                        put_u32le(sec, off + 16 + d * 4, v);
+                        d += 1;
+                    }
+                    if ew(i, E_KIND) == 1 && nblk > 10 {
+                        put_u32le(sec, off + 56, first + nblk);
+                    }
+                    if ew(i, E_KIND) == 1 && nblk > 138 {
+                        put_u32le(sec, off + 60, first + nblk + 1);
+                    }
+                    i = n;
+                } else {
+                    i += 1;
+                }
+            }
+            slot += 1;
+        }
+        if !sink_write(sec, 512) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+fn write_bitmap() -> bool {
+    let total = hdr(H_TOTAL);
+    let used = hdr(H_NEXT_BLK);
+    let mut s: usize = 0;
+    while s < 4 {
+        zero_sector();
+        let sec = scratch() + W_SEC;
+        let mut bit: usize = 0;
+        while bit < 4096 {
+            let secno: usize = 32usize + s * 4096 + bit;
+            if secno < used || secno >= total {
+                let at = bit / 8;
+                poke(sec, at, peek(sec, at) | ((1usize << (bit % 8)) as u8));
+            }
+            bit += 1;
+        }
+        if !sink_write(sec, 512) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+// One indirect/chain block for file entry i. which: 0 =
+// indirect[0], 1 = indirect[1], 2+c = chain c.
+fn write_indirect(i: usize, which: usize) -> bool {
+    zero_sector();
+    let sec = scratch() + W_SEC;
+    let first = ew(i, E_FIRST);
+    let nblk = ew(i, E_NBLK);
+    if which == 0 {
+        let mut j: usize = 0;
+        while j < 128 && j + 10 < nblk {
+            put_u32le(sec, j * 4, first + j + 10);
+            j += 1;
+        }
+    } else if which == 1 {
+        let mut j: usize = 0;
+        while j < 127 && j + 138 < nblk {
+            put_u32le(sec, j * 4, first + j + 138);
+            j += 1;
+        }
+        if nblk > 265 {
+            put_u32le(sec, 127usize * 4, first + nblk + 2);
+        }
+    } else {
+        let c = which - 2;
+        let base_blk: usize = 265usize + c * 127;
+        let mut j: usize = 0;
+        while j < 127 && base_blk + j < nblk {
+            put_u32le(sec, j * 4, first + base_blk + j);
+            j += 1;
+        }
+        if base_blk + 127 < nblk {
+            put_u32le(sec, 127usize * 4, first + nblk + 2 + c + 1);
+        }
+    }
+    sink_write(sec, 512)
+}
+
+fn write_file_data(i: usize) -> bool {
+    let size = ew(i, E_SIZE);
+    let nblk = ew(i, E_NBLK);
+    let copy = scratch() + W_COPY;
+    if ew(i, E_SRC_KIND) == 0 {
+        let src = ent(i) + 64;
+        let fd = open_path(src, OPEN_READ);
+        if fd < 0 {
+            err_name("cannot open ", src, buf_len(src));
+            return false;
+        }
+        let mut done: usize = 0;
+        let mut ok = true;
+        while done < nblk * 512 {
+            let chunk: usize = if nblk * 512 - done > 8192 {
+                8192
+            } else {
+                nblk * 512 - done
+            };
+            let want: usize = if done < size {
+                let rem = size - done;
+                if rem > chunk { chunk } else { rem }
+            } else {
+                0
+            };
+            let mut got: usize = 0;
+            while got < want {
+                let r = sys_call(SYS_READ, fd as usize, copy + got, want - got);
+                if r == -11 {
+                    sleep_ms(10);
+                } else if r <= 0 {
+                    ok = false;
+                    got = want;
+                } else {
+                    got += r as usize;
+                }
+            }
+            let mut j = want;
+            while j < chunk {
+                poke(copy, j, 0u8);
+                j += 1;
+            }
+            if ok && !sink_write(copy, chunk) {
+                ok = false;
+            }
+            if !ok {
+                done = nblk * 512;
+            } else {
+                done += chunk;
+            }
+        }
+        let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+        return ok;
+    }
+    // Embedded string or generated buffer.
+    let mut done: usize = 0;
+    while done < nblk * 512 {
+        let chunk: usize = if nblk * 512 - done > 8192 {
+            8192
+        } else {
+            nblk * 512 - done
+        };
+        let mut j: usize = 0;
+        while j < chunk {
+            let at = done + j;
+            let mut b: u8 = 0;
+            if at < size {
+                if ew(i, E_SRC_KIND) == 1 {
+                    b = embedded(ew(i, E_SRC_PTR))[at] as u8;
+                } else {
+                    b = peek(ew(i, E_SRC_PTR), at);
+                }
+            }
+            poke(copy, j, b);
+            j += 1;
+        }
+        if !sink_write(copy, chunk) {
+            return false;
+        }
+        done += chunk;
+    }
+    true
+}
+
+fn write_dir_blocks(dir: usize) -> bool {
+    let de = ent(dir);
+    let dlen = buf_len(de);
+    let nblk = ew(dir, E_NBLK);
+    let n = hdr(H_ENT_N);
+    // Collect children in entry order into W_TMP index slots
+    // (sorted by name for a stable listing).
+    let idx = scratch() + W_TMP + 2048;
+    let mut kids: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        if i != dir {
+            let e = ent(i);
+            let elen = buf_len(e);
+            let mut last: usize = 999999;
+            let mut j: usize = 0;
+            while j < elen {
+                if peek(e, j) == 47u8 {
+                    last = j;
+                }
+                j += 1;
+            }
+            let plen: usize = if last == 0 { 1 } else { last };
+            if plen == dlen {
+                let mut k: usize = 0;
+                let mut same = true;
+                while k < dlen {
+                    if peek(e, k) != peek(de, k) {
+                        same = false;
+                    }
+                    k += 1;
+                }
+                if same && kids < 80 {
+                    write_u64(idx + kids * 8, i as u64);
+                    kids += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    // Insertion sort children by basename.
+    let mut a: usize = 1;
+    while a < kids {
+        let mut b = a;
+        while b > 0 {
+            let x = read_u64(idx + (b - 1) * 8) as usize;
+            let y = read_u64(idx + b * 8) as usize;
+            if path_cmp(x, y) <= 0 {
+                b = 0;
+            } else {
+                write_u64(idx + (b - 1) * 8, y as u64);
+                write_u64(idx + b * 8, x as u64);
+                b -= 1;
+            }
+        }
+        a += 1;
+    }
+    let mut blk: usize = 0;
+    while blk < nblk {
+        zero_sector();
+        let sec = scratch() + W_SEC;
+        let mut slot: usize = 0;
+        while slot < 8 {
+            let k = blk * 8 + slot;
+            if k < kids {
+                let child = read_u64(idx + k * 8) as usize;
+                let e = ent(child);
+                let elen = buf_len(e);
+                let mut last: usize = 0;
+                let mut j: usize = 0;
+                while j < elen {
+                    if peek(e, j) == 47u8 {
+                        last = j;
+                    }
+                    j += 1;
+                }
+                let name_at = last + 1;
+                let name_len = elen - name_at;
+                let off = slot * 64;
+                j = 0;
+                while j < name_len && j < 48 {
+                    poke(sec, off + j, peek(e, name_at + j));
+                    j += 1;
+                }
+                put_u32le(sec, off + 48, ew(child, E_INO));
+                poke(sec, off + 52, ew(child, E_KIND) as u8);
+            }
+            slot += 1;
+        }
+        if !sink_write(sec, 512) {
+            return false;
+        }
+        blk += 1;
+    }
+    true
+}
+
+fn stream_image() -> bool {
+    build_segments();
+    let total = hdr(H_TOTAL);
+    let segs = hdr(H_SEG_N);
+    let mut cursor: usize = 0;
+    let mut s: usize = 0;
+    while s < segs {
+        let seg = scratch() + W_SEG + s * 32;
+        let start = read_u64(seg) as usize;
+        let count = read_u64(seg + 8) as usize;
+        let typ = read_u64(seg + 16) as usize;
+        let idx = read_u64(seg + 24) as usize;
+        if start > cursor {
+            if !write_zero_sectors(start - cursor) {
+                return false;
+            }
+            cursor = start;
+        }
+        let mut ok = true;
+        if typ == 0 {
+            ok = write_superblock();
+        } else if typ == 1 {
+            ok = write_itable();
+        } else if typ == 2 {
+            ok = write_bitmap();
+        } else if typ == 3 {
+            ok = write_file_data(idx);
+        } else if typ == 4 {
+            ok = write_indirect(idx, 0);
+        } else if typ == 5 {
+            ok = write_indirect(idx, 1);
+        } else if typ >= 100 {
+            ok = write_indirect(idx, typ - 100usize + 2usize);
+        } else if typ == 7 {
+            ok = write_dir_blocks(idx);
+        }
+        if !ok {
+            return false;
+        }
+        cursor += count;
+        s += 1;
+    }
+    if cursor < total {
+        if !write_zero_sectors(total - cursor) {
+            return false;
+        }
+    }
+    sink_flush()
+}
+
+fn usage() {
+    print_str("usage: mkimage check <decl.toml>\r\n");
+    print_str("       mkimage build <decl.toml> <out.img> [--sectors N] [--packages a,b,c] [--name X]\r\n");
+    print_str("       mkimage send <decl.toml> <ip:port> [--sectors N] [--packages a,b,c] [--name X]\r\n");
+}
+
+fn run() -> usize {
+    if argc() < 3 {
+        usage();
+        return 2;
+    }
+    let cmd = argv_ptr(1);
+    let cmd_len = buf_len(cmd);
+    let mode: usize = if buf_eq_str(cmd, cmd_len, "check") {
+        0
+    } else if buf_eq_str(cmd, cmd_len, "build") {
+        1
+    } else if buf_eq_str(cmd, cmd_len, "send") {
+        2
+    } else {
+        usage();
+        return 2;
+    };
+    if mode != 0 && argc() < 4 {
+        usage();
+        return 2;
+    }
+    // Load the declaration.
+    let decl_path = argv_ptr(2);
+    let n = read_file_buf(decl_path, scratch() + W_DECL, 16383);
+    if n < 0 {
+        err_name("cannot read declaration ", decl_path, buf_len(decl_path));
+        return 1;
+    }
+    hdr_set(H_DECL_LEN, n as usize);
+    poke(scratch() + W_DECL, n as usize, 0u8);
+    if !parse_decl() {
+        return 1;
+    }
+    // Options.
+    let mut ai: usize = if mode == 0 { 3 } else { 4 };
+    while ai < argc() {
+        let arg = argv_ptr(ai);
+        let alen = buf_len(arg);
+        if buf_eq_str(arg, alen, "--sectors") && ai + 1 < argc() {
+            let v = argv_ptr(ai + 1);
+            hdr_set(H_SECTORS_OPT, parse_num(v, buf_len(v)));
+            ai += 2;
+        } else if buf_eq_str(arg, alen, "--name") && ai + 1 < argc() {
+            let v = argv_ptr(ai + 1);
+            let vlen = buf_len(v);
+            if !valid_name(v, vlen) {
+                err("invalid --name");
+                return 1;
+            }
+            let dst = scratch() + W_NAME;
+            let mut j: usize = 0;
+            while j < vlen {
+                poke(dst, j, peek(v, j));
+                j += 1;
+            }
+            poke(dst, vlen, 0u8);
+            hdr_set(H_NAME_LEN, vlen);
+            ai += 2;
+        } else if buf_eq_str(arg, alen, "--packages") && ai + 1 < argc() {
+            let v = argv_ptr(ai + 1);
+            let vlen = buf_len(v);
+            hdr_set(H_PKG_N, 0);
+            let mut i: usize = 0;
+            while i < vlen {
+                let start = i;
+                while i < vlen && peek(v, i) != 44u8 {
+                    i += 1;
+                }
+                if i > start && !list_add(1, v + start, i - start) {
+                    err("bad --packages list");
+                    return 1;
+                }
+                i += 1;
+            }
+            ai += 2;
+        } else {
+            err_name("unknown option ", arg, alen);
+            return 2;
+        }
+    }
+    if !validate_decl() {
+        return 1;
+    }
+    warn_kernel_mismatch();
+    generate_texts();
+    if !build_tree() {
+        return 1;
+    }
+    if !layout() {
+        return 1;
+    }
+    let used = hdr(H_NEXT_BLK);
+    // Image size: exact-fit plus headroom for runtime writes
+    // (setup, logs), rounded to 64 sectors; --sectors pads to
+    // a target disk. A file on FerFS holds at most 2297
+    // sectors; larger images must go through `send`.
+    let mut total = hdr(H_SECTORS_OPT);
+    if total == 0 {
+        total = used + 128 + used / 8;
+        total = (total + 63) / 64 * 64;
+        if mode == 1 && total > 2297 {
+            total = 2297;
+        }
+    }
+    if total < used {
+        err("--sectors is smaller than the image contents");
+        return 1;
+    }
+    if total > 16384 {
+        err("image exceeds the 16384-sector FerFS volume");
+        return 1;
+    }
+    if mode == 1 && total > 2297 {
+        err("image too large for a FerFS file (2297 sectors); use send");
+        return 1;
+    }
+    hdr_set(H_TOTAL, total);
+    print_str("mkimage: edition ");
+    print_buf(scratch() + W_NAME, hdr(H_NAME_LEN));
+    print_str(" packages=");
+    print_num(hdr(H_PKG_N));
+    print_str(" modules=");
+    print_num(hdr(H_MOD_N));
+    print_str(" entries=");
+    print_num(hdr(H_ENT_N));
+    print_str(" used_sectors=");
+    print_num(used);
+    print_str(" total_sectors=");
+    print_num(total);
+    print_str("\r\n");
+    if mode == 0 {
+        print_str("MKIMAGE CHECK OK\r\n");
+        return 0;
+    }
+    // Open the sink.
+    if mode == 1 {
+        let out = argv_ptr(3);
+        let fd = sys_call(SYS_OPEN, out, OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC, 420);
+        if fd < 0 {
+            err_name("cannot create ", out, buf_len(out));
+            return 1;
+        }
+        hdr_set(H_SINK_FD, fd as usize);
+        hdr_set(H_SINK_KIND, 0);
+    } else {
+        let target = argv_ptr(3);
+        let tlen = buf_len(target);
+        let mut colon: usize = 999999;
+        let mut i: usize = 0;
+        while i < tlen {
+            if peek(target, i) == 58u8 {
+                colon = i;
+            }
+            i += 1;
+        }
+        if colon == 999999 {
+            err("send target must be ip:port");
+            return 2;
+        }
+        let ip = parse_ip(target, colon);
+        let port = parse_num(target + colon + 1, tlen - colon - 1);
+        if ip == 0 || port == 0 || port > 65535 {
+            err("bad send target");
+            return 2;
+        }
+        let s = sys_call(SYS_SOCKET, 2, 1, 0);
+        if s < 0 {
+            err("socket failed (networking module/device?)");
+            return 1;
+        }
+        // Connect is non-blocking: -11 (EAGAIN) while the SYN
+        // is in flight; retry on the same socket.
+        let mut crc: i64 = -11;
+        let mut ctries: usize = 0;
+        while crc == -11 && ctries < 1000 {
+            crc = sys_call(SYS_CONNECT, s as usize, ip, port);
+            if crc == -11 {
+                ctries += 1;
+                sleep_ms(10);
+            }
+        }
+        if crc != 0 {
+            err("connect failed");
+            return 1;
+        }
+        hdr_set(H_SINK_FD, s as usize);
+        // Protocol header: one 1000-byte block naming the
+        // image size, paced like every chunk.
+        let head = scratch() + W_TMP;
+        let mut hn: usize = 0;
+        hn = gen_put(head, hn, "MKIMAGE1 sectors=");
+        hn = gen_num(head, hn, total);
+        hn = gen_put(head, hn, " bytes=");
+        hn = gen_num(head, hn, total * 512);
+        hn = gen_put(head, hn, "\n");
+        while hn < 1000 {
+            poke(head, hn, 0u8);
+            hn += 1;
+        }
+        if !send_chunk(s as usize, head, 1000) {
+            err("could not send the protocol header");
+            return 1;
+        }
+        hdr_set(H_SINK_KIND, 1);
+    }
+    if !stream_image() {
+        err("writing the image failed");
+        return 1;
+    }
+    if mode == 1 {
+        let _c = sys_call(SYS_CLOSE, hdr(H_SINK_FD), 0, 0);
+    } else {
+        let _c = sys_call(SYS_SOCK_CLOSE, hdr(H_SINK_FD), 0, 0);
+    }
+    print_str("MKIMAGE OK edition=");
+    print_buf(scratch() + W_NAME, hdr(H_NAME_LEN));
+    print_str(" sectors=");
+    print_num(total);
+    print_str(" bytes=");
+    print_num(total * 512);
+    print_str("\r\n");
+    0
+}
+
+fn main() {
+    // 128 KiB workspace on the heap (prelude scratch + tables).
+    // Vec<u64> slots are packed 8-byte words; Vec<u8> elements
+    // also occupy 8-byte slots in Ferra, so 131072 of them
+    // would overflow the 1 MiB heap.
+    let mut v: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < 16384 {
+        v.push(0u64);
+        i += 1;
+    }
+    let bp: usize = unsafe { (&raw const v[0]) as usize };
+    init_scratch(bp);
+    exit(run());
+}

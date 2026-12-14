@@ -1,0 +1,750 @@
+// ferra-pkg.crypto.fer — P-256 arithmetic extracted from
+// services/httpsd/src/httpsd.crypto.fer (same code) plus
+// ECDSA verification for signed .ferpkg bundles (Group 2).
+// Generated programs prepend this file (tools/gen-user.py).
+
+fn p256_p_limbs() -> Vec<i64> {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(65535);
+    v.push(65535);
+    v.push(65535);
+    v.push(65535);
+    v.push(65535);
+    v.push(65535);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(1);
+    v.push(0);
+    v.push(65535);
+    v.push(65535);
+    return v;
+}
+
+fn p256_zero() -> Vec<i64> {
+    let mut v: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        v.push(0);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn p256_one() -> Vec<i64> {
+    let mut v = p256_zero();
+    v[0] = 1;
+    return v;
+}
+
+fn p256_from_bytes(b: &[u8]) -> Vec<i64> {
+    let mut l = p256_zero();
+    let mut j = 0;
+    while j < 32 {
+        let bitpos: i64 = 8i64 * (31 - j) as i64;
+        let limb = (bitpos / 16) as i32;
+        let shift = (bitpos % 16) as i64;
+        l[limb] = l[limb] + ((b[j] as i64) << shift);
+        j = j + 1;
+    }
+    return l;
+}
+
+fn p256_to_bytes(l: &Vec<i64>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut j = 0;
+    while j < 32 {
+        let bitpos: i64 = 8i64 * (31 - j) as i64;
+        let limb = (bitpos / 16) as i32;
+        let shift = (bitpos % 16) as i64;
+        let byte = (l[limb] >> shift) & 255;
+        out.push(byte as u8);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn p256_normalize(l: &Vec<i64>) -> Vec<i64> {
+    let mut w: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < 32 {
+        if i < l.len() {
+            w.push(l[i]);
+        } else {
+            w.push(0);
+        }
+        i = i + 1;
+    }
+    // fold high limbs k=31..16 (2^256 = 2^224 - 2^192 - 2^96 + 1)
+    let mut k: i32 = 31;
+    while k >= 16 {
+        let v = w[k];
+        if v != 0 {
+            w[k] = 0;
+            w[k - 2] = w[k - 2] + v;
+            w[k - 4] = w[k - 4] - v;
+            w[k - 10] = w[k - 10] - v;
+            w[k - 16] = w[k - 16] + v;
+        }
+        k = k - 1;
+    }
+    // carry-propagate with floor-mod split, folding limb-15 overflow back
+    let mut round = 0;
+    while round < 6 {
+        let mut changed = false;
+        let mut j = 0;
+        while j < 15 {
+            let v = w[j];
+            let r = ((v % 65536) + 65536) % 65536;
+            let c = (v - r) / 65536;
+            if c != 0 || r != v {
+                changed = true;
+            }
+            w[j] = r;
+            w[j + 1] = w[j + 1] + c;
+            j = j + 1;
+        }
+        let v15 = w[15];
+        let r15 = ((v15 % 65536) + 65536) % 65536;
+        let c15 = (v15 - r15) / 65536;
+        w[15] = r15;
+        if c15 != 0 {
+            changed = true;
+            w[14] = w[14] + c15;
+            w[12] = w[12] - c15;
+            w[6] = w[6] - c15;
+            w[0] = w[0] + c15;
+        }
+        if !changed {
+            break;
+        }
+        round = round + 1;
+    }
+    // conditional subtract p (value < 2p after fold, so at most a few times)
+    let p = p256_p_limbs();
+    let mut out: Vec<i64> = Vec::new();
+    let mut i2 = 0;
+    while i2 < 16 {
+        out.push(w[i2]);
+        i2 = i2 + 1;
+    }
+    let mut tries = 0;
+    while tries < 4 {
+        // is out >= p ?
+        let mut ge = false;
+        let mut gt = false;
+        let mut j2: i32 = 15;
+        while j2 >= 0 {
+            if out[j2] > p[j2] {
+                ge = true;
+                gt = true;
+                break;
+            }
+            if out[j2] < p[j2] {
+                ge = false;
+                break;
+            }
+            j2 = j2 - 1;
+        }
+        if j2 < 0 {
+            ge = true;
+        }
+        if !ge {
+            break;
+        }
+        // out = out - p
+        let mut borrow: i64 = 0;
+        let mut k2 = 0;
+        while k2 < 16 {
+            let d = out[k2] - p[k2] - borrow;
+            if d < 0 {
+                out[k2] = d + 65536;
+                borrow = 1;
+            } else {
+                out[k2] = d;
+                borrow = 0;
+            }
+            k2 = k2 + 1;
+        }
+        tries = tries + 1;
+    }
+    return out;
+}
+
+fn p256_add(a: &Vec<i64>, b: &Vec<i64>) -> Vec<i64> {
+    let mut s: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        s.push(a[i] + b[i]);
+        i = i + 1;
+    }
+    return p256_normalize(&s);
+}
+
+fn p256_sub(a: &Vec<i64>, b: &Vec<i64>) -> Vec<i64> {
+    // a - b + 2p (17 limbs)
+    let tp: Vec<i64> = {
+        let mut v: Vec<i64> = Vec::new();
+        v.push(65534);
+        v.push(65535);
+        v.push(65535);
+        v.push(65535);
+        v.push(65535);
+        v.push(65535);
+        v.push(1);
+        v.push(0);
+        v.push(0);
+        v.push(0);
+        v.push(0);
+        v.push(0);
+        v.push(2);
+        v.push(0);
+        v.push(65534);
+        v.push(65535);
+        v.push(1);
+        v
+    };
+    let mut s: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        s.push(a[i] - b[i] + tp[i]);
+        i = i + 1;
+    }
+    s.push(tp[16]);
+    return p256_normalize(&s);
+}
+
+fn p256_mul(a: &Vec<i64>, b: &Vec<i64>) -> Vec<i64> {
+    let mut c: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < 32 {
+        c.push(0);
+        i = i + 1;
+    }
+    let mut ii = 0;
+    while ii < 16 {
+        let mut jj = 0;
+        while jj < 16 {
+            c[ii + jj] = c[ii + jj] + a[ii] * b[jj];
+            jj = jj + 1;
+        }
+        ii = ii + 1;
+    }
+    return p256_normalize(&c);
+}
+
+fn p256_invert(a: &Vec<i64>) -> Vec<i64> {
+    // a^(p-2) by square-and-multiply; p-2 = 2^256 - 2^224 + 2^192 + 2^96 - 3
+    // bits set: 0 (value 1... p-2 is odd? p is odd so p-2 is odd -> bit0=1),
+    // and bits 1..95 except... use explicit bit test on the 256-bit exponent.
+    // p-2 limbs: p minus 2 = limb0 65533, others same as p.
+    let mut exp = p256_p_limbs();
+    exp[0] = 65533;
+    let mut result = p256_one();
+    let mut base: Vec<i64> = Vec::new();
+    let mut bi = 0;
+    while bi < 16 {
+        base.push(a[bi]);
+        bi = bi + 1;
+    }
+    // square-and-multiply over bits 0..255 of exp (from high bit down):
+    // we need result=1; for bit from 255 down to 0: result = result^2; if bit set: result *= base
+    let mut bit: i32 = 255;
+    while bit >= 0 {
+        result = p256_mul(&result, &result);
+        let limb = (bit / 16) as i32;
+        let shift = (bit % 16) as i64;
+        let b = (exp[limb] >> shift) & 1;
+        if b == 1 {
+            result = p256_mul(&result, &base);
+        }
+        bit = bit - 1;
+    }
+    return result;
+}
+
+fn p256_gx_limbs() -> Vec<i64> {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(49814);
+    v.push(55448);
+    v.push(14661);
+    v.push(62625);
+    v.push(13216);
+    v.push(11755);
+    v.push(32129);
+    v.push(30467);
+    v.push(16626);
+    v.push(25508);
+    v.push(59109);
+    v.push(63676);
+    v.push(16967);
+    v.push(57644);
+    v.push(53746);
+    v.push(27415);
+    return v;
+}
+
+fn p256_gy_limbs() -> Vec<i64> {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(20981);
+    v.push(14271);
+    v.push(16488);
+    v.push(52150);
+    v.push(24270);
+    v.push(27441);
+    v.push(13143);
+    v.push(11214);
+    v.push(40470);
+    v.push(31759);
+    v.push(60234);
+    v.push(36583);
+    v.push(32667);
+    v.push(65050);
+    v.push(17122);
+    v.push(20451);
+    return v;
+}
+
+fn p256_is_zero(a: &Vec<i64>) -> bool {
+    let mut i = 0;
+    while i < 16 {
+        if a[i] != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn p256_copy(a: &Vec<i64>) -> Vec<i64> {
+    let mut v: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        v.push(a[i]);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn p256_point_double(x: &Vec<i64>, y: &Vec<i64>, z: &Vec<i64>) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+    if p256_is_zero(z) {
+        return (p256_zero(), p256_zero(), p256_zero());
+    }
+    let xx = p256_mul(x, x);
+    let yy = p256_mul(y, y);
+    let yyyy = p256_mul(&yy, &yy);
+    let zz = p256_mul(z, z);
+    let xyy = p256_add(x, &yy);
+    let xyy2 = p256_mul(&xyy, &xyy);
+    let s1 = p256_sub(&xyy2, &xx);
+    let s2 = p256_sub(&s1, &yyyy);
+    let s = p256_add(&s2, &s2);
+    let zz2 = p256_mul(&zz, &zz);
+    let m1 = p256_sub(&xx, &zz2);
+    let m2 = p256_add(&m1, &m1);
+    let m = p256_add(&m2, &m1);
+    let mm = p256_mul(&m, &m);
+    let s2x = p256_add(&s, &s);
+    let t = p256_sub(&mm, &s2x);
+    let st = p256_sub(&s, &t);
+    let mst = p256_mul(&m, &st);
+    let y8 = p256_add(&yyyy, &yyyy);
+    let y8b = p256_add(&y8, &y8);
+    let y8c = p256_add(&y8b, &y8b);
+    let yp = p256_sub(&mst, &y8c);
+    let yz = p256_mul(y, z);
+    let zp = p256_add(&yz, &yz);
+    return (t, yp, zp);
+}
+
+fn p256_point_add(
+    x1: &Vec<i64>,
+    y1: &Vec<i64>,
+    z1: &Vec<i64>,
+    x2: &Vec<i64>,
+    y2: &Vec<i64>,
+    z2: &Vec<i64>,
+) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+    if p256_is_zero(z1) {
+        return (p256_copy(x2), p256_copy(y2), p256_copy(z2));
+    }
+    if p256_is_zero(z2) {
+        return (p256_copy(x1), p256_copy(y1), p256_copy(z1));
+    }
+    let z1z1 = p256_mul(z1, z1);
+    let z2z2 = p256_mul(z2, z2);
+    let u1 = p256_mul(x1, &z2z2);
+    let u2 = p256_mul(x2, &z1z1);
+    let z1c = p256_mul(z1, &z1z1);
+    let z2c = p256_mul(z2, &z2z2);
+    let s1 = p256_mul(y1, &z2c);
+    let s2 = p256_mul(y2, &z1c);
+    let h = p256_sub(&u2, &u1);
+    let r2 = p256_sub(&s2, &s1);
+    let r = p256_add(&r2, &r2);
+    if p256_is_zero(&h) {
+        if p256_is_zero(&r) {
+            return p256_point_double(x1, y1, z1);
+        } else {
+            return (p256_zero(), p256_zero(), p256_zero());
+        }
+    }
+    let h2 = p256_mul(&h, &h);
+    // I = (2H)^2 = 4*H^2
+    let h2x2 = p256_add(&h2, &h2);
+    let i2 = p256_add(&h2x2, &h2x2);
+    let j = p256_mul(&h, &i2);
+    let v = p256_mul(&u1, &i2);
+    let rr = p256_mul(&r, &r);
+    let jv = p256_add(&j, &v);
+    let jv2 = p256_add(&jv, &v);
+    let x3 = p256_sub(&rr, &jv2);
+    let s1j = p256_mul(&s1, &j);
+    let s1j2 = p256_add(&s1j, &s1j);
+    let vx3 = p256_sub(&v, &x3);
+    let rvx3 = p256_mul(&r, &vx3);
+    let y3 = p256_sub(&rvx3, &s1j2);
+    let z1pz2 = p256_add(z1, z2);
+    let z1pz2sq = p256_mul(&z1pz2, &z1pz2);
+    let z1z2a = p256_sub(&z1pz2sq, &z1z1);
+    let z1z2b = p256_sub(&z1z2a, &z2z2);
+    let z3 = p256_mul(&z1z2b, &h);
+    return (x3, y3, z3);
+}
+
+fn p256_scalar_mult(
+    k: &[u8],
+    x: &Vec<i64>,
+    y: &Vec<i64>,
+    z: &Vec<i64>,
+) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+    let mut ax = p256_zero();
+    let mut ay = p256_zero();
+    let mut az = p256_zero();
+    let mut bit: i32 = 255;
+    while bit >= 0 {
+        let (nx, ny, nz) = p256_point_double(&ax, &ay, &az);
+        ax = nx;
+        ay = ny;
+        az = nz;
+        let byte = 31 - (bit / 8) as i32;
+        let shift = (bit % 8) as i64;
+        let b = ((k[byte] as i64) >> shift) & 1;
+        if b == 1 {
+            let (mx, my, mz) = p256_point_add(&ax, &ay, &az, x, y, z);
+            ax = mx;
+            ay = my;
+            az = mz;
+        }
+        bit = bit - 1;
+    }
+    return (ax, ay, az);
+}
+
+fn p256_to_affine(x: &Vec<i64>, y: &Vec<i64>, z: &Vec<i64>) -> (Vec<u8>, Vec<u8>) {
+    if p256_is_zero(z) {
+        let e: Vec<u8> = Vec::new();
+        let e2: Vec<u8> = Vec::new();
+        return (e, e2);
+    }
+    let zinv = p256_invert(z);
+    let zinv2 = p256_mul(&zinv, &zinv);
+    let zinv3 = p256_mul(&zinv2, &zinv);
+    let xa = p256_mul(x, &zinv2);
+    let ya = p256_mul(y, &zinv3);
+    return (p256_to_bytes(&xa), p256_to_bytes(&ya));
+}
+
+fn p256_n_limbs() -> Vec<i64> {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(9553);
+    v.push(64611);
+    v.push(51906);
+    v.push(62393);
+    v.push(40580);
+    v.push(42775);
+    v.push(64173);
+    v.push(48358);
+    v.push(65535);
+    v.push(65535);
+    v.push(65535);
+    v.push(65535);
+    v.push(0);
+    v.push(0);
+    v.push(65535);
+    v.push(65535);
+    return v;
+}
+
+fn p256_modn_normalize(l: &Vec<i64>) -> Vec<i64> {
+    let mut w: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        w.push(l[i]);
+        i = i + 1;
+    }
+    // carry-propagate (values are >= 0 here; sums < 2^17 per limb, so a few passes suffice)
+    let mut round = 0;
+    while round < 4 {
+        let mut changed = false;
+        let mut j = 0;
+        while j < 15 {
+            let v = w[j];
+            if v >= 65536 {
+                changed = true;
+                w[j] = v & 65535;
+                w[j + 1] = w[j + 1] + (v >> 16);
+            }
+            j = j + 1;
+        }
+        if !changed {
+            break;
+        }
+        round = round + 1;
+    }
+    // subtract n while >= n
+    let n = p256_n_limbs();
+    let mut tries = 0;
+    while tries < 4 {
+        let mut ge = true;
+        let mut j2: i32 = 15;
+        while j2 >= 0 {
+            if w[j2] > n[j2] {
+                break;
+            }
+            if w[j2] < n[j2] {
+                ge = false;
+                break;
+            }
+            j2 = j2 - 1;
+        }
+        if j2 < 0 {
+            ge = true;
+        }
+        if !ge {
+            break;
+        }
+        let mut borrow: i64 = 0;
+        let mut k2 = 0;
+        while k2 < 16 {
+            let d = w[k2] - n[k2] - borrow;
+            if d < 0 {
+                w[k2] = d + 65536;
+                borrow = 1;
+            } else {
+                w[k2] = d;
+                borrow = 0;
+            }
+            k2 = k2 + 1;
+        }
+        tries = tries + 1;
+    }
+    return w;
+}
+
+fn p256_modn_add(a: &Vec<i64>, b: &Vec<i64>) -> Vec<i64> {
+    let mut s: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        s.push(a[i] + b[i]);
+        i = i + 1;
+    }
+    return p256_modn_normalize(&s);
+}
+
+fn p256_modn_mul(a: &Vec<i64>, b: &Vec<i64>) -> Vec<i64> {
+    // double-and-add over the bits of b (b as 16 limbs, little-endian)
+    let mut acc = p256_zero();
+    let mut bit: i32 = 255;
+    while bit >= 0 {
+        // acc = acc * 2 mod n
+        let mut dbl: Vec<i64> = Vec::new();
+        let mut i = 0;
+        while i < 16 {
+            dbl.push(acc[i] + acc[i]);
+            i = i + 1;
+        }
+        acc = p256_modn_normalize(&dbl);
+        let limb = (bit / 16) as i32;
+        let shift = (bit % 16) as i64;
+        let bt = (b[limb] >> shift) & 1;
+        if bt == 1 {
+            acc = p256_modn_add(&acc, a);
+        }
+        bit = bit - 1;
+    }
+    return acc;
+}
+
+fn p256_modn_invert(a: &Vec<i64>) -> Vec<i64> {
+    // a^(n-2) by square-and-multiply; n-2 limbs:
+    // [9551, 64611, 51906, 62393, 40580, 42775, 64173, 48358, 65535, 65535, 65535, 65535, 0, 0, 65535, 65535]
+    let mut exp: Vec<i64> = Vec::new();
+    exp.push(9551);
+    exp.push(64611);
+    exp.push(51906);
+    exp.push(62393);
+    exp.push(40580);
+    exp.push(42775);
+    exp.push(64173);
+    exp.push(48358);
+    exp.push(65535);
+    exp.push(65535);
+    exp.push(65535);
+    exp.push(65535);
+    exp.push(0);
+    exp.push(0);
+    exp.push(65535);
+    exp.push(65535);
+    let mut result: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        if i == 0 {
+            result.push(1);
+        } else {
+            result.push(0);
+        }
+        i = i + 1;
+    }
+    let mut base = p256_copy(a);
+    let mut bit: i32 = 255;
+    while bit >= 0 {
+        result = p256_modn_mul(&result, &result);
+        let limb = (bit / 16) as i32;
+        let shift = (bit % 16) as i64;
+        let bt = (exp[limb] >> shift) & 1;
+        if bt == 1 {
+            result = p256_modn_mul(&result, &base);
+        }
+        bit = bit - 1;
+    }
+    return result;
+}
+
+fn p256_scalar_to_modn(b: &[u8]) -> Vec<i64> {
+    let f = p256_from_bytes(b);
+    // reduce mod n: if f >= n, subtract n (f < p, p-n is small, so at most a few subtracts)
+    let n = p256_n_limbs();
+    let mut w = p256_copy(&f);
+    let mut tries = 0;
+    while tries < 4 {
+        let mut ge = true;
+        let mut j: i32 = 15;
+        while j >= 0 {
+            if w[j] > n[j] {
+                break;
+            }
+            if w[j] < n[j] {
+                ge = false;
+                break;
+            }
+            j = j - 1;
+        }
+        if j < 0 {
+            ge = true;
+        }
+        if !ge {
+            break;
+        }
+        let mut borrow: i64 = 0;
+        let mut k = 0;
+        while k < 16 {
+            let d = w[k] - n[k] - borrow;
+            if d < 0 {
+                w[k] = d + 65536;
+                borrow = 1;
+            } else {
+                w[k] = d;
+                borrow = 0;
+            }
+            k = k + 1;
+        }
+        tries = tries + 1;
+    }
+    return w;
+}
+
+fn p256_modn_to_bytes(l: &Vec<i64>) -> Vec<u8> {
+    return p256_to_bytes(l);
+}
+
+fn p256_scalar_valid(limbs: &Vec<i64>) -> bool {
+    if p256_is_zero(limbs) {
+        return false;
+    }
+    let n = p256_n_limbs();
+    let mut i: i32 = 15;
+    while i >= 0 {
+        if limbs[i] < n[i] {
+            return true;
+        }
+        if limbs[i] > n[i] {
+            return false;
+        }
+        i = i - 1;
+    }
+    return false;
+}
+
+
+// ECDSA P-256 verification: pubkey = 65-byte uncompressed
+// point (0x04||X||Y), hash = 32-byte digest, sig = r||s.
+pub fn ecdsa_p256_verify(pubkey: &[u8], hash: &[u8], sig: &[u8]) -> bool {
+    if pubkey.len() != 65 || hash.len() != 32 || sig.len() != 64 {
+        return false;
+    }
+    if pubkey[0] != 4 {
+        return false;
+    }
+    let mut qx_b: Vec<u8> = Vec::new();
+    let mut qy_b: Vec<u8> = Vec::new();
+    let mut r_b: Vec<u8> = Vec::new();
+    let mut s_b: Vec<u8> = Vec::new();
+    let mut e_b: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 32 {
+        qx_b.push(pubkey[1 + i]);
+        qy_b.push(pubkey[33 + i]);
+        r_b.push(sig[i]);
+        s_b.push(sig[32 + i]);
+        e_b.push(hash[i]);
+        i = i + 1;
+    }
+    let r = p256_from_bytes(&r_b);
+    let s = p256_from_bytes(&s_b);
+    if !p256_scalar_valid(&r) || !p256_scalar_valid(&s) {
+        return false;
+    }
+    let e = p256_scalar_to_modn(&e_b);
+    let w = p256_modn_invert(&s);
+    let u1 = p256_modn_to_bytes(&p256_modn_mul(&e, &w));
+    let u2 = p256_modn_to_bytes(&p256_modn_mul(&r, &w));
+    let gx = p256_gx_limbs();
+    let gy = p256_gy_limbs();
+    let z1 = p256_one();
+    let (ax, ay, az) = p256_scalar_mult(&u1, &gx, &gy, &z1);
+    let qx = p256_from_bytes(&qx_b);
+    let qy = p256_from_bytes(&qy_b);
+    let (bx, by, bz) = p256_scalar_mult(&u2, &qx, &qy, &z1);
+    let (px, py, pz) = p256_point_add(&ax, &ay, &az, &bx, &by, &bz);
+    if p256_is_zero(&pz) {
+        return false;
+    }
+    let (vx, _vy) = p256_to_affine(&px, &py, &pz);
+    if vx.len() != 32 {
+        return false;
+    }
+    let v = p256_scalar_to_modn(&vx);
+    let mut same = true;
+    let mut j = 0;
+    while j < 16 {
+        if v[j] != r[j] {
+            same = false;
+        }
+        j = j + 1;
+    }
+    return same;
+}

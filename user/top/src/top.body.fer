@@ -1,0 +1,230 @@
+// ---- /bin/top: process/resource monitor (Group 1) ----
+// Reads SYS_STATS (the same snapshot the Desktop System
+// Monitor uses), refreshes about once a second, sorted by CPU
+// ticks. Keys: q quit, k kill (then type a pid and Enter;
+// the kernel enforces root-or-same-uid). `top --once` prints
+// one snapshot and exits (gates, scripts).
+
+fn top_rec(buf: usize, i: usize) -> usize {
+    buf + 64 + i * 128
+}
+
+fn top_word(buf: usize, i: usize, w: usize) -> usize {
+    read_u64(top_rec(buf, i) + w * 8) as usize
+}
+
+fn top_state(s: usize) -> &str {
+    if s == 5 {
+        "RUN"
+    } else if s == 0 {
+        "RDY"
+    } else if s == 1 {
+        "SLP"
+    } else if s == 2 {
+        "END"
+    } else if s == 3 {
+        "BLK"
+    } else if s == 4 {
+        "STP"
+    } else {
+        "?"
+    }
+}
+
+// Right-aligned number in a field of `width` (space padded).
+fn print_rnum(n: usize, width: usize) {
+    let mut digits: usize = 1;
+    let mut t = n;
+    while t >= 10 {
+        digits += 1;
+        t /= 10;
+    }
+    let mut i = digits;
+    while i < width {
+        print_str(" ");
+        i += 1;
+    }
+    print_num(n);
+}
+
+fn top_render(buf: usize, prev: usize, prev_ticks: usize, once: bool) {
+    let ticks_now = read_u64(buf) as usize;
+    let total = read_u64(buf + 8) as usize;
+    let free = read_u64(buf + 16) as usize;
+    let count = read_u64(buf + 24) as usize;
+    if !once {
+        // ANSI clear + home (serial terminal / Terminal app).
+        let esc = scratch() + 7000;
+        poke(esc, 0, 27u8);
+        poke(esc, 1, 91u8);
+        poke(esc, 2, 50u8);
+        poke(esc, 3, 74u8);
+        poke(esc, 4, 27u8);
+        poke(esc, 5, 91u8);
+        poke(esc, 6, 72u8);
+        print_buf(esc, 7);
+    }
+    print_str("FerOS top - uptime ");
+    print_num(ticks_now / 100);
+    print_str("s  tasks ");
+    print_num(count);
+    print_str("  RAM ");
+    print_num((total - free) * 4 / 1024);
+    print_str("/");
+    print_num(total * 4 / 1024);
+    print_str(" MiB used, ");
+    print_num(free * 4 / 1024);
+    print_str(" MiB free\r\n");
+    // RAM bar, 40 cells.
+    let used_pct = if total > 0 { (total - free) * 100 / total } else { 0 };
+    print_str("RAM [");
+    let mut c: usize = 0;
+    while c < 40 {
+        if c * 100 / 40 < used_pct {
+            print_str("#");
+        } else {
+            print_str("-");
+        }
+        c += 1;
+    }
+    print_str("] ");
+    print_num(used_pct);
+    print_str("%\r\n");
+    print_str("  PID  UID ST  CPU%  CPUt   RESp   RESk COMMAND\r\n");
+    // Order: CPU ticks descending (insertion over <=16 slots).
+    let order = scratch() + 7100;
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < count && i < 16 {
+        if top_word(buf, i, 3) != 2 {
+            write_u64(order + n * 8, i as u64);
+            n += 1;
+        }
+        i += 1;
+    }
+    let mut a: usize = 0;
+    while a < n {
+        let mut b = a;
+        while b + 1 < n {
+            let i1 = read_u64(order + b * 8) as usize;
+            let i2 = read_u64(order + (b + 1) * 8) as usize;
+            if top_word(buf, i1, 4) < top_word(buf, i2, 4) {
+                write_u64(order + b * 8, i2 as u64);
+                write_u64(order + (b + 1) * 8, i1 as u64);
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    let dt = if ticks_now > prev_ticks { ticks_now - prev_ticks } else { 0 };
+    let mut r: usize = 0;
+    while r < n {
+        let idx = read_u64(order + r * 8) as usize;
+        let cpu = top_word(buf, idx, 4);
+        let pcpu = read_u64(prev + idx * 8) as usize;
+        let pct = if dt > 0 && cpu >= pcpu {
+            (cpu - pcpu) * 100 / dt
+        } else {
+            0
+        };
+        print_rnum(idx, 5);
+        print_rnum(top_word(buf, idx, 1), 5);
+        print_str(" ");
+        print_str(top_state(top_word(buf, idx, 3)));
+        print_rnum(pct, 5);
+        print_rnum(cpu, 6);
+        print_rnum(top_word(buf, idx, 5), 7);
+        print_rnum(top_word(buf, idx, 5) * 4, 7);
+        print_str(" ");
+        let cmd = top_rec(buf, idx) + 80;
+        print_buf(cmd, buf_len(cmd));
+        print_str("\r\n");
+        r += 1;
+    }
+    if !once {
+        print_str("q quit  k kill\r\n");
+    }
+}
+
+fn main() {
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut si: usize = 0;
+    while si < 1024 {
+        scratch_vec.push(0u64);
+        si += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    let mut stats_vec: Vec<u64> = Vec::new();
+    let mut vi: usize = 0;
+    while vi < 512 {
+        stats_vec.push(0u64);
+        vi += 1;
+    }
+    let buf: usize = unsafe { (&raw const stats_vec[0]) as usize };
+    let prev = scratch() + 7200; // 16 u64 previous CPU ticks
+    let mut once = false;
+    if argc() >= 2 {
+        let a1 = argv_ptr(1);
+        if buf_eq_str(a1, buf_len(a1), "--once") {
+            once = true;
+        }
+    }
+    let mut prev_ticks: usize = 0;
+    let mut first = true;
+    loop {
+        let n = sys_call(SYS_STATS, buf, 2112, 0);
+        if n < 0 {
+            print_str("top: SYS_STATS failed\r\n");
+            exit(1);
+        }
+        top_render(buf, prev, prev_ticks, once);
+        // Save CPU ticks for the next delta.
+        let mut i: usize = 0;
+        while i < 16 {
+            write_u64(prev + i * 8, top_word(buf, i, 4) as u64);
+            i += 1;
+        }
+        prev_ticks = read_u64(buf) as usize;
+        if once {
+            exit(0);
+        }
+        first = false;
+        let _f = first;
+        // Poll keys for ~1 s.
+        let mut waited: usize = 0;
+        while waited < 1000 {
+            let ch = scratch() + 7400;
+            let got = sys_call(SYS_READ, 0, ch, 1);
+            if got == 1 {
+                let b = peek(ch, 0);
+                if b == 113u8 {
+                    print_str("top: bye\r\n");
+                    exit(0);
+                }
+                if b == 107u8 {
+                    print_str("kill pid: ");
+                    let line = scratch() + 7500;
+                    let len = read_line(line, 32, true);
+                    if len <= 32 {
+                        let pid = parse_num(line, len);
+                        let r = sys_call(SYS_KILL, pid, 0, 0);
+                        if r < 0 {
+                            print_str("top: kill failed ");
+                            print_i64(r);
+                            print_str(" (permission?)\r\n");
+                        } else {
+                            print_str("top: killed ");
+                            print_num(pid);
+                            print_str("\r\n");
+                        }
+                        sleep_ms(800);
+                    }
+                    break;
+                }
+            }
+            sleep_ms(50);
+            waited += 50;
+        }
+    }
+}
