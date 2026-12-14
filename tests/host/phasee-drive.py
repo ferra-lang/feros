@@ -74,11 +74,15 @@ class Guest:
                "-drive", f"file={disk},if=virtio,format=raw",
                "-netdev", "user,id=n0",
                "-device", "virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56",
-               "-device", "virtio-gpu-pci",
+               "-device", os.environ.get(
+                   "FEROS_GPU",
+                   "virtio-gpu-pci,id=gpu0" if os.environ.get("FEROS_GPU2")
+                   else "virtio-gpu-pci"),
                "-device", "virtio-tablet-pci",
                "-monitor", f"unix:{self.mon_path},server,nowait",
                "-qmp", f"unix:{self.qmp_path},server,nowait",
-               ] + list(extra)
+               ] + (["-device", "virtio-gpu-pci,id=gpu1"]
+                    if os.environ.get("FEROS_GPU2") else []) + list(extra)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT)

@@ -1,0 +1,428 @@
+// ---- Phase D: bind / netcfg / getrandom / ban syscalls ----
+
+// Syscall 35 bind(sock, port, flags): set the local port (UDP
+// service ports like DHCP 68, ICMPv6 echo id, or a TCP port
+// before listen). Flags bit0 marks a DHCP/broadcast socket:
+// sends go to the Ethernet broadcast address with source
+// 0.0.0.0 and inbound replies pass the firewall.
+fn kern_bind(drv: usize, s: usize, port: usize, flags: usize) -> i64 {
+    if s >= NET_MAX_SOCKS {
+        return ERR_EINVAL;
+    }
+    if !sock_owner_ok(drv, s) {
+        return ERR_PERM;
+    }
+    if sk_get(drv, s, SK_TYPE) == 0 || port == 0 || port > 65535 {
+        return ERR_EINVAL;
+    }
+    // A port may be bound by only one socket (children of a
+    // listener share the listen port and are exempt).
+    let mut i: usize = 0;
+    while i < NET_MAX_SOCKS {
+        if i != s
+            && sk_get(drv, i, SK_TYPE) != 0
+            && sk_get(drv, i, SK_LPORT) == port
+            && sk_get(drv, i, SK_PARENT) == NET_MAX_SOCKS
+            && sk_get(drv, i, SK_STATE) != TCP_FIN_WAIT
+        {
+            return ERR_BUSY;
+        }
+        i += 1;
+    }
+    sk_set(drv, s, SK_LPORT, port);
+    sk_set(drv, s, SK_BIND_FLAGS, flags & 1);
+    0
+}
+
+// Syscall 36 netcfg(op, a, b):
+//   op 0 get:  a = user buf (>= 88 bytes); writes 11 words:
+//              ip, gw, mask, dns, mac, lease, dhcp_server,
+//              cfg_source, rng_source, v6_hi, v6_lo
+//   op 1 set:  root only; a = ip | mask<<32, b = gw | dns<<32
+//   op 2 peer: a = sock, b = user buf (>= 48 bytes); writes
+//              family, rip, rport, rip6_hi, rip6_lo, lport
+//   op 3 announce: gratuitous ARP for our current address
+//   op 5 lease: root only; a = lease_secs | server<<32;
+//              marks cfg_source = DHCP
+fn kern_netcfg(drv: usize, sched: usize, op: usize, a: usize, b: usize) -> i64 {
+    let pd = pd_page(drv);
+    if pd == 0 {
+        return ERR_NODEV;
+    }
+    if op == 0 {
+        if !user_ptr_ok(sched, a, 88) {
+            return ERR_EFAULT;
+        }
+        write_u64_at(a, net_ip(drv) as u64);
+        write_u64_at(a + 8, net_gw(drv) as u64);
+        write_u64_at(a + 16, net_mask(drv) as u64);
+        write_u64_at(a + 24, st_get(pd, PD_DNS) as u64);
+        write_u64_at(a + 32, st_get(drv, DRV_NET_MAC_LO) as u64);
+        write_u64_at(a + 40, st_get(pd, PD_LEASE) as u64);
+        write_u64_at(a + 48, st_get(pd, PD_DHCP_SERVER) as u64);
+        write_u64_at(a + 56, st_get(pd, PD_CFG_SOURCE) as u64);
+        write_u64_at(a + 64, st_get(pd, PD_RNG_SOURCE) as u64);
+        write_u64_at(a + 72, st_get(pd, PD_V6_HI) as u64);
+        write_u64_at(a + 80, st_get(pd, PD_V6_LO) as u64);
+        return 0;
+    }
+    if op == 1 {
+        if cur_uid(sched) != 0 {
+            return ERR_PERM;
+        }
+        let ip = a & 4294967295;
+        let mask = (a >> 32) & 4294967295;
+        let gw = b & 4294967295;
+        let dns = (b >> 32) & 4294967295;
+        if ip == 0 || mask == 0 {
+            return ERR_EINVAL;
+        }
+        st_set(pd, PD_IP, ip);
+        st_set(pd, PD_MASK, mask);
+        if gw != 0 {
+            st_set(pd, PD_GW, gw);
+        }
+        if dns != 0 {
+            st_set(pd, PD_DNS, dns);
+        }
+        return 0;
+    }
+    if op == 2 {
+        if a >= NET_MAX_SOCKS {
+            return ERR_EINVAL;
+        }
+        if !sock_owner_ok(drv, a) {
+            return ERR_PERM;
+        }
+        if !user_ptr_ok(sched, b, 48) {
+            return ERR_EFAULT;
+        }
+        write_u64_at(b, sk_get(drv, a, SK_FAMILY) as u64);
+        write_u64_at(b + 8, sk_get(drv, a, SK_RIP) as u64);
+        write_u64_at(b + 16, sk_get(drv, a, SK_RPORT) as u64);
+        write_u64_at(b + 24, sk_get(drv, a, SK_RIP6_HI) as u64);
+        write_u64_at(b + 32, sk_get(drv, a, SK_RIP6_LO) as u64);
+        write_u64_at(b + 40, sk_get(drv, a, SK_LPORT) as u64);
+        return 0;
+    }
+    if op == 3 {
+        // Gratuitous ARP: tell the segment our address moved.
+        let bcast = net_mac_pack(255u8, 255u8, 255u8, 255u8, 255u8, 255u8);
+        let _ok = net_send_arp(drv, 2, net_ip(drv), bcast);
+        return 0;
+    }
+    if op == 5 {
+        if cur_uid(sched) != 0 {
+            return ERR_PERM;
+        }
+        st_set(pd, PD_LEASE, a & 4294967295);
+        st_set(pd, PD_DHCP_SERVER, (a >> 32) & 4294967295);
+        st_set(pd, PD_CFG_SOURCE, 1);
+        return 0;
+    }
+    if op == 6 {
+        // Group 2 get6: a = user buf (>= 64 bytes); writes
+        // ll_hi, ll_lo, global_hi, global_lo, gw_hi, gw_lo,
+        // prefix_len, valid_remaining_secs.
+        if !user_ptr_ok(sched, a, 64) {
+            return ERR_EFAULT;
+        }
+        write_u64_at(a, st_get(pd, PD_V6_HI) as u64);
+        write_u64_at(a + 8, st_get(pd, PD_V6_LO) as u64);
+        write_u64_at(a + 16, st_get(pd, PD_V6_GHI) as u64);
+        write_u64_at(a + 24, st_get(pd, PD_V6_GLO) as u64);
+        write_u64_at(a + 32, st_get(pd, PD_V6_GW_HI) as u64);
+        write_u64_at(a + 40, st_get(pd, PD_V6_GW_LO) as u64);
+        write_u64_at(a + 48, st_get(pd, PD_V6_PLEN) as u64);
+        let until = st_get(pd, PD_V6_VALID_UNTIL);
+        let now = st_get(sched, ST_TICKS);
+        let remain = if until > now { (until - now) / 100 } else { 0 };
+        write_u64_at(a + 56, remain as u64);
+        return 0;
+    }
+    if op == 7 {
+        // Group 2: send a Router Solicitation (SLAAC).
+        if net_lock_try(drv) {
+            let ok = net_send_rs_locked(drv);
+            net_unlock(drv);
+            if ok {
+                return 0;
+            }
+            return ERR_EIO;
+        }
+        return ERR_EAGAIN;
+    }
+    ERR_EINVAL
+}
+
+// RDRAND support (CPUID.01H:ECX bit 30). QEMU's default
+// qemu64 CPU model may or may not expose it; the source is
+// recorded in PD_RNG_SOURCE and reported via netcfg so user
+// programs (httpsd/sshd) can log the entropy quality honestly.
+fn cpu_has_rdrand() -> bool {
+    let mut ecx: u64 = 0;
+    unsafe {
+        asm!("push rbx\nmov eax, 1\ncpuid\nmov {0}, rcx\npop rbx", out("rcx") ecx);
+    }
+    ecx & 1073741824u64 != 0u64
+}
+
+fn rdrand64() -> u64 {
+    let mut v: u64 = 0;
+    let mut ok: u64 = 0;
+    unsafe {
+        asm!("rdrand rax\nsetc cl\nmovzx rcx, cl\nmov {1}, rcx", out("rax") v, out("rcx") ok);
+    }
+    if ok == 0 {
+        return 0;
+    }
+    v
+}
+
+// Random bytes for kernel and user callers alike: RDRAND
+// when the CPU exposes it; otherwise a xorshift64 seeded
+// from RTC epoch, ticks, MAC and a counter (weak —
+// documented; PD_RNG_SOURCE = 2 warns callers). This is
+// the source behind SYS_GETRANDOM and behind password
+// salts (setpass_handle / legacy upgrade in auth_handle),
+// so salts get exactly the getrandom entropy quality.
+// `ptr` must already be validated (user pointer or kernel
+// buffer); len 1..1024.
+fn kernel_fill_random(drv: usize, sched: usize, ptr: usize, len: usize) {
+    let pd = pd_page(drv);
+    let use_rdrand = cpu_has_rdrand();
+    if pd != 0 {
+        st_set(pd, PD_RNG_SOURCE, if use_rdrand { 1usize } else { 2usize });
+    }
+    let mut state: u64 = 0;
+    if pd != 0 {
+        state = st_get(pd, PD_RNG_STATE) as u64;
+    }
+    if state == 0 {
+        let rtc = st_get(sched, ST_RTC_EPOCH) as u64;
+        let ticks = st_get(sched, ST_TICKS) as u64;
+        let mac = if drv != 0 {
+            st_get(drv, DRV_NET_MAC_LO) as u64
+        } else {
+            0
+        };
+        state = rtc * 2862933555777941757u64
+            ^ (ticks + 1) * 3037000493u64
+            ^ mac * 1442695040888963407u64
+            ^ 88172645463325252u64;
+        if state == 0 {
+            state = 88172645463325252u64;
+        }
+    }
+    let mut done: usize = 0;
+    while done < len {
+        let mut word: u64 = 0;
+        if use_rdrand {
+            let mut tries: usize = 0;
+            while word == 0 && tries < 10 {
+                word = rdrand64();
+                tries += 1;
+            }
+        }
+        if word == 0 {
+            // xorshift64* fallback step.
+            state = state ^ (state >> 12u64);
+            state = state ^ (state << 25u64);
+            state = state ^ (state >> 27u64);
+            word = state * 2685821657736338717u64;
+        }
+        let mut k: usize = 0;
+        while k < 8 && done + k < len {
+            write_u8_at(ptr + done + k, ((word >> ((k * 8) as u64)) & 255u64) as u8);
+            k += 1;
+        }
+        done += 8;
+    }
+    if pd != 0 {
+        st_set(pd, PD_RNG_STATE, state as usize);
+    }
+}
+
+// Syscall 37 getrandom(buf, len, 0): fill buf with random
+// bytes (kernel_fill_random after pointer validation).
+fn kern_getrandom(drv: usize, sched: usize, ptr: usize, len: usize) -> i64 {
+    if len == 0 || len > 1024 {
+        return ERR_EINVAL;
+    }
+    if !user_ptr_ok(sched, ptr, len) {
+        return ERR_EFAULT;
+    }
+    kernel_fill_random(drv, sched, ptr, len);
+    len as i64
+}
+
+// Syscall 38 ban(op, a, b): fail2ban kernel ban list.
+//   op 0 add:    root; a = ip, b = seconds (0 = clear)
+//   op 1 remove: root; a = ip
+//   op 2 list:   a = user buf (>= 128 bytes); writes 8 pairs
+//                (ip, seconds_remaining), returns count
+fn kern_ban(drv: usize, sched: usize, op: usize, a: usize, b: usize) -> i64 {
+    let pd = pd_page(drv);
+    if pd == 0 {
+        return ERR_NODEV;
+    }
+    let ticks = st_get(sched, ST_TICKS);
+    if op == 0 || op == 1 {
+        if cur_uid(sched) != 0 {
+            return ERR_PERM;
+        }
+        if a == 0 {
+            return ERR_EINVAL;
+        }
+        let expiry = if op == 1 || b == 0 { 0usize } else { ticks + b * 100 };
+        let mut slot: usize = 8;
+        let mut i: usize = 0;
+        while i < 8 {
+            let e = PD_BANS + i * 2;
+            if st_get(pd, e) == a {
+                slot = i;
+            }
+            if slot == 8 && (st_get(pd, e) == 0 || st_get(pd, e + 1) <= ticks) {
+                slot = i;
+            }
+            i += 1;
+        }
+        if slot == 8 {
+            return ERR_MFILE;
+        }
+        let e = PD_BANS + slot * 2;
+        if expiry == 0 {
+            st_set(pd, e, 0);
+            st_set(pd, e + 1, 0);
+        } else {
+            st_set(pd, e, a);
+            st_set(pd, e + 1, expiry);
+        }
+        return 0;
+    }
+    if op == 2 {
+        if !user_ptr_ok(sched, a, 128) {
+            return ERR_EFAULT;
+        }
+        let mut count: usize = 0;
+        let mut i: usize = 0;
+        while i < 8 {
+            let e = PD_BANS + i * 2;
+            let ip = st_get(pd, e);
+            let exp = st_get(pd, e + 1);
+            if ip != 0 && exp > ticks {
+                write_u64_at(a + count * 16, ip as u64);
+                write_u64_at(a + count * 16 + 8, ((exp - ticks) / 100) as u64);
+                count += 1;
+            }
+            i += 1;
+        }
+        return count as i64;
+    }
+    ERR_EINVAL
+}
+
+// Syscall 39 connect6(sock, addr16_ptr, port): IPv6 connect.
+// UDP/ICMP6 record the peer. TCP resolves the neighbor first
+// (EAGAIN + NS sent; caller retries, mirroring ARP-on-send),
+// then sends the SYN; loopback/own-address connects complete
+// synchronously through local delivery.
+fn kern_connect6(drv: usize, sched: usize, s: usize, ptr: usize, port: usize) -> i64 {
+    if s >= NET_MAX_SOCKS {
+        return ERR_EINVAL;
+    }
+    if !sock_owner_ok(drv, s) {
+        return ERR_PERM;
+    }
+    if sk_get(drv, s, SK_FAMILY) != AF_INET6 || sk_get(drv, s, SK_TYPE) == 0 {
+        return ERR_EINVAL;
+    }
+    if !user_ptr_ok(sched, ptr, 16) {
+        return ERR_EFAULT;
+    }
+    let hi = v6_read_hi(ptr, 0);
+    let lo = v6_read_lo(ptr, 0);
+    if hi == 0 && lo == 0 {
+        return ERR_EINVAL;
+    }
+    let typ = sk_get(drv, s, SK_TYPE);
+    if typ == SOCK_DGRAM || typ == SOCK_ICMP6 {
+        sk_set(drv, s, SK_RIP6_HI, hi);
+        sk_set(drv, s, SK_RIP6_LO, lo);
+        sk_set(drv, s, SK_RPORT, port);
+        return 0;
+    }
+    if port == 0 || port > 65535 {
+        return ERR_EINVAL;
+    }
+    let st = sk_get(drv, s, SK_STATE);
+    if st == TCP_ESTABLISHED {
+        return 0;
+    }
+    if st != TCP_CLOSED && st != TCP_SYN_SENT {
+        return ERR_EINVAL;
+    }
+    if st == TCP_CLOSED {
+        let nh_hi = v6_next_hop_hi(drv, hi, lo);
+        let nh_lo = v6_next_hop_lo(drv, hi, lo);
+        if !v6_is_ours(drv, hi, lo)
+            && (nh_hi == 0 && nh_lo == 0
+                || neigh_lookup(drv, nh_hi, nh_lo) == 0)
+        {
+            if nh_hi == 0 && nh_lo == 0 {
+                return ERR_EINVAL; // off-link, no default router
+            }
+            let pd = pd_page(drv);
+            if pd != 0 {
+                st_set(pd, PD_ND_HI, nh_hi);
+                st_set(pd, PD_ND_LO, nh_lo);
+                st_set(pd, PD_ND_WAIT, 1);
+            }
+            if net_lock_try(drv) {
+                let _ok = net_send_ns_locked(drv, nh_hi, nh_lo);
+                net_unlock(drv);
+            }
+            return ERR_EAGAIN;
+        }
+        sk_set(drv, s, SK_RIP6_HI, hi);
+        sk_set(drv, s, SK_RIP6_LO, lo);
+        sk_set(drv, s, SK_RPORT, port);
+        let isn = st_get(drv, DRV_NET_SEQ) + 1000;
+        st_set(drv, DRV_NET_SEQ, isn);
+        sk_set(drv, s, SK_SND_NXT, isn + 1);
+        sk_set(drv, s, SK_SND_UNA, isn);
+        sk_set(drv, s, SK_RCV_NXT, 0);
+        sk_set(drv, s, SK_TX_LEN, 0);
+        sk_set(drv, s, SK_RETRIES, 0);
+        sk_set(drv, s, SK_ERR, 0);
+        sk_set(drv, s, SK_TX_TICK, st_get(sched, ST_TICKS));
+        sk_set(drv, s, SK_STATE, TCP_SYN_SENT);
+        if !net_lock_try(drv) {
+            return ERR_EAGAIN;
+        }
+        let ok = net_tcp_send_locked(drv, s, 2, isn, 0, 0);
+        net_unlock(drv);
+        if !ok {
+            sk_set(drv, s, SK_STATE, TCP_CLOSED);
+            sk_set(drv, s, SK_LPORT, 0);
+            return ERR_EIO;
+        }
+        if sk_get(drv, s, SK_STATE) == TCP_ESTABLISHED {
+            return 0;
+        }
+    }
+    let mut i: usize = 0;
+    while i < 200000 {
+        net_poll_collect(drv);
+        let st2 = sk_get(drv, s, SK_STATE);
+        if st2 == TCP_ESTABLISHED {
+            return 0;
+        }
+        if st2 == TCP_CLOSED {
+            return ERR_EIO;
+        }
+        i += 1;
+    }
+    ERR_EAGAIN
+}
+

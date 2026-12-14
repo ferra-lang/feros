@@ -1,0 +1,7 @@
+name=httpd
+command=/bin/httpd --port 80
+restart=always
+user=www
+log=/var/log/httpd.log
+enabled=true
+console=tee

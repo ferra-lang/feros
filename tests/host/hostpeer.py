@@ -102,6 +102,11 @@ def eui64_ll(mac):
                                                     0xFF, 0xFE, mac[3], mac[4], mac[5]])
 HOST_V6 = eui64_ll(HOST_MAC)
 GUEST_V6 = eui64_ll(GUEST_MAC)
+# Group 2 SLAAC: RA advertises 2001:db8:1::/64; host global
+# 2001:db8:1::1, guest global = prefix + EUI-64 IID.
+RA_PREFIX = bytes.fromhex("20010db8000100000000000000000000")
+HOST_G6 = bytes.fromhex("20010db8000100000000000000000001")
+GUEST_G6 = RA_PREFIX[:8] + GUEST_V6[8:]
 
 def csum6(src, dst, nxt, payload):
     pseudo = src + dst + struct.pack(">I", len(payload)) + bytes(3) + bytes([nxt])
@@ -163,6 +168,10 @@ class Peer:
         self.v6_tcp_seq = 7000
         self.v6_tcp_ack = 0
         self.v6_tcp_echo_ok = False
+        self.lease = 3600
+        self.ra = False
+        self.dhcp_renewals = 0
+        self.rs_seen = False
 
     def send_frame(self, frame):
         with self.lock:
@@ -327,19 +336,29 @@ class Peer:
         opts = b""
         opts += bytes([53, 1, reply_type])
         opts += bytes([54, 4]) + HOST_IP
-        opts += bytes([51, 4]) + struct.pack(">I", 3600)
+        opts += bytes([51, 4]) + struct.pack(">I", self.lease)
         opts += bytes([1, 4, 255, 255, 255, 0])
         opts += bytes([3, 4]) + HOST_IP
         opts += bytes([6, 4]) + HOST_IP
         opts += bytes([255])
         pkt[240:240 + len(opts)] = opts
-        # Broadcast reply: guest has no address yet (DISCOVER)
-        # and our kernel accepts broadcast IP + UDP port 68.
-        udp = udp_datagram(67, 68, bytes(pkt), HOST_IP,
-                           bytes([255, 255, 255, 255]))
-        ipp = ip_packet(HOST_IP, bytes([255, 255, 255, 255]), 17, udp)
-        self.send_frame(eth_frame(BROADCAST, HOST_MAC, 0x0800, ipp))
-        log(f"DHCP {'OFFER' if reply_type == 2 else 'ACK'} sent yiaddr=10.0.2.99")
+        ciaddr = data[12:16]
+        if msg_type == 3 and ciaddr != bytes(4):
+            # Renewal/rebind: ACK unicast to ciaddr.
+            pkt[10:12] = b"\x00\x00"
+            udp = udp_datagram(67, 68, bytes(pkt), HOST_IP, ciaddr)
+            ipp = ip_packet(HOST_IP, ciaddr, 17, udp)
+            self.send_frame(eth_frame(frame[6:12], HOST_MAC, 0x0800, ipp))
+            self.dhcp_renewals += 1
+            log(f"DHCP RENEW ACK sent n={self.dhcp_renewals} "
+                f"ciaddr={ciaddr.hex()}")
+        else:
+            # Broadcast reply: guest has no address yet.
+            udp = udp_datagram(67, 68, bytes(pkt), HOST_IP,
+                               bytes([255, 255, 255, 255]))
+            ipp = ip_packet(HOST_IP, bytes([255, 255, 255, 255]), 17, udp)
+            self.send_frame(eth_frame(BROADCAST, HOST_MAC, 0x0800, ipp))
+            log(f"DHCP {'OFFER' if reply_type == 2 else 'ACK'} sent yiaddr=10.0.2.99")
         if reply_type == 5:
             self.dhcp_done = True
             self.guest_ip = yiaddr
@@ -402,11 +421,12 @@ class Peer:
                 self.v6_udp_reply = True
                 log("IPV6 UDP REPLY RECEIVED")
             elif dport == 9112 and data == b"PING6-REQ":
-                # guest-initiated: echo back from host link-local
-                reply = udp6_datagram(HOST_V6, src, 9112, sport, b"PONG6")
+                # guest-initiated: reply from the addressed
+                # host address (link-local or SLAAC global)
+                reply = udp6_datagram(dst, src, 9112, sport, b"PONG6")
                 self.send_frame(eth_frame(frame[6:12], HOST_MAC, 0x86DD,
-                                          ip6_packet(HOST_V6, src, 17, reply)))
-                log("IPV6 UDP PONG6 sent")
+                                          ip6_packet(dst, src, 17, reply)))
+                log(f"IPV6 UDP PONG6 sent from={dst.hex()}")
         elif nxt == 6:
             self.handle_tcp6(frame, src, dst, payload)
 
@@ -423,20 +443,39 @@ class Peer:
         elif typ == 135:
             target = icmp[8:24]
             log(f"IPV6 NS RECEIVED target={target.hex()}")
-            if target == HOST_V6:
+            if target in (HOST_V6, HOST_G6):
                 na = bytes([136, 0]) + b"\x00\x00" + \
-                    struct.pack(">I", 0x60000000) + HOST_V6 + \
+                    struct.pack(">I", 0x60000000) + target + \
                     bytes([2, 1]) + HOST_MAC
-                na = na[:2] + struct.pack(">H", csum6(HOST_V6, src, 58, na)) + na[4:]
+                na = na[:2] + struct.pack(">H", csum6(target, src, 58, na)) + na[4:]
                 self.send_frame(eth_frame(frame[6:12], HOST_MAC, 0x86DD,
-                                          ip6_packet(HOST_V6, src, 58, na)))
+                                          ip6_packet(target, src, 58, na)))
                 log("IPV6 NA sent")
+        elif typ == 133:
+            log(f"IPV6 RS RECEIVED src={src.hex()}")
+            self.rs_seen = True
+            if self.ra:
+                self.send_ra(src)
         elif typ == 128:
             reply = bytes([129, 0]) + b"\x00\x00" + icmp[4:]
             reply = reply[:2] + struct.pack(">H", csum6(dst, src, 58, reply)) + reply[4:]
             self.send_frame(eth_frame(frame[6:12], HOST_MAC, 0x86DD,
                                       ip6_packet(dst, src, 58, reply)))
             log("IPV6 echo reply sent")
+
+    def send_ra(self, dst):
+        # RA: cur hop 64, M=0 O=0, router lifetime 1800,
+        # reachable/retrans 0, SLLA option, Prefix Info
+        # 2001:db8:1::/64 L+A valid 3600 preferred 1800.
+        ra = bytes([134, 0]) + b"\x00\x00" + bytes([64, 0]) + \
+            struct.pack(">HII", 1800, 0, 0)
+        ra += bytes([1, 1]) + HOST_MAC
+        ra += bytes([3, 4, 64, 0xC0]) + struct.pack(">II", 3600, 1800) + \
+            bytes(4) + RA_PREFIX
+        ra = ra[:2] + struct.pack(">H", csum6(HOST_V6, dst, 58, ra)) + ra[4:]
+        self.send_frame(eth_frame(GUEST_MAC, HOST_MAC, 0x86DD,
+                                  ip6_packet(HOST_V6, dst, 58, ra)))
+        log(f"IPV6 RA sent dst={dst.hex()} prefix=2001:db8:1::/64")
 
     def handle_tcp6(self, frame, src, dst, tcp):
         if len(tcp) < 20:
@@ -449,26 +488,26 @@ class Peer:
             return
         if self.v6_tcp_state == "SYN_SENT" and flags & 0x12 == 0x12:
             self.v6_tcp_ack = seq + 1
-            seg = tcp6_segment(HOST_V6, src, 9210, 9110, self.v6_tcp_seq,
+            seg = tcp6_segment(dst, src, 9210, 9110, self.v6_tcp_seq,
                                self.v6_tcp_ack, 0x10)
             self.send_frame(eth_frame(GUEST_MAC, HOST_MAC, 0x86DD,
-                                      ip6_packet(HOST_V6, src, 6, seg)))
+                                      ip6_packet(dst, src, 6, seg)))
             self.v6_tcp_state = "ESTABLISHED"
             self.v6_tcp_seq += 1
-            seg = tcp6_segment(HOST_V6, src, 9210, 9110, self.v6_tcp_seq,
+            seg = tcp6_segment(dst, src, 9210, 9110, self.v6_tcp_seq,
                                self.v6_tcp_ack, 0x18, b"HOST6-HELLO")
             self.send_frame(eth_frame(GUEST_MAC, HOST_MAC, 0x86DD,
-                                      ip6_packet(HOST_V6, src, 6, seg)))
+                                      ip6_packet(dst, src, 6, seg)))
             self.v6_tcp_seq += len(b"HOST6-HELLO")
             log("IPV6 TCP HOST6-HELLO sent")
         elif self.v6_tcp_state == "ESTABLISHED" and data:
             if data == b"HOST6-HELLO":
                 self.v6_tcp_echo_ok = True
                 log("IPV6 TCP ECHO OK")
-            seg = tcp6_segment(HOST_V6, src, 9210, 9110, self.v6_tcp_seq,
+            seg = tcp6_segment(dst, src, 9210, 9110, self.v6_tcp_seq,
                                seq + len(data), 0x11)
             self.send_frame(eth_frame(GUEST_MAC, HOST_MAC, 0x86DD,
-                                      ip6_packet(HOST_V6, src, 6, seg)))
+                                      ip6_packet(dst, src, 6, seg)))
             self.v6_tcp_state = "CLOSED"
 
     def handle_tcp(self, frame, ip, ihl):
@@ -630,52 +669,52 @@ def host_initiated(peer, delay):
     log(f"HOST-INIT: done (echo_ok={peer.hi_echo_ok})")
 
 
-def ipv6_probe(peer, delay):
+def ipv6_probe(peer, delay, guest=GUEST_V6, host=HOST_V6, tag="IPV6-PROBE"):
     time.sleep(delay)
-    log("IPV6-PROBE: starting")
+    log(f"{tag}: starting guest={guest.hex()}")
     # NS for the guest link-local (solicited-node multicast).
-    ns = bytes([135, 0]) + b"\x00\x00" + bytes(4) + GUEST_V6 + \
+    ns = bytes([135, 0]) + b"\x00\x00" + bytes(4) + guest + \
         bytes([1, 1]) + HOST_MAC
-    ns = ns[:2] + struct.pack(">H", csum6(HOST_V6, solicited_node(GUEST_V6), 58, ns)) + ns[4:]
-    peer.send_frame(eth_frame(solicited_mac(GUEST_V6), HOST_MAC, 0x86DD,
-                              ip6_packet(HOST_V6, solicited_node(GUEST_V6), 58, ns)))
-    log("IPV6-PROBE: NS sent")
+    ns = ns[:2] + struct.pack(">H", csum6(host, solicited_node(guest), 58, ns)) + ns[4:]
+    peer.send_frame(eth_frame(solicited_mac(guest), HOST_MAC, 0x86DD,
+                              ip6_packet(host, solicited_node(guest), 58, ns)))
+    log(f"{tag}: NS sent")
     time.sleep(1)
-    log(f"IPV6-PROBE: NA seen={peer.v6_na_seen}")
+    log(f"{tag}: NA seen={peer.v6_na_seen}")
     # ICMPv6 echo to guest link-local.
     echo = struct.pack(">BBHHH", 128, 0, 0, 0x1234, 1) + b"ping6-data"
-    echo = echo[:2] + struct.pack(">H", csum6(HOST_V6, GUEST_V6, 58, echo)) + echo[4:]
+    echo = echo[:2] + struct.pack(">H", csum6(host, guest, 58, echo)) + echo[4:]
     peer.send_frame(eth_frame(GUEST_MAC, HOST_MAC, 0x86DD,
-                              ip6_packet(HOST_V6, GUEST_V6, 58, echo)))
-    log("IPV6-PROBE: echo request sent")
+                              ip6_packet(host, guest, 58, echo)))
+    log(f"{tag}: echo request sent")
     time.sleep(1)
-    log(f"IPV6-PROBE: echo reply seen={peer.v6_echo_reply}")
+    log(f"{tag}: echo reply seen={peer.v6_echo_reply}")
     # UDP to guest port 9111 (v6test echoes PING6 back as-is? it
-    # replies PING6 to the sender; see user/src/v6test.body.fer).
+    # replies PING6 to the sender; see user/v6test/src/v6test.body.fer).
     for attempt in range(10):
         if peer.v6_udp_reply:
             break
-        dgram = udp6_datagram(HOST_V6, GUEST_V6, 9211, 9111, b"PING6")
+        dgram = udp6_datagram(host, guest, 9211, 9111, b"PING6")
         peer.send_frame(eth_frame(GUEST_MAC, HOST_MAC, 0x86DD,
-                                  ip6_packet(HOST_V6, GUEST_V6, 17, dgram)))
-        log(f"IPV6-PROBE: UDP PING6 sent attempt={attempt}")
+                                  ip6_packet(host, guest, 17, dgram)))
+        log(f"{tag}: UDP PING6 sent attempt={attempt}")
         time.sleep(1)
-    log(f"IPV6-PROBE: UDP reply seen={peer.v6_udp_reply}")
+    log(f"{tag}: UDP reply seen={peer.v6_udp_reply}")
     # TCP connect to guest 9110.
     for attempt in range(15):
         if peer.v6_tcp_echo_ok:
             break
         peer.v6_tcp_state = "SYN_SENT"
         peer.v6_tcp_seq = 7000 + attempt * 100
-        seg = tcp6_segment(HOST_V6, GUEST_V6, 9210, 9110, peer.v6_tcp_seq, 0, 0x02)
+        seg = tcp6_segment(host, guest, 9210, 9110, peer.v6_tcp_seq, 0, 0x02)
         peer.send_frame(eth_frame(GUEST_MAC, HOST_MAC, 0x86DD,
-                                  ip6_packet(HOST_V6, GUEST_V6, 6, seg)))
-        log(f"IPV6-PROBE: TCP SYN sent attempt={attempt}")
+                                  ip6_packet(host, guest, 6, seg)))
+        log(f"{tag}: TCP SYN sent attempt={attempt}")
         for _ in range(10):
             time.sleep(0.1)
             if peer.v6_tcp_echo_ok:
                 break
-    log(f"IPV6-PROBE: done na={peer.v6_na_seen} echo={peer.v6_echo_reply} "
+    log(f"{tag}: done na={peer.v6_na_seen} echo={peer.v6_echo_reply} "
         f"udp={peer.v6_udp_reply} tcp_echo={peer.v6_tcp_echo_ok}")
 
 
@@ -687,6 +726,9 @@ def main():
     ap.add_argument("--dhcp", action="store_true")
     ap.add_argument("--dns", action="store_true")
     ap.add_argument("--ipv6-probe", action="store_true")
+    ap.add_argument("--lease", type=int, default=3600)
+    ap.add_argument("--ra", action="store_true")
+    ap.add_argument("--ipv6-global-probe", action="store_true")
     ap.add_argument("--delay", type=float, default=0)
     args = ap.parse_args()
     global LOG
@@ -702,6 +744,13 @@ def main():
     peer = Peer(conn)
     peer.dhcp = args.dhcp
     peer.dns = args.dns
+    peer.lease = args.lease
+    peer.ra = args.ra
+    if args.ipv6_global_probe:
+        threading.Thread(target=ipv6_probe,
+                         args=(peer, args.delay or 20, GUEST_G6,
+                               HOST_G6, "IPV6-GLOBAL-PROBE"),
+                         daemon=True).start()
     if args.ipv6_probe:
         threading.Thread(target=ipv6_probe, args=(peer, args.delay or 20),
                          daemon=True).start()

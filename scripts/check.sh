@@ -159,7 +159,7 @@ def main():
         check(f"symbol {s} present", s in syms,
               f"0x{syms[s]:x}" if s in syms else "missing")
     # The stub block stride the Ferra side relies on
-    # (kernel/main.fer isr_stub_addr): every stub is 16 bytes after
+    # (kernel/src/state.fer isr_stub_addr): every stub is 16 bytes after
     # the previous one; isr_128 is the 49th stub (index 48) and
     # isr_129 the 50th (index 49).
     check("stub stride isr_1 - isr_0 == 16",

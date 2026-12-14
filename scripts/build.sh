@@ -10,6 +10,11 @@
 #                           Server plus virtio-gpu module and the
 #                           display-server/desktop/gui-apps packages
 #                           (Phase E, see PHASE-E.md)
+#   ./scripts/build.sh minimal|dev  the other templates
+#                           (editions/minimal.toml, editions/dev.toml;
+#                           see docs/EDITIONS.md)
+#   ./scripts/build.sh <decl.toml>  a saved custom edition declaration
+#                           (tools/edition.py new/add/remove)
 #   ./scripts/build.sh check        Server edition + structural checks
 #   ./scripts/build.sh server check same, explicit
 #
@@ -18,15 +23,20 @@
 #
 # What an edition build does:
 #   1. tools/edition.py validates the declaration against the
-#      module/package registry. Unknown names, duplicates, missing
+#      package registry (tools/packages.py) and each selected
+#      package's ferra.toml. Unknown names, duplicates, missing
 #      required components, and unmet dependencies are build errors.
-#   2. tools/edition.py generates <out>/kernel-main.fer from
-#      kernel/main.fer with the EDITION_* config constants rewritten
-#      from the declaration (edition name, networking on/off, httpd
-#      autostart on/off). Ferra compiles the generated source, so
-#      the declaration genuinely selects what the kernel runs.
-#   3. Only the declared packages are built (user/*.fer for CLI,
-#      gui/ + tests/guitest/ for GUI programs).
+#   2. tools/edition.py generates <out>/kernel-main.fer by
+#      assembling the kernel-side package fragments (kernel/,
+#      drivers/, fs/, net/tcpip/, services/supervisor/ — see
+#      KERNEL_FRAGMENTS in tools/packages.py) with the EDITION_*
+#      config constants rewritten from the declaration (edition
+#      name, networking on/off, httpd autostart on/off). Ferra
+#      compiles the generated source, so the declaration genuinely
+#      selects what the kernel initialises/runs.
+#   3. Only the declared packages are built, each from its package
+#      directory (user/<name>/ CLI, services/<name>/ daemons,
+#      net/dhcp + net/dns, gui/ GUI programs, tests/guitest/).
 #   4. tools/mkferfs.py assembles the FerFS disk with only the
 #      declared packages plus /etc/edition (the manifest).
 #   5. scripts/make-iso.sh assembles the GRUB ISO (skipped with a warning
@@ -36,8 +46,9 @@
 # feros-<edition>.iso, edition-manifest.txt, edition.toml.
 # The default Server build uses <out>=build/ and also writes the
 # legacy paths build/feros.elf, build/test-disk.img, build/feros.iso
-# that scripts/check.sh and the tests/qemu/*.sh gates use. Other editions use
-# build/<edition>/ and never clobber the Server artifacts.
+# that scripts/check.sh and the tests/qemu/*.sh gates use. Other editions
+# (templates and saved custom declarations alike) use
+# build/<name>/ and never clobber the Server artifacts.
 #
 # Kernel compile notes (unchanged from F2/Phase A): Ferra 4.5.0
 # (pinned below) compiles the generated kernel source freestanding
@@ -48,7 +59,7 @@
 # fails AFTER emitting the .s — tolerated only when a fresh .s was
 # emitted and those are the only undefined references. User
 # programs are built the same way and linked at 0x2000000 with
-# <dir>/<name>-gnu.ld; Ferra's own link output is discarded.
+# <package-dir>/<name>-gnu.ld; Ferra's own link output is discarded.
 set -e
 cd "$(dirname "$0")/.."
 FERRA="${FERRA:-$HOME/workspace/work/ferra-lang/release/ferra-4.5.0-linux-x86_64}"
@@ -57,18 +68,33 @@ EDITION_ARG="server"
 DO_CHECK=""
 for a in "$@"; do
     case "$a" in
-        server|desktop) EDITION_ARG="$a" ;;
         check) DO_CHECK="check" ;;
-        *) echo "usage: ./scripts/build.sh [server|desktop] [check]" >&2; exit 2 ;;
+        *.toml)
+            if [ ! -f "$a" ]; then
+                echo "edition declaration not found: $a" >&2; exit 2
+            fi
+            EDITION_ARG="$a" ;;
+        *)
+            if [ -f "editions/$a.toml" ]; then
+                EDITION_ARG="$a"
+            else
+                echo "usage: ./scripts/build.sh [minimal|server|desktop|dev|<decl.toml>] [check]" >&2
+                exit 2
+            fi ;;
     esac
 done
-DECL="${FEROS_EDITION_FILE:-editions/$EDITION_ARG.toml}"
+case "$EDITION_ARG" in
+    *.toml) DECL="${FEROS_EDITION_FILE:-$EDITION_ARG}"
+            OUT_NAME=$(basename "$EDITION_ARG" .toml) ;;
+    *) DECL="${FEROS_EDITION_FILE:-editions/$EDITION_ARG.toml}"
+       OUT_NAME="$EDITION_ARG" ;;
+esac
 if [ -n "$FEROS_OUT_DIR" ]; then
     OUT="$FEROS_OUT_DIR"
 elif [ "$EDITION_ARG" = "server" ] && [ -z "$FEROS_EDITION_FILE" ]; then
     OUT="build"
 else
-    OUT="build/$EDITION_ARG"
+    OUT="build/$OUT_NAME"
 fi
 mkdir -p "$OUT"
 
@@ -78,15 +104,16 @@ mkdir -p "$OUT"
 eval "$(python3 tools/edition.py emit-shell "$DECL")"
 echo "building edition '$EDITION_NAME' from $DECL -> $OUT/"
 echo "  kernel modules: $EDITION_MODULES"
+echo "  kernel packages: $EDITION_KERNEL_PACKAGES"
 echo "  packages: $EDITION_PACKAGES"
 if [ -n "$EDITION_PLANNED" ]; then
-    echo "  planned/missing (Phase E, NOT in this image): $EDITION_PLANNED"
+    echo "  planned/missing (NOT in this image): $EDITION_PLANNED"
 fi
 python3 tools/edition.py manifest "$DECL" > "$OUT/edition-manifest.txt"
 cp "$DECL" "$OUT/edition.toml"
 
 # 2. Generated kernel source + compile.
-python3 tools/edition.py generate-kernel "$DECL" kernel/main.fer "$OUT/kernel-main.fer"
+python3 tools/edition.py generate-kernel "$DECL" "$OUT/kernel-main.fer"
 set +e
 "$FERRA" build "$OUT/kernel-main.fer" --target freestanding-x86_64 --boot multiboot2 --emit-asm --output "$OUT/kernel" > "$OUT/ferra-build.log" 2>&1
 FERRA_CODE=$?
@@ -99,7 +126,7 @@ if [ "$FERRA_CODE" -ne 0 ]; then
     fi
     UNDEF=$(grep -o "undefined reference to \`[^']*'" "$OUT/ferra-build.log" \
         | sed "s/.*\`//;s/'//" | sort -u | tr '\n' ' ')
-    if [ "$UNDEF" != "gdt isr_0 sched_state_ptr " ]; then
+    if [ "$UNDEF" != "__rodata_end __text_start ap_slot_cr3 ap_slot_entry ap_slot_gdt ap_slot_idt ap_slot_stack ap_trampoline_end ap_trampoline_start feros_boot_flags feros_sb_scratch feros_sig feros_sig_nprime feros_sig_pubkey feros_sig_r2 gdt isr_0 sched_state_ptr smp_atomic_inc smp_spin_lock smp_spin_unlock " ]; then
         echo "Ferra build failed (unexpected undefined references: $UNDEF):"
         cat "$OUT/ferra-build.log"
         exit 1
@@ -112,19 +139,16 @@ as "$OUT/kernel.s" -o "$OUT/kernel.o"
 ld -T kernel/linker.ld "$OUT/boot.o" "$OUT/kernel.o" "$OUT/isr.o" -o "$OUT/feros-$EDITION_NAME.elf"
 echo "built $OUT/feros-$EDITION_NAME.elf ($(wc -c < "$OUT/feros-$EDITION_NAME.elf") bytes)"
 
-# 3. Declared user packages only. "shell" is kernel-embedded.
+# 3. Declared user packages only, each from its package directory
+#    (EDITION_PACKAGE_DIRS is parallel to EDITION_PACKAGES).
+#    "shell" is kernel-embedded (services/supervisor).
+set -- $EDITION_PACKAGE_DIRS
 for pkg in $EDITION_PACKAGES; do
+    pkg_dir="$1"; shift
     if [ "$pkg" = "shell" ]; then
         continue
     fi
     set +e
-    case "$pkg" in
-        desktop) pkg_dir="gui/desktop" ;;
-        display-server) pkg_dir="gui/display-server" ;;
-        gui-apps) pkg_dir="gui/apps" ;;
-        guitest) pkg_dir="tests/guitest" ;;
-        *) pkg_dir="user" ;;
-    esac
     "$FERRA" build "$pkg_dir/$pkg.fer" --target freestanding-x86_64 --emit-asm --output "$OUT/$pkg" > "$OUT/$pkg-build.log" 2>&1
     PKG_CODE=$?
     set -e
@@ -135,8 +159,11 @@ for pkg in $EDITION_PACKAGES; do
     fi
     # Phase D: crypto programs get a free-list allocator (the
     # stock bump allocator OOMs inside one P-256 operation).
+    # acme respawns itself per ACME request (one TLS handshake
+    # per process, like httpsd) for the same heap reason.
     case "$pkg" in
-        httpsd|sshd|cryptotest|desktop|gui-apps) python3 tools/patch-alloc.py "$OUT/$pkg.s" ;;
+        sshd) python3 tools/patch-alloc.py "$OUT/$pkg.s" 131072 41943040 ;;
+        httpsd|cryptotest|acme|desktop|gui-apps|ferra-pkg) python3 tools/patch-alloc.py "$OUT/$pkg.s" ;;
     esac
     as "$OUT/$pkg.s" -o "$OUT/$pkg.o"
     ld -T "$pkg_dir/$pkg-gnu.ld" "$OUT/$pkg.o" -o "$OUT/$pkg.elf"
@@ -155,6 +182,7 @@ done
 PKG_CSV=$(echo "$EDITION_PACKAGES" | tr ' ' ',')
 python3 tools/mkferfs.py --packages "$PKG_CSV" --builddir "$OUT" \
     --edition-manifest "$OUT/edition-manifest.txt" \
+    --edition-decl "$DECL" \
     "$OUT/feros-$EDITION_NAME.img" \
     "$OUT/hello.elf" "$OUT/args.elf" "$OUT/nettest.elf" \
     "$OUT/dnstest.elf" "$OUT/netlisten.elf" "$OUT/httpd.elf"
@@ -164,6 +192,14 @@ if ./scripts/make-iso.sh "$OUT/feros-$EDITION_NAME.elf" "$OUT/feros-$EDITION_NAM
     :
 else
     echo "warning: ISO not built (see scripts/make-iso.sh message above); kernel ELF + disk image are ready"
+fi
+
+# UEFI ESP image (Group 4): EFI loader + this kernel. Optional
+# tooling (clang/lld/mtools); warn and continue without it.
+if ./scripts/build-efi.sh "$OUT/feros-$EDITION_NAME.elf" "$OUT/feros-$EDITION_NAME-esp.img"; then
+    :
+else
+    echo "warning: UEFI ESP not built (see scripts/build-efi.sh message above)"
 fi
 
 # Legacy paths for the default Server build (scripts/check.sh, qemu gates).

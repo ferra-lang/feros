@@ -1,0 +1,845 @@
+// ---- F7: receive path (called from net_poll, NET_BUSY held) ----
+
+// Handle one received TCP segment. `tcp` points at the TCP
+// header, `tcp_len` is its length including payload, `src_ip`
+// is the sender, `src_mac` its Ethernet address.
+// Phase C firewall: first matching rule wins; no match = deny.
+// Before /etc/firewall is first parsed (early boot self-tests)
+// everything is allowed; fw_load runs before services start.
+fn fw_allow(drv: usize, proto: usize, port: usize) -> bool {
+    if st_get(drv, DRV_FW_LOADED) == 0 {
+        return true;
+    }
+    let n = st_get(drv, DRV_FW_COUNT);
+    let mut i: usize = 0;
+    while i < n && i < 40 {
+        let r = st_get(drv, DRV_FW_RULES + i);
+        if r & 255 == proto && (r >> 8) & 65535 == port {
+            return (r >> 24) & 1 == 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn net_rx_tcp(drv: usize, tcp: usize, tcp_len: usize, src_ip: usize, src_mac: u64, family: usize, src6_hi: usize, src6_lo: usize) {
+    if tcp_len < 20 {
+        return;
+    }
+    // Verify the TCP checksum (pseudo-header + segment must
+    // fold to 0xFFFF). A bad checksum is dropped silently.
+    let mut acc = net_sum_raw(tcp, tcp_len);
+    if family == AF_INET6 {
+        // Destination stashed by the frame handler / loopback
+        // sender (link-local or SLAAC global); fall back to
+        // link-local for safety.
+        let pd = pd_page(drv);
+        let mut dst_hi = v6_ours_hi(drv);
+        let mut dst_lo = v6_ours_lo(drv);
+        if pd != 0 && (st_get(pd, PD_RX6_DST_HI) != 0
+            || st_get(pd, PD_RX6_DST_LO) != 0)
+        {
+            dst_hi = st_get(pd, PD_RX6_DST_HI);
+            dst_lo = st_get(pd, PD_RX6_DST_LO);
+        }
+        if v6_is_loopback(src6_hi, src6_lo) {
+            dst_hi = 0;
+            dst_lo = 1;
+        }
+        acc = acc + v6_pseudo_acc(src6_hi, src6_lo, dst_hi, dst_lo, 6, tcp_len);
+    } else {
+        let src32 = src_ip as u32;
+        let dst32 = net_ip(drv) as u32;
+        acc = acc + ((src32 / 65536u32) as u64) + ((src32 & 65535u32) as u64);
+        acc = acc + ((dst32 / 65536u32) as u64) + ((dst32 & 65535u32) as u64);
+        acc = acc + 6u64 + (tcp_len as u64);
+    }
+    if net_fold(acc) != 65535u64 {
+        st_set(drv, DRV_NET_DROPPED, st_get(drv, DRV_NET_DROPPED) + 1);
+        return;
+    }
+    let sport = net_get16(tcp, 0) as usize;
+    let dport = net_get16(tcp, 2) as usize;
+    // Learn the peer's MAC from the frame itself: our ACKs and
+    // replies need it, and the peer may never have ARP'd us.
+    if family == AF_INET6 {
+        neigh_store(drv, src6_hi, src6_lo, src_mac);
+    } else {
+        net_arp_store(drv, src_ip, src_mac);
+    }
+    let seq = net_get32(tcp, 4) as usize;
+    let ack = net_get32(tcp, 8) as usize;
+    let doff = ((read_u8_at(tcp + 12) / 16u8) as usize) * 4;
+    let flags = read_u8_at(tcp + 13) as usize;
+    if doff < 20 || doff > tcp_len {
+        return;
+    }
+    let payload_len = tcp_len - doff;
+    let payload = tcp + doff;
+    // Find the socket: a LISTEN socket for a bare SYN, else a
+    // connected socket matching both ports.
+    let mut s: usize = NET_MAX_SOCKS;
+    let mut li: usize = NET_MAX_SOCKS;
+    let mut i: usize = 0;
+    while i < NET_MAX_SOCKS {
+        if sk_get(drv, i, SK_TYPE) == SOCK_STREAM && sk_get(drv, i, SK_LPORT) == dport
+            && sk_get(drv, i, SK_FAMILY) == family
+        {
+            let st = sk_get(drv, i, SK_STATE);
+            let peer_match = if family == AF_INET6 {
+                sk_get(drv, i, SK_RIP6_HI) == src6_hi
+                    && sk_get(drv, i, SK_RIP6_LO) == src6_lo
+            } else {
+                sk_get(drv, i, SK_RIP) == src_ip
+            };
+            if st == TCP_LISTEN {
+                li = i;
+            } else if st != TCP_CLOSED && peer_match && sk_get(drv, i, SK_RPORT) == sport {
+                s = i;
+            }
+        }
+        i += 1;
+    }
+    if s == NET_MAX_SOCKS {
+        // No connected socket. A bare SYN to a LISTEN socket
+        // opens a child socket (SYN_RCVD) and answers SYN+ACK.
+        if li != NET_MAX_SOCKS && (flags & 2) != 0 && (flags & 16) == 0
+            && ((!fw_allow(drv, 6, dport)
+                && !(family == AF_INET6 && v6_is_ours(drv, src6_hi, src6_lo)))
+                || ban_check(drv, src_ip))
+        {
+            // Phase C firewall: default-deny inbound; a denied
+            // SYN gets no SYN+ACK and no RST (silent drop).
+            st_set(drv, DRV_FW_DROPPED, st_get(drv, DRV_FW_DROPPED) + 1);
+            return;
+        }
+        if li != NET_MAX_SOCKS && (flags & 2) != 0 && (flags & 16) == 0 {
+            let mut c: usize = NET_MAX_SOCKS;
+            let mut j: usize = 0;
+            while j < NET_MAX_SOCKS {
+                if sk_get(drv, j, SK_STATE) == TCP_CLOSED && sk_get(drv, j, SK_LPORT) == 0 {
+                    c = j;
+                }
+                j += 1;
+            }
+            if c != NET_MAX_SOCKS {
+                let isn = st_get(drv, DRV_NET_SEQ) + 1000;
+                st_set(drv, DRV_NET_SEQ, isn);
+                sk_set(drv, c, SK_TYPE, SOCK_STREAM);
+                sk_set(drv, c, SK_FAMILY, family);
+                sk_set(drv, c, SK_RIP6_HI, src6_hi);
+                sk_set(drv, c, SK_RIP6_LO, src6_lo);
+                sk_set(drv, c, SK_LPORT, dport);
+                sk_set(drv, c, SK_RIP, src_ip);
+                sk_set(drv, c, SK_RPORT, sport);
+                sk_set(drv, c, SK_RMAC, src_mac as usize);
+                sk_set(drv, c, SK_SND_NXT, isn + 1);
+                sk_set(drv, c, SK_SND_UNA, isn);
+                sk_set(drv, c, SK_RCV_NXT, seq + 1);
+                sk_set(drv, c, SK_RX_LEN, 0);
+                sk_set(drv, c, SK_RX_OFF, 0);
+                sk_set(drv, c, SK_TX_LEN, 0);
+                sk_set(drv, c, SK_RETRIES, 0);
+                sk_set(drv, c, SK_ERR, 0);
+                sk_set(drv, c, SK_PARENT, li);
+                sk_set(drv, c, SK_OWNER, sk_get(drv, li, SK_OWNER));
+                sk_set(drv, c, SK_TX_TICK, st_get(sched_addr(), ST_TICKS));
+                sk_set(drv, c, SK_STATE, TCP_SYN_RCVD);
+                if family == AF_INET6 {
+                    neigh_store(drv, src6_hi, src6_lo, src_mac);
+                } else {
+                    net_arp_store(drv, src_ip, src_mac);
+                }
+                let _ok = net_tcp_send_locked(drv, c, 18, isn, 0, 0);
+            }
+        }
+        return;
+    }
+    let mut st = sk_get(drv, s, SK_STATE);
+    // A RST kills the connection at once.
+    if (flags & 4) != 0 {
+        sk_set(drv, s, SK_STATE, TCP_CLOSED);
+        sk_set(drv, s, SK_ERR, 5);
+        sk_set(drv, s, SK_LPORT, 0);
+        return;
+    }
+    if st == TCP_SYN_SENT {
+        // Expect SYN+ACK: our SYN is acked, their sequence
+        // starts here. Answer with a bare ACK.
+        if (flags & 2) != 0 && (flags & 16) != 0 && ack == sk_get(drv, s, SK_SND_NXT) {
+            sk_set(drv, s, SK_RCV_NXT, seq + 1);
+            sk_set(drv, s, SK_SND_UNA, ack);
+            sk_set(drv, s, SK_STATE, TCP_ESTABLISHED);
+            sk_set(drv, s, SK_TX_LEN, 0);
+            sk_set(drv, s, SK_RETRIES, 0);
+            let _ok = net_tcp_ack_locked(drv, s);
+        }
+        return;
+    }
+    if st == TCP_SYN_RCVD {
+        // The peer ACKs our SYN+ACK: the connection is up. A
+        // retransmitted SYN (our SYN+ACK was lost) is answered
+        // with a fresh SYN+ACK. Phase A: when the final ACK
+        // also carries data (the peer coalesced ACK + request
+        // into one segment, or the bare ACK was lost and only
+        // the request segment arrives), fall through to the
+        // ESTABLISHED handling below instead of dropping the
+        // payload on the floor — the old code returned here
+        // and the request was only recovered by the peer's
+        // retransmit timer, if at all.
+        if (flags & 16) != 0 && ack == sk_get(drv, s, SK_SND_NXT) {
+            sk_set(drv, s, SK_STATE, TCP_ESTABLISHED);
+            sk_set(drv, s, SK_SND_UNA, ack);
+            sk_set(drv, s, SK_RETRIES, 0);
+            st = TCP_ESTABLISHED;
+            if payload_len == 0 && (flags & 1) == 0 {
+                return;
+            }
+        } else {
+            if (flags & 2) != 0 {
+                let _ok = net_tcp_send_locked(drv, s, 18, sk_get(drv, s, SK_SND_UNA), 0, 0);
+            }
+            return;
+        }
+    }
+    if st == TCP_FIN_WAIT {
+        // Phase A: we sent FIN (SND_NXT includes the FIN's
+        // sequence number) and keep the socket until the peer
+        // ACKs everything. An ACK of the data alone clears
+        // the retransmit buffer; an ACK of the FIN frees the
+        // slot. A peer FIN is ACKed (once, in sequence) but
+        // does not free the slot early: our FIN still needs
+        // its ACK, or the peer may never see the last data.
+        if (flags & 16) != 0 {
+            let una = sk_get(drv, s, SK_SND_UNA);
+            let nxt = sk_get(drv, s, SK_SND_NXT);
+            if ack > una && ack <= nxt {
+                sk_set(drv, s, SK_SND_UNA, ack);
+                if ack + 1 >= nxt {
+                    // Data fully ACKed (only the FIN may remain).
+                    sk_set(drv, s, SK_TX_LEN, 0);
+                    sk_set(drv, s, SK_RETRIES, 0);
+                    sk_set(drv, s, SK_TX_TICK, st_get(sched_addr(), ST_TICKS));
+                }
+                if ack == nxt {
+                    net_sock_free(drv, s);
+                    return;
+                }
+            }
+        }
+        if (flags & 1) != 0 && seq + payload_len == sk_get(drv, s, SK_RCV_NXT) {
+            sk_set(drv, s, SK_RCV_NXT, sk_get(drv, s, SK_RCV_NXT) + 1);
+            let _ok = net_tcp_ack_locked(drv, s);
+        }
+        return;
+    }
+    if st == TCP_ESTABLISHED || st == TCP_CLOSE_WAIT {
+        // ACKs advance the unacked pointer; a fully-acked
+        // segment clears the retransmit state.
+        if (flags & 16) != 0 {
+            let una = sk_get(drv, s, SK_SND_UNA);
+            let nxt = sk_get(drv, s, SK_SND_NXT);
+            if ack > una && ack <= nxt {
+                sk_set(drv, s, SK_SND_UNA, ack);
+                if ack == nxt {
+                    sk_set(drv, s, SK_TX_LEN, 0);
+                    sk_set(drv, s, SK_RETRIES, 0);
+                }
+            }
+        }
+        // Data in sequence goes into the socket RX buffer;
+        // anything else is dropped and answered with an ACK
+        // (which carries the sequence we expect).
+        if payload_len > 0 && st == TCP_ESTABLISHED {
+            let rx_len = sk_get(drv, s, SK_RX_LEN);
+            // RX buffer is a full page; cap at 4096 so a large
+            // first flight (e.g. OpenSSH KEXINIT ~1.5 KiB plus
+            // banner + ECDH_INIT) is not dropped segment-wise.
+            if seq == sk_get(drv, s, SK_RCV_NXT) && rx_len + payload_len <= 4096 {
+                let rbuf = sk_get(drv, s, SK_RX_BUF);
+                let mut k: usize = 0;
+                while k < payload_len {
+                    write_u8_at(rbuf + rx_len + k, read_u8_at(payload + k));
+                    k += 1;
+                }
+                sk_set(drv, s, SK_RX_LEN, rx_len + payload_len);
+                sk_set(drv, s, SK_RCV_NXT, seq + payload_len);
+            }
+            let _ok = net_tcp_ack_locked(drv, s);
+        }
+        // FIN: the peer is done sending; ACK it and report
+        // end-of-stream (recv returns 0 once the buffer drains).
+        // Phase A: only an in-sequence FIN advances RCV_NXT.
+        // The old code incremented unconditionally, so a
+        // retransmitted FIN (our ACK was lost, or the socket
+        // had already been freed and the peer kept retrying)
+        // drifted RCV_NXT past the peer's sequence space.
+        if (flags & 1) != 0 {
+            if seq + payload_len == sk_get(drv, s, SK_RCV_NXT) {
+                sk_set(drv, s, SK_RCV_NXT, sk_get(drv, s, SK_RCV_NXT) + 1);
+                sk_set(drv, s, SK_STATE, TCP_CLOSE_WAIT);
+            }
+            let _ok = net_tcp_ack_locked(drv, s);
+        }
+        return;
+    }
+}
+
+// Handle one received UDP datagram. `udp` points at the UDP
+// header, `udp_len` is its length including the payload.
+fn net_rx_udp(drv: usize, udp: usize, udp_len: usize, src_ip: usize, family: usize, src6_hi: usize, src6_lo: usize) {
+    if udp_len < 8 {
+        return;
+    }
+    let sport = net_get16(udp, 0) as usize;
+    let dport = net_get16(udp, 2) as usize;
+    let ulen = net_get16(udp, 4) as usize;
+    if ulen < 8 || ulen > udp_len {
+        return;
+    }
+    let payload_len = ulen - 8;
+    // Phase D: banned sources are dropped before anything else.
+    if ban_check(drv, src_ip) {
+        let pd = pd_page(drv);
+        if pd != 0 {
+            st_set(pd, PD_BAN_DROPPED, st_get(pd, PD_BAN_DROPPED) + 1);
+        }
+        return;
+    }
+    // Phase C firewall: inbound UDP to a service port (< 32768)
+    // needs an allow rule; replies to ephemeral outbound ports
+    // (>= 49152, e.g. DNS) always pass. Phase D: a socket bound
+    // with the DHCP/broadcast flag (port 68) also passes, since
+    // the lease exchange must work before any rule could allow it.
+    let mut dhcp_bound = false;
+    let mut bi: usize = 0;
+    while bi < NET_MAX_SOCKS {
+        if sk_get(drv, bi, SK_TYPE) == SOCK_DGRAM
+            && sk_get(drv, bi, SK_LPORT) == dport
+            && (sk_get(drv, bi, SK_BIND_FLAGS) & 1) != 0
+        {
+            dhcp_bound = true;
+        }
+        bi += 1;
+    }
+    let is_local = family == AF_INET6 && v6_is_ours(drv, src6_hi, src6_lo);
+    // Group 2: DHCP renewal replies (67 -> 68 unicast) pass
+    // like the broadcast lease exchange.
+    let dhcp_reply = dport == 68 && sport == 67;
+    if dport < 32768 && !dhcp_bound && !dhcp_reply && !is_local
+        && !fw_allow(drv, 17, dport)
+    {
+        st_set(drv, DRV_FW_DROPPED, st_get(drv, DRV_FW_DROPPED) + 1);
+        return;
+    }
+    let mut i: usize = 0;
+    while i < NET_MAX_SOCKS {
+        if sk_get(drv, i, SK_TYPE) == SOCK_DGRAM && sk_get(drv, i, SK_LPORT) == dport
+            && sk_get(drv, i, SK_FAMILY) == family
+        {
+            if payload_len <= 2048 {
+                let rbuf = sk_get(drv, i, SK_RX_BUF);
+                let mut k: usize = 0;
+                while k < payload_len {
+                    write_u8_at(rbuf + k, read_u8_at(udp + 8 + k));
+                    k += 1;
+                }
+                sk_set(drv, i, SK_RX_LEN, payload_len);
+                sk_set(drv, i, SK_RX_OFF, 0);
+                sk_set(drv, i, SK_RIP, src_ip);
+                sk_set(drv, i, SK_RIP6_HI, src6_hi);
+                sk_set(drv, i, SK_RIP6_LO, src6_lo);
+                sk_set(drv, i, SK_RPORT, sport);
+            }
+            return;
+        }
+        i += 1;
+    }
+}
+
+// Handle one received ICMP message. `icmp` points at the ICMP
+// header, `icmp_len` is its length. Echo requests are answered;
+// echo replies complete a net_ping.
+fn net_rx_icmp(drv: usize, icmp: usize, icmp_len: usize, src_ip: usize, src_mac: u64) {
+    if icmp_len < 8 {
+        return;
+    }
+    let typ = read_u8_at(icmp) as usize;
+    if typ == 8 {
+        // Echo request: reply with the same id, sequence and
+        // payload, type 0. Built on the stack, then sent as
+        // the payload of an IPv4 packet back to the sender.
+        // The sender's MAC goes into the ARP cache first, or
+        // the reply has no destination MAC to send to.
+        net_arp_store(drv, src_ip, src_mac);
+        let mut rep: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+        let bp: usize = unsafe { (&raw const rep[0]) as usize };
+        write_u8_at(bp, 0u8);
+        write_u8_at(bp + 1, 0u8);
+        net_put16(bp, 2, 0u32);
+        net_put16(bp, 4, net_get16(icmp, 4));
+        net_put16(bp, 6, net_get16(icmp, 6));
+        let mut k: usize = 8;
+        while k < icmp_len {
+            write_u8_at(bp + k, read_u8_at(icmp + k));
+            k += 1;
+        }
+        net_put16(bp, 2, net_checksum(bp, icmp_len) as u32);
+        let _ok = net_send_ip_locked(drv, src_ip, 1, bp, icmp_len);
+    } else if typ == 0 {
+        if net_get16(icmp, 4) as usize == st_get(drv, DRV_NET_PING_ID)
+            && net_get16(icmp, 6) as usize == st_get(drv, DRV_NET_PING_SEQ)
+        {
+            st_set(drv, DRV_NET_PING_OK, 1);
+        }
+    }
+}
+
+// Handle one received ICMPv6 message (Phase D): echo
+// request/reply, neighbor solicitation/advertisement.
+fn net_rx_icmp6(drv: usize, icmp: usize, icmp_len: usize, src_hi: usize, src_lo: usize, dst_hi: usize, dst_lo: usize, src_mac: u64) {
+    if icmp_len < 4 {
+        return;
+    }
+    let typ = read_u8_at(icmp) as usize;
+    if typ == 128 {
+        // Echo request: reply from the addressed address.
+        if icmp_len > 512 {
+            return;
+        }
+        let mut repb: [u64; 64] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+        let bp: usize = unsafe { (&raw const repb[0]) as usize };
+        let mut k: usize = 0;
+        while k < icmp_len {
+            write_u8_at(bp + k, read_u8_at(icmp + k));
+            k += 1;
+        }
+        write_u8_at(bp, 129u8);
+        net_put16(bp, 2, 0u32);
+        let acc = v6_pseudo_acc(dst_hi, dst_lo, src_hi, src_lo, 58, icmp_len)
+            + net_sum_raw(bp, icmp_len);
+        net_put16(bp, 2, (65535u64 - net_fold(acc)) as u32);
+        if v6_is_loopback(src_hi, src_lo) {
+            // Deliver to an ICMP6 socket waiting on this id.
+            net_icmp6_deliver(drv, bp, icmp_len, src_hi, src_lo);
+        } else {
+            neigh_store(drv, src_hi, src_lo, src_mac);
+            let _ok = net_send_ip6_locked(drv, dst_hi, dst_lo, src_hi, src_lo, 58, bp, icmp_len);
+        }
+    } else if typ == 129 {
+        net_icmp6_deliver(drv, icmp, icmp_len, src_hi, src_lo);
+    } else if typ == 135 {
+        // Neighbor solicitation for our link-local: advertise.
+        if icmp_len < 24 {
+            return;
+        }
+        let t_hi = v6_read_hi(icmp, 8);
+        let t_lo = v6_read_lo(icmp, 8);
+        if !v6_is_ours(drv, t_hi, t_lo) {
+            return;
+        }
+        neigh_store(drv, src_hi, src_lo, src_mac);
+        let mut nab: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+        let bp: usize = unsafe { (&raw const nab[0]) as usize };
+        write_u8_at(bp, 136u8);
+        write_u8_at(bp + 1, 0u8);
+        net_put16(bp, 2, 0u32);
+        net_put32(bp, 4, 1610612736u32); // R=0,S=1,O=1 in top bits (0x60000000)
+        v6_write(bp, 8, t_hi, t_lo);
+        write_u8_at(bp + 24, 2u8); // target link-layer address
+        write_u8_at(bp + 25, 1u8);
+        net_mac_write(bp, 26, st_get(drv, DRV_NET_MAC_LO) as u64);
+        // Reply unicast to the solicitor (or all-nodes if the
+        // source was unspecified, DAD — we answer all-nodes).
+        let mut r_hi = src_hi;
+        let mut r_lo = src_lo;
+        if src_hi == 0 && src_lo == 0 {
+            r_hi = 18375249429625044992usize; // ff02::
+            r_lo = 1;
+        }
+        let acc = v6_pseudo_acc(t_hi, t_lo, r_hi, r_lo, 58, 32)
+            + net_sum_raw(bp, 32);
+        net_put16(bp, 2, (65535u64 - net_fold(acc)) as u32);
+        let _ok = net_send_ip6_locked(drv, t_hi, t_lo, r_hi, r_lo, 58, bp, 32);
+    } else if typ == 134 {
+        // Router Advertisement: SLAAC + default router.
+        v6_handle_ra(drv, icmp, icmp_len, src_hi, src_lo, src_mac);
+    } else if typ == 136 {
+        if icmp_len < 24 {
+            return;
+        }
+        let t_hi = v6_read_hi(icmp, 8);
+        let t_lo = v6_read_lo(icmp, 8);
+        let mut mac = src_mac;
+        if icmp_len >= 32 && read_u8_at(icmp + 24) == 2u8 {
+            mac = net_mac_read(icmp, 26);
+        }
+        neigh_store(drv, t_hi, t_lo, mac);
+    }
+}
+
+// Deliver an ICMPv6 echo reply payload to the SOCK_ICMP6
+// socket whose local port equals the echo identifier.
+fn net_icmp6_deliver(drv: usize, icmp: usize, icmp_len: usize, src_hi: usize, src_lo: usize) {
+    if icmp_len < 8 {
+        return;
+    }
+    let id = net_get16(icmp, 4) as usize;
+    let payload_len = icmp_len - 8;
+    let mut i: usize = 0;
+    while i < NET_MAX_SOCKS {
+        if sk_get(drv, i, SK_TYPE) == SOCK_ICMP6 && sk_get(drv, i, SK_LPORT) == id {
+            if payload_len <= 2048 {
+                let rbuf = sk_get(drv, i, SK_RX_BUF);
+                let mut k: usize = 0;
+                while k < payload_len {
+                    write_u8_at(rbuf + k, read_u8_at(icmp + 8 + k));
+                    k += 1;
+                }
+                sk_set(drv, i, SK_RX_LEN, payload_len);
+                sk_set(drv, i, SK_RX_OFF, 0);
+                sk_set(drv, i, SK_RIP6_HI, src_hi);
+                sk_set(drv, i, SK_RIP6_LO, src_lo);
+            }
+            return;
+        }
+        i += 1;
+    }
+}
+
+// Handle one received Ethernet frame (virtio-net header
+// already stripped). Caller holds NET_BUSY.
+fn net_rx_frame(drv: usize, frame: usize, frame_len: usize) {
+    if frame_len < 14 {
+        return;
+    }
+    let dst_mac = net_mac_read(frame, 0);
+    let src_mac = net_mac_read(frame, 6);
+    let ours = st_get(drv, DRV_NET_MAC_LO) as u64;
+    let bcast = net_mac_pack(255u8, 255u8, 255u8, 255u8, 255u8, 255u8);
+    let ethertype = net_get16(frame, 12) as usize;
+    if ethertype == ETH_ARP {
+        if frame_len < 42 {
+            return;
+        }
+        // ARP for us (request) or to us (reply) only.
+        if dst_mac != bcast && dst_mac != ours {
+            return;
+        }
+        let op = net_get16(frame, 20) as usize;
+        let sender_ip = net_get32(frame, 28) as usize;
+        let sender_mac = net_mac_read(frame, 22);
+        let target_ip = net_get32(frame, 38) as usize;
+        if op == 1 && target_ip == net_ip(drv) {
+            // Request for our IP: answer it (and learn the peer).
+            // _locked: this runs inside net_poll, which holds
+            // NET_BUSY (see net_send_arp_locked).
+            net_arp_store(drv, sender_ip, sender_mac);
+            let _ok = net_send_arp_locked(drv, 2, sender_ip, sender_mac);
+        } else if op == 2 && sender_ip == st_get(drv, DRV_NET_ARP_REQ) {
+            net_arp_store(drv, sender_ip, sender_mac);
+            st_set(drv, DRV_NET_ARP_WAIT, 2);
+        }
+        return;
+    }
+    if ethertype == ETH_IP6 {
+        // IPv6: unicast to us, ::1 never arrives on the wire,
+        // solicited-node / all-nodes multicast for ND.
+        let mcast = net_mac_pack(51u8, 51u8, 0u8, 0u8, 0u8, 0u8);
+        let is_mcast_mac = (dst_mac & 65535u64) == (mcast & 65535u64);
+        if dst_mac != ours && !is_mcast_mac {
+            return;
+        }
+        if frame_len < 54 {
+            return;
+        }
+        let ip = frame + 14;
+        if (read_u8_at(ip) / 16u8) != 6u8 {
+            return;
+        }
+        let plen = net_get16(ip, 4) as usize;
+        if 40usize + plen + 14 > frame_len {
+            return;
+        }
+        let nxt = read_u8_at(ip + 6) as usize;
+        let src_hi = v6_read_hi(ip, 8);
+        let src_lo = v6_read_lo(ip, 8);
+        let dst_hi = v6_read_hi(ip, 24);
+        let dst_lo = v6_read_lo(ip, 24);
+        let ours_addr = v6_is_ours(drv, dst_hi, dst_lo);
+        let solicited = dst_hi == 18375249429625044992usize
+            && (dst_lo >> 24) == 511
+            && (dst_lo & 16777215) == (v6_ours_lo(drv) & 16777215);
+        let all_nodes = dst_hi == 18375249429625044992usize && dst_lo == 1;
+        if !ours_addr && !solicited && !all_nodes {
+            return;
+        }
+        let pd = pd_page(drv);
+        if pd != 0 {
+            st_set(pd, PD_RX6_DST_HI, dst_hi);
+            st_set(pd, PD_RX6_DST_LO, dst_lo);
+        }
+        if nxt == 58 {
+            net_rx_icmp6(drv, ip + 40, plen, src_hi, src_lo, dst_hi, dst_lo, src_mac);
+        } else if nxt == 6 && ours_addr {
+            net_rx_tcp(drv, ip + 40, plen, 0, src_mac, AF_INET6, src_hi, src_lo);
+        } else if nxt == 17 && ours_addr {
+            net_rx_udp(drv, ip + 40, plen, 0, AF_INET6, src_hi, src_lo);
+        }
+        return;
+    }
+    if ethertype != ETH_IP {
+        return;
+    }
+    // Unicast IP must be addressed to us (or broadcast).
+    if dst_mac != ours && dst_mac != bcast {
+        return;
+    }
+    if frame_len < 34 {
+        return;
+    }
+    let ip = frame + 14;
+    if !net_checksum_ok(ip, 20) {
+        st_set(drv, DRV_NET_DROPPED, st_get(drv, DRV_NET_DROPPED) + 1);
+        return;
+    }
+    let dst_ip = net_get32(ip, 16) as usize;
+    if dst_ip != net_ip(drv) && dst_ip != NET_BCAST_IP {
+        return;
+    }
+    let src_ip = net_get32(ip, 12) as usize;
+    let total = net_get16(ip, 2) as usize;
+    if total < 20 || total + 14 > frame_len {
+        return;
+    }
+    let proto = read_u8_at(ip + 9) as usize;
+    if proto == 1 {
+        net_rx_icmp(drv, ip + 20, total - 20, src_ip, src_mac);
+    } else if proto == 6 {
+        net_rx_tcp(drv, ip + 20, total - 20, src_ip, src_mac, AF_INET, 0, 0);
+    } else if proto == 17 {
+        net_rx_udp(drv, ip + 20, total - 20, src_ip, AF_INET, 0, 0);
+    }
+}
+
+// Move completed RX descriptors into the RX queue (desc id +
+// length pairs). Shallow on purpose: no frame is processed
+// here, so this is safe from the syscall handler, whose kernel
+// stack is small — the full RX chain (drain + Ethernet + TCP +
+// ACK + TX, ~9 KiB of Ferra frames) overflows it (found by a
+// triple fault in the first F7 socket test; see F7.md D7).
+// The queue holds NET_RX_BUFS entries (one RX buffer each);
+// when it is full the descriptor stays in the used ring and
+// the next collect retries it. Caller holds NET_BUSY.
+fn net_rx_collect(drv: usize) {
+    if st_get(drv, DRV_NET_KIND) == 1 {
+        e1000_rx_collect(drv);
+        return;
+    }
+    let qsize = st_get(drv, DRV_NET_QSIZE_RX);
+    let qpage = st_get(drv, DRV_NET_Q_RX);
+    let used = qpage + blk_used_off(qsize);
+    let mut seen = st_get(drv, DRV_NET_RX_USED);
+    while read_u16_at(used + 2) as usize != seen {
+        let ent = used + 4 + (seen % qsize) * 8;
+        let id = read_u32_at(ent) as usize;
+        let len = read_u32_at(ent + 4) as usize;
+        let tail = st_get(drv, DRV_NET_RXQ_TAIL);
+        let head = st_get(drv, DRV_NET_RXQ_HEAD);
+        if (tail + 1) % NET_RX_BUFS == head {
+            break;
+        }
+        st_set(drv, DRV_NET_RXQ + tail * 2, id);
+        st_set(drv, DRV_NET_RXQ + tail * 2 + 1, len);
+        st_set(drv, DRV_NET_RXQ_TAIL, (tail + 1) % NET_RX_BUFS);
+        seen += 1;
+    }
+    st_set(drv, DRV_NET_RX_USED, seen);
+}
+
+// Process queued RX frames and re-arm each descriptor on the
+// available ring. Main context ONLY: the TCP/IP chain below is
+// ~9 KiB of Ferra frames (net_rx_tcp alone is 2928 bytes), so
+// it must run on main's 64 KiB boot stack, never on a task's
+// kernel stack. Caller holds NET_BUSY.
+fn net_rx_process(drv: usize) {
+    let rxbufs = st_get(drv, DRV_NET_RXBUFS);
+    let qsize = st_get(drv, DRV_NET_QSIZE_RX);
+    let qpage = st_get(drv, DRV_NET_Q_RX);
+    let avail = qpage + blk_avail_off(qsize);
+    let mut rearmed: usize = 0;
+    loop {
+        let head = st_get(drv, DRV_NET_RXQ_HEAD);
+        let tail = st_get(drv, DRV_NET_RXQ_TAIL);
+        if head == tail {
+            break;
+        }
+        let id = st_get(drv, DRV_NET_RXQ + head * 2);
+        let len = st_get(drv, DRV_NET_RXQ + head * 2 + 1);
+        st_set(drv, DRV_NET_RXQ_HEAD, (head + 1) % NET_RX_BUFS);
+        if id < NET_RX_BUFS && len > 10 && len <= 2048 {
+            st_set(drv, DRV_NET_RX_COUNT, st_get(drv, DRV_NET_RX_COUNT) + 1);
+            net_rx_frame(drv, rxbufs + id * 2048 + 10, len - 10);
+        } else {
+            st_set(drv, DRV_NET_RX_OVERRUN, st_get(drv, DRV_NET_RX_OVERRUN) + 1);
+        }
+        if id < NET_RX_BUFS && st_get(drv, DRV_NET_KIND) == 1 {
+            e1000_rx_rearm(drv, id);
+        } else if id < NET_RX_BUFS {
+            rearmed += 1;
+            let d = qpage + id * 16;
+            write_u64_at(d, (rxbufs + id * 2048) as u64);
+            write_u32_at(d + 8, 2048u32);
+            write_u16_at(d + 12, 2u16);
+            write_u16_at(d + 14, 0u16);
+            let aidx = st_get(drv, DRV_NET_RX_AVAIL);
+            write_u16_at(avail + 4 + (aidx % qsize) * 2, id as u16);
+            write_u16_at(avail + 2, ((aidx + 1) % 65536) as u16);
+            st_set(drv, DRV_NET_RX_AVAIL, aidx + 1);
+        }
+    }
+    if rearmed > 0 {
+        // Phase A (the F8 concurrency root cause, PHASE-A.md):
+        // notify the device that RX buffers are available
+        // again. QEMU's virtio-net stops delivering frames
+        // once it finds no available RX buffer and does not
+        // resume until the guest kicks the RX queue; the old
+        // code re-armed descriptors but never kicked, so one
+        // burst that filled all 8 buffers wedged RX forever
+        // (later SYNs were never delivered to the guest).
+        let base = st_get(drv, DRV_NET_BASE);
+        outw((base + 16) as u16, 0u16); // notify queue 0 (RX)
+    }
+}
+
+// Retransmit (tick-based, main context only): a SYN_SENT
+// socket resends its SYN, a SYN_RCVD child resends its
+// SYN+ACK (Phase A: a half-open child whose peer vanished
+// used to leak its slot forever), an ESTABLISHED socket with
+// unacked data resends the unacked segment, and a FIN_WAIT
+// socket resends its unacked data or its FIN — once a
+// second, up to 5 times; then the socket fails closed
+// (ERR_EIO) and the slot is freed.
+fn net_retransmit(drv: usize, sched: usize) {
+    let ticks = st_get(sched, ST_TICKS);
+    let mut i: usize = 0;
+    while i < NET_MAX_SOCKS {
+        if sk_get(drv, i, SK_TYPE) == SOCK_STREAM {
+            let st = sk_get(drv, i, SK_STATE);
+            if st == TCP_SYN_SENT || st == TCP_SYN_RCVD || st == TCP_FIN_WAIT
+                || (st == TCP_ESTABLISHED && sk_get(drv, i, SK_TX_LEN) > 0)
+            {
+                let last = sk_get(drv, i, SK_TX_TICK);
+                if ticks - last >= 100 {
+                    let retries = sk_get(drv, i, SK_RETRIES);
+                    if retries >= 5 {
+                        if st == TCP_SYN_RCVD || st == TCP_FIN_WAIT {
+                            net_sock_free(drv, i);
+                        } else {
+                            sk_set(drv, i, SK_STATE, TCP_CLOSED);
+                            sk_set(drv, i, SK_ERR, 5);
+                            sk_set(drv, i, SK_LPORT, 0);
+                        }
+                    } else {
+                        sk_set(drv, i, SK_RETRIES, retries + 1);
+                        sk_set(drv, i, SK_TX_TICK, ticks);
+                        if st == TCP_SYN_SENT {
+                            let _ok = net_tcp_send_locked(drv, i, 2, sk_get(drv, i, SK_SND_UNA), 0, 0);
+                        } else if st == TCP_SYN_RCVD {
+                            let _ok = net_tcp_send_locked(drv, i, 18, sk_get(drv, i, SK_SND_UNA), 0, 0);
+                        } else if st == TCP_FIN_WAIT && sk_get(drv, i, SK_TX_LEN) == 0 {
+                            // Data ACKed, FIN still unacked: resend the FIN.
+                            let fseq = sk_get(drv, i, SK_SND_NXT) - 1;
+                            let _ok = net_tcp_send_locked(drv, i, 17, fseq, 0, 0);
+                        } else {
+                            let txb = sk_get(drv, i, SK_TX_BUF);
+                            let txl = sk_get(drv, i, SK_TX_LEN);
+                            let _ok = net_tcp_send_locked(drv, i, 24, sk_get(drv, i, SK_SND_UNA), txb, txl);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+// The network poll (main context only): collect completed
+// RX descriptors, process the queued frames, then retransmit.
+// Try-locks NET_BUSY; a caller that finds it held just skips
+// this poll (the holder finishes a bounded drain and releases
+// it). No allocation, no FS use, bounded work.
+fn net_poll(drv: usize, sched: usize) {
+    if st_get(drv, DRV_NET_OK) != 1 {
+        return;
+    }
+    if !net_lock_try(drv) {
+        return;
+    }
+    st_set(drv, DRV_NET_ITERS, st_get(drv, DRV_NET_ITERS) + 1);
+    net_rx_collect(drv);
+    net_rx_process(drv);
+    net_retransmit(drv, sched);
+    net_unlock(drv);
+}
+
+// The shallow poll (any context, including the syscall
+// handler): only collect completed RX descriptors into the
+// queue. Frame processing stays in main context (see
+// net_rx_process), so this chain stays small enough for a
+// task's kernel stack.
+fn net_poll_collect(drv: usize) {
+    if st_get(drv, DRV_NET_OK) != 1 {
+        return;
+    }
+    if !net_lock_try(drv) {
+        return;
+    }
+    net_rx_collect(drv);
+    net_unlock(drv);
+}
+
+// Send an ICMP echo request to `ip` and wait for the reply
+// (main context: ticks advance, so the wait is time-bounded).
+// Returns true when the matching echo reply arrived.
+fn net_ping(drv: usize, sched: usize, ip: usize) -> bool {
+    if !net_arp_resolve(drv, net_next_hop(drv, ip), 2000000, true) {
+        return false;
+    }
+    let mut req: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const req[0]) as usize };
+    write_u8_at(bp, 8u8); // echo request
+    write_u8_at(bp + 1, 0u8);
+    net_put16(bp, 2, 0u32);
+    net_put16(bp, 4, 7u32);
+    net_put16(bp, 6, 1u32);
+    let mut k: usize = 0;
+    while k < 8 {
+        write_u8_at(bp + 8 + k, (65u8 + (k as u8)));
+        k += 1;
+    }
+    net_put16(bp, 2, net_checksum(bp, 16) as u32);
+    st_set(drv, DRV_NET_PING_ID, 7);
+    st_set(drv, DRV_NET_PING_SEQ, 1);
+    st_set(drv, DRV_NET_PING_OK, 0);
+    if !net_lock_try(drv) {
+        return false;
+    }
+    let ok = net_send_ip_locked(drv, ip, 1, bp, 16);
+    net_unlock(drv);
+    if !ok {
+        return false;
+    }
+    let t0 = st_get(sched, ST_TICKS);
+    loop {
+        net_poll(drv, sched);
+        if st_get(drv, DRV_NET_PING_OK) == 1 {
+            return true;
+        }
+        if st_get(sched, ST_TICKS) - t0 >= 300 {
+            return false;
+        }
+        halt_once();
+    }
+}
+

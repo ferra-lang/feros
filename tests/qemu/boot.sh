@@ -34,7 +34,7 @@
 #     server is up before the shell prompt), and the page-fault
 #     handler line "PAGE FAULT addr=0x0000000500000000 err=0",
 #     then exits 0x21 (33) via the isa-debug-exit device (the test
-#     harness exit; see kernel/main.fer test_exit). The kernel
+#     harness exit; see kernel/src/boot.fer test_exit). The kernel
 #     boots into the shell after the self-tests, so this gate
 #     pipes "halt" on stdin: the shell reads it from the serial
 #     console, exits, and the kernel runs the page-fault test and

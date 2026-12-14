@@ -1,60 +1,74 @@
 #!/usr/bin/env python3
 """gen-user.py — generate each program's single .fer file from
-tools/prelude.fer + its body file.
+tools/prelude.fer + its body file, inside its package directory
+(tools/packages.py registry; docs/FEROS.md §17.1).
 
-Layout (GUI restructure, 2026-12-12):
-  user/               CLI programs: user/src/<name>.body.fer
-                      -> user/<name>.fer
-  gui/display-server/ compositor
-  gui/desktop/        shell (sign-in, launcher, taskbar)
-  gui/apps/           Files/Terminal/Settings app windows
-                      (included into the shell) + gui-apps client
-  gui/ui/             vendored toolkit + display-client helpers
-  tests/guitest/      Phase E gate program
+Generated programs (body at <pkg>/src/<name>.body.fer, output
+<pkg>/<name>.fer, optional <pkg>/src/<name>.crypto.fer prepended):
+  services/httpsd, services/sshd, services/fail2ban, net/dhcp,
+  net/dns (resolve), user/cryptotest, user/acme, user/v6test, user/setup,
+  gui/display-server, gui/desktop, gui/apps (gui-apps),
+  tests/guitest.
+Hand-written programs (user/hello, services/httpd, ...) have no
+body file and are not touched. gui/desktop additionally includes
+gui/ui/*, user/setup/src/setup-core.fer and the gui/apps windows;
+user/setup includes its setup-core.fer (shared with the Desktop
+GUI wizard).
 
-Usage: gen-user.py [name ...]   (default: all bodies)"""
-import glob, os, sys
-os.chdir(os.path.join(os.path.dirname(__file__), ".."))
+Usage: gen-user.py [name ...]   (default: all generated programs)"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from packages import PACKAGES, by_edition_name
+
+os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 prelude = open("tools/prelude.fer").read()
 
-# name -> (body path, output path, extra includes before body)
-REGISTRY = {
-    "desktop": ("gui/desktop/desktop.body.fer",
-                "gui/desktop/desktop.fer",
-                ["gui/ui/display-client.fer", "gui/ui/toolkit.fer",
-                 "gui/ui/inter-atlas.fer", "gui/ui/inter.fer",
-                 "user/src/setup-core.fer",
-                 "gui/apps/files.fer", "gui/apps/terminal.fer",
-                 "gui/apps/settings.fer"]),
-    # First-time setup: console wizard; shares setup-core.fer
-    # with the Desktop GUI wizard (same trigger/apply logic).
-    "setup": ("user/src/setup.body.fer",
-              "user/setup.fer",
-              ["user/src/setup-core.fer"]),
-    "display-server": ("gui/display-server/display-server.body.fer",
-                       "gui/display-server/display-server.fer", []),
-    "gui-apps": ("gui/apps/gui-apps.body.fer",
-                 "gui/apps/gui-apps.fer",
-                 ["gui/ui/display-client.fer", "gui/ui/toolkit.fer"]),
-    "guitest": ("tests/guitest/guitest.body.fer",
-                "tests/guitest/guitest.fer", []),
+# program name -> extra includes before the body
+INCLUDES = {
+    "desktop": ["gui/ui/display-client.fer", "gui/ui/toolkit.fer",
+                "gui/ui/inter-atlas.fer", "gui/ui/inter.fer",
+                "user/setup/src/setup-core.fer",
+                "gui/apps/files.fer", "gui/apps/terminal.fer",
+                "gui/apps/settings.fer", "gui/apps/ime.fer",
+                "gui/apps/monitor.fer"],
+    "setup": ["user/setup/src/setup-core.fer"],
+    "gui-apps": ["gui/ui/display-client.fer", "gui/ui/toolkit.fer"],
 }
 
-def spec(name):
-    if name in REGISTRY:
-        return REGISTRY[name]
-    return (f"user/src/{name}.body.fer", f"user/{name}.fer", [])
 
-names = sys.argv[1:]
-if not names:
-    names = [os.path.basename(p)[:-9]
-             for p in sorted(glob.glob("user/src/*.body.fer"))]
-    names += sorted(REGISTRY)
+def spec(name):
+    pkg = by_edition_name(name, "program")
+    if pkg is None:
+        raise SystemExit(f"gen-user: unknown program '{name}'")
+    d = PACKAGES[pkg]["dir"]
+    # GUI/test packages keep the body at the package root
+    # (gui/desktop/desktop.body.fer); the rest use src/.
+    body = f"{d}/src/{name}.body.fer"
+    if not os.path.exists(body):
+        body = f"{d}/{name}.body.fer"
+    return (body, f"{d}/{name}.fer",
+            INCLUDES.get(name, []), f"{d}/src/{name}.crypto.fer")
+
+
+def generated_names():
+    names = []
+    for pkg, info in PACKAGES.items():
+        if info["kind"] != "program":
+            continue
+        name = info.get("edition", pkg)
+        if os.path.exists(f"{info['dir']}/src/{name}.body.fer") or \
+                os.path.exists(f"{info['dir']}/{name}.body.fer"):
+            names.append(name)
+    return sorted(names)
+
+
+names = sys.argv[1:] or generated_names()
 for name in names:
-    body_path, out_path, includes = spec(name)
+    body_path, out_path, includes, crypto_path = spec(name)
     body = "".join(open(p).read() for p in includes)
     body += open(body_path).read()
-    crypto_path = f"user/src/{name}.crypto.fer"
     if os.path.exists(crypto_path):
         body = open(crypto_path).read() + body
     inc = "".join(f"//   + {p}\n" for p in includes)

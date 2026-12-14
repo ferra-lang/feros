@@ -137,7 +137,7 @@ ferra_free:
     mov (%rdx,%rbx,8), %rax       # evicted block (or 0)
     mov %rdi, (%rdx,%rbx,8)
     inc %rbx
-    and $262143, %rbx
+    and $RINGMASK, %rbx
     mov %rbx, ferra_qidx(%rip)
     pop %rbx
     test %rax, %rax
@@ -185,6 +185,18 @@ ferra_realloc:
 
 def main():
     path = sys.argv[1]
+    # Optional quarantine ring entries (power of two). sshd
+    # gets a larger ring: one session runs x25519 x2 + ECDSA
+    # sign (and a verify child runs two more scalar mults),
+    # whose allocation count wraps the default ring and lets
+    # reuse corrupt live session state. sshd exits per
+    # session, so delayed recycling cannot exhaust its heap.
+    ring = int(sys.argv[2]) if len(sys.argv) > 2 else 262144
+    assert ring & (ring - 1) == 0
+    # Heap bytes after the image (loader PT_NOTE must match;
+    # image + heap must fit the 64 MiB user load region, so
+    # sshd's larger ring pairs with a smaller heap).
+    heap = int(sys.argv[3]) if len(sys.argv) > 3 else 58720256
     s = open(path).read()
     if "ferra_freelist" in s:
         return 0
@@ -196,7 +208,7 @@ def main():
         print(f"patch-alloc: {path}: ferra_str_eq not found")
         return 1
     end = start + m.start() + 1
-    s = s[:start] + ALLOC + s[end:]
+    s = s[:start] + ALLOC.replace('RINGMASK', str(ring - 1)) + s[end:]
     # drop_string passes base (ptr-8); make it pass payload
     # like every other drop helper.
     s = s.replace("    sub $8, %rdi                   # base = ptr - 8\n", "")
@@ -215,14 +227,14 @@ ferra_qidx:
     .section .bss
     .balign 8
 ferra_quarantine:
-    .zero 2097152
-"""
+    .zero %d
+""" % (ring * 8)
     # Stack sits above the quarantine: stack_top/heap_start
     # move up 64 KiB past bss end.
     s = s.replace("__ferra_stack_top = __ferra_bss_end",
                   "__ferra_stack_top = __ferra_bss_end + 65536")
     s = s.replace("__ferra_heap_end = __ferra_heap_start + 16777216",
-                  "__ferra_heap_end = __ferra_heap_start + 58720256")
+                  "__ferra_heap_end = __ferra_heap_start + %d" % heap)
     s = s.replace("__ferra_heap_start = __ferra_bss_end",
                   "__ferra_heap_start = __ferra_bss_end + 65536")
     marker = "__ferra_bss_end:"

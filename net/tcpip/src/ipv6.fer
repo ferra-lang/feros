@@ -1,0 +1,438 @@
+// ---- Phase D: IPv6 (link-local + loopback) ----
+// Scope: fe80::/64 link-local from the MAC (EUI-64), ::1
+// loopback, ICMPv6 echo + neighbor solicitation/advertisement,
+// UDP/TCP over IPv6. Group 2 adds SLAAC: router solicitation/
+// advertisement, one global /64 address (EUI-64 IID), default
+// router, on-link vs next-hop selection. Still no extension
+// headers, fragmentation, DHCPv6 or privacy addresses.
+
+fn v6_ours_hi(drv: usize) -> usize {
+    let pd = pd_page(drv);
+    if pd == 0 {
+        return 0;
+    }
+    st_get(pd, PD_V6_HI)
+}
+
+fn v6_ours_lo(drv: usize) -> usize {
+    let pd = pd_page(drv);
+    if pd == 0 {
+        return 0;
+    }
+    st_get(pd, PD_V6_LO)
+}
+
+fn v6_is_loopback(hi: usize, lo: usize) -> bool {
+    hi == 0 && lo == 1
+}
+
+fn v6_global_hi(drv: usize) -> usize {
+    let pd = pd_page(drv);
+    if pd == 0 {
+        return 0;
+    }
+    st_get(pd, PD_V6_GHI)
+}
+
+fn v6_global_lo(drv: usize) -> usize {
+    let pd = pd_page(drv);
+    if pd == 0 {
+        return 0;
+    }
+    st_get(pd, PD_V6_GLO)
+}
+
+fn v6_is_ours(drv: usize, hi: usize, lo: usize) -> bool {
+    v6_is_loopback(hi, lo)
+        || (hi == v6_ours_hi(drv) && lo == v6_ours_lo(drv))
+        || (v6_global_hi(drv) != 0
+            && hi == v6_global_hi(drv)
+            && lo == v6_global_lo(drv))
+}
+
+// Source address selection: loopback for ::1, link-local for
+// fe80::/10 and multicast, the SLAAC global address for other
+// destinations when configured, else link-local.
+fn v6_src_hi(drv: usize, dst_hi: usize, dst_lo: usize) -> usize {
+    if v6_is_loopback(dst_hi, dst_lo) {
+        return 0;
+    }
+    if (dst_hi >> 54) == 1018 || (dst_hi >> 56) == 255 {
+        return v6_ours_hi(drv);
+    }
+    if v6_global_hi(drv) != 0 {
+        return v6_global_hi(drv);
+    }
+    v6_ours_hi(drv)
+}
+
+fn v6_src_lo(drv: usize, dst_hi: usize, dst_lo: usize) -> usize {
+    if v6_is_loopback(dst_hi, dst_lo) {
+        return 1;
+    }
+    if (dst_hi >> 54) == 1018 || (dst_hi >> 56) == 255 {
+        return v6_ours_lo(drv);
+    }
+    if v6_global_hi(drv) != 0 {
+        return v6_global_lo(drv);
+    }
+    v6_ours_lo(drv)
+}
+
+// On-link: link-local, multicast, or inside the SLAAC /64.
+fn v6_on_link(drv: usize, hi: usize, lo: usize) -> bool {
+    if (hi >> 54) == 1018 || (hi >> 56) == 255 {
+        return true;
+    }
+    v6_global_hi(drv) != 0 && hi == v6_global_hi(drv)
+}
+
+// Next hop for a destination: itself when on-link, else the
+// default router (0,0 when none is known).
+fn v6_next_hop_hi(drv: usize, hi: usize, lo: usize) -> usize {
+    if v6_on_link(drv, hi, lo) {
+        return hi;
+    }
+    let pd = pd_page(drv);
+    if pd == 0 {
+        return 0;
+    }
+    st_get(pd, PD_V6_GW_HI)
+}
+
+fn v6_next_hop_lo(drv: usize, hi: usize, lo: usize) -> usize {
+    if v6_on_link(drv, hi, lo) {
+        return lo;
+    }
+    let pd = pd_page(drv);
+    if pd == 0 {
+        return 0;
+    }
+    st_get(pd, PD_V6_GW_LO)
+}
+
+fn v6_write(buf: usize, off: usize, hi: usize, lo: usize) {
+    net_put32(buf, off, (hi >> 32) as u32);
+    net_put32(buf, off + 4, (hi & 4294967295) as u32);
+    net_put32(buf, off + 8, (lo >> 32) as u32);
+    net_put32(buf, off + 12, (lo & 4294967295) as u32);
+}
+
+fn v6_read_hi(buf: usize, off: usize) -> usize {
+    (net_get32(buf, off) as usize) * 4294967296 + (net_get32(buf, off + 4) as usize)
+}
+
+fn v6_read_lo(buf: usize, off: usize) -> usize {
+    (net_get32(buf, off + 8) as usize) * 4294967296 + (net_get32(buf, off + 12) as usize)
+}
+
+// Pseudo-header checksum accumulator for IPv6.
+fn v6_pseudo_acc(src_hi: usize, src_lo: usize, dst_hi: usize, dst_lo: usize, proto: usize, len: usize) -> u64 {
+    let mut acc: u64 = 0;
+    let mut words: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    let wp: usize = unsafe { (&raw const words[0]) as usize };
+    write_u64_at(wp, src_hi as u64);
+    write_u64_at(wp + 8, src_lo as u64);
+    write_u64_at(wp + 16, dst_hi as u64);
+    write_u64_at(wp + 24, dst_lo as u64);
+    let mut i: usize = 0;
+    while i < 4 {
+        let w = read_u64_at(wp + i * 8);
+        acc = acc + ((w >> 48u64) & 65535u64) + ((w >> 32u64) & 65535u64)
+            + ((w >> 16u64) & 65535u64) + (w & 65535u64);
+        i += 1;
+    }
+    acc + (len as u64) + (proto as u64)
+}
+
+fn neigh_lookup(drv: usize, hi: usize, lo: usize) -> u64 {
+    let pd = pd_page(drv);
+    if pd == 0 {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < 8 {
+        let e = PD_NEIGH + i * 4;
+        if st_get(pd, e + 3) == 1 && st_get(pd, e) == hi && st_get(pd, e + 1) == lo {
+            return st_get(pd, e + 2) as u64;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn neigh_store(drv: usize, hi: usize, lo: usize, mac: u64) {
+    let pd = pd_page(drv);
+    if pd == 0 || mac == 0 {
+        return;
+    }
+    // Skip unspecified/multicast sources.
+    if hi == 0 || (hi >> 56) == 255 {
+        return;
+    }
+    let mut slot: usize = 8;
+    let mut i: usize = 0;
+    while i < 8 {
+        let e = PD_NEIGH + i * 4;
+        if st_get(pd, e + 3) == 1 && st_get(pd, e) == hi && st_get(pd, e + 1) == lo {
+            slot = i;
+        }
+        if slot == 8 && st_get(pd, e + 3) == 0 {
+            slot = i;
+        }
+        i += 1;
+    }
+    if slot == 8 {
+        slot = 0;
+    }
+    let e = PD_NEIGH + slot * 4;
+    st_set(pd, e, hi);
+    st_set(pd, e + 1, lo);
+    st_set(pd, e + 2, mac as usize);
+    st_set(pd, e + 3, 1);
+    if st_get(pd, PD_ND_WAIT) == 1
+        && st_get(pd, PD_ND_HI) == hi
+        && st_get(pd, PD_ND_LO) == lo
+    {
+        st_set(pd, PD_ND_WAIT, 2);
+    }
+}
+
+// Send one IPv6 packet on the wire. Caller holds NET_BUSY.
+// Destination MAC: neighbor cache, or solicited-node/all-nodes
+// multicast mapping for ff02:: destinations.
+fn net_send_ip6_locked(drv: usize, src_hi: usize, src_lo: usize, dst_hi: usize, dst_lo: usize, proto: usize, payload: usize, payload_len: usize) -> bool {
+    if payload_len > 1460 {
+        return false;
+    }
+    let nh_hi = v6_next_hop_hi(drv, dst_hi, dst_lo);
+    let nh_lo = v6_next_hop_lo(drv, dst_hi, dst_lo);
+    let mut mac = if nh_hi == 0 && nh_lo == 0 {
+        0u64
+    } else {
+        neigh_lookup(drv, nh_hi, nh_lo)
+    };
+    if mac == 0 && (dst_hi >> 56) == 255 {
+        // 33:33:xx:xx:xx:xx from the low 32 bits.
+        mac = net_mac_pack(
+            51u8,
+            51u8,
+            ((dst_lo >> 24) & 255) as u8,
+            ((dst_lo >> 16) & 255) as u8,
+            ((dst_lo >> 8) & 255) as u8,
+            (dst_lo & 255) as u8,
+        );
+    }
+    if mac == 0 {
+        return false;
+    }
+    let txbuf = st_get(drv, DRV_NET_TXBUF);
+    let frame = txbuf + 10;
+    net_mac_write(frame, 0, mac);
+    net_mac_write(frame, 6, st_get(drv, DRV_NET_MAC_LO) as u64);
+    net_put16(frame, 12, ETH_IP6 as u32);
+    let ip = frame + 14;
+    net_put32(ip, 0, 1610612736u32); // version 6, TC/flow 0
+    net_put16(ip, 4, payload_len as u32);
+    write_u8_at(ip + 6, proto as u8);
+    write_u8_at(ip + 7, 64u8); // hop limit
+    v6_write(ip, 8, src_hi, src_lo);
+    v6_write(ip, 24, dst_hi, dst_lo);
+    let mut i: usize = 0;
+    while i < payload_len {
+        write_u8_at(ip + 40 + i, read_u8_at(payload + i));
+        i += 1;
+    }
+    net_tx_publish_locked(drv, 10usize + 14 + 40 + payload_len)
+}
+
+// Send a neighbor solicitation for (hi, lo). Caller holds NET_BUSY.
+fn net_send_ns_locked(drv: usize, hi: usize, lo: usize) -> bool {
+    let mut pkt: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const pkt[0]) as usize };
+    write_u8_at(bp, 135u8);
+    write_u8_at(bp + 1, 0u8);
+    net_put16(bp, 2, 0u32);
+    net_put32(bp, 4, 0u32);
+    v6_write(bp, 8, hi, lo);
+    write_u8_at(bp + 24, 1u8); // source link-layer address option
+    write_u8_at(bp + 25, 1u8);
+    net_mac_write(bp, 26, st_get(drv, DRV_NET_MAC_LO) as u64);
+    // solicited-node multicast ff02::1:ffXX:XXXX
+    let mhi = 18375249429625044992usize; // ff02:: (0xff02 << 48), verified in gate
+    let mlo = 33488896usize | (lo & 16777215);
+    let acc = v6_pseudo_acc(v6_ours_hi(drv), v6_ours_lo(drv), mhi, mlo, 58, 32)
+        + net_sum_raw(bp, 32);
+    net_put16(bp, 2, (65535u64 - net_fold(acc)) as u32);
+    net_send_ip6_locked(drv, v6_ours_hi(drv), v6_ours_lo(drv), mhi, mlo, 58, bp, 32)
+}
+
+// TCP segment over IPv6 (or loopback delivery). Caller holds
+// NET_BUSY for the wire path; loopback recursion stays inside.
+fn net_tcp6_send_locked(drv: usize, s: usize, flags: usize, seq: usize, payload: usize, payload_len: usize) -> bool {
+    if payload_len > 1024 {
+        return false;
+    }
+    let dst_hi = sk_get(drv, s, SK_RIP6_HI);
+    let dst_lo = sk_get(drv, s, SK_RIP6_LO);
+    let src_hi = v6_src_hi(drv, dst_hi, dst_lo);
+    let src_lo = v6_src_lo(drv, dst_hi, dst_lo);
+    // Build the segment in a stack buffer (header + payload).
+    // Segment scratch is the socket TX page, not a stack
+    // array: loopback delivery recurses (SYN -> SYN+ACK ->
+    // ACK) and 1.2 KiB stack frames overflow the kernel stack.
+    let tcp = sk_get(drv, s, SK_TX_BUF) + 2048;
+    net_put16(tcp, 0, sk_get(drv, s, SK_LPORT) as u32);
+    net_put16(tcp, 2, sk_get(drv, s, SK_RPORT) as u32);
+    net_put32(tcp, 4, seq as u32);
+    net_put32(tcp, 8, sk_get(drv, s, SK_RCV_NXT) as u32);
+    write_u8_at(tcp + 12, 80u8);
+    write_u8_at(tcp + 13, flags as u8);
+    net_put16(tcp, 14, 4096u32);
+    net_put16(tcp, 16, 0u32);
+    net_put16(tcp, 18, 0u32);
+    let mut i: usize = 0;
+    while i < payload_len {
+        write_u8_at(tcp + 20 + i, read_u8_at(payload + i));
+        i += 1;
+    }
+    let seg_len = 20usize + payload_len;
+    let acc = v6_pseudo_acc(src_hi, src_lo, dst_hi, dst_lo, 6, seg_len)
+        + net_sum_raw(tcp, seg_len);
+    net_put16(tcp, 16, (65535u64 - net_fold(acc)) as u32);
+    if v6_is_ours(drv, dst_hi, dst_lo) {
+        let pd = pd_page(drv);
+        if pd != 0 {
+            st_set(pd, PD_RX6_DST_HI, dst_hi);
+            st_set(pd, PD_RX6_DST_LO, dst_lo);
+        }
+        // Loopback / own address: deliver straight to the
+        // receive state machine as if it arrived on the wire.
+        let mac = st_get(drv, DRV_NET_MAC_LO) as u64;
+        net_rx_tcp(drv, tcp, seg_len, 0, mac, AF_INET6, src_hi, src_lo);
+        return true;
+    }
+    net_send_ip6_locked(drv, src_hi, src_lo, dst_hi, dst_lo, 6, tcp, seg_len)
+}
+
+// UDP datagram over IPv6 (or loopback delivery).
+fn net_udp6_send_locked(drv: usize, s: usize, payload: usize, payload_len: usize) -> bool {
+    if payload_len > 1024 {
+        return false;
+    }
+    let dst_hi = sk_get(drv, s, SK_RIP6_HI);
+    let dst_lo = sk_get(drv, s, SK_RIP6_LO);
+    let src_hi = v6_src_hi(drv, dst_hi, dst_lo);
+    let src_lo = v6_src_lo(drv, dst_hi, dst_lo);
+    let udp = sk_get(drv, s, SK_TX_BUF) + 2048;
+    net_put16(udp, 0, sk_get(drv, s, SK_LPORT) as u32);
+    net_put16(udp, 2, sk_get(drv, s, SK_RPORT) as u32);
+    net_put16(udp, 4, (8usize + payload_len) as u32);
+    net_put16(udp, 6, 0u32);
+    let mut i: usize = 0;
+    while i < payload_len {
+        write_u8_at(udp + 8 + i, read_u8_at(payload + i));
+        i += 1;
+    }
+    let seg_len = 8usize + payload_len;
+    let acc = v6_pseudo_acc(src_hi, src_lo, dst_hi, dst_lo, 17, seg_len)
+        + net_sum_raw(udp, seg_len);
+    let mut c = 65535u64 - net_fold(acc);
+    if c == 0 {
+        c = 65535;
+    }
+    net_put16(udp, 6, c as u32);
+    if v6_is_ours(drv, dst_hi, dst_lo) {
+        net_rx_udp(drv, udp, seg_len, 0, AF_INET6, src_hi, src_lo);
+        return true;
+    }
+    net_send_ip6_locked(drv, src_hi, src_lo, dst_hi, dst_lo, 17, udp, seg_len)
+}
+
+
+// Router Solicitation (type 133) to ff02::2 from link-local.
+// Caller holds NET_BUSY.
+fn net_send_rs_locked(drv: usize) -> bool {
+    let mut pkt: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    let bp: usize = unsafe { (&raw const pkt[0]) as usize };
+    write_u8_at(bp, 133u8);
+    write_u8_at(bp + 1, 0u8);
+    net_put16(bp, 2, 0u32);
+    net_put32(bp, 4, 0u32);
+    write_u8_at(bp + 8, 1u8); // source link-layer address
+    write_u8_at(bp + 9, 1u8);
+    net_mac_write(bp, 10, st_get(drv, DRV_NET_MAC_LO) as u64);
+    let mhi = 18375249429625044992usize; // ff02::
+    let acc = v6_pseudo_acc(v6_ours_hi(drv), v6_ours_lo(drv), mhi, 2, 58, 16)
+        + net_sum_raw(bp, 16);
+    net_put16(bp, 2, (65535u64 - net_fold(acc)) as u32);
+    net_send_ip6_locked(drv, v6_ours_hi(drv), v6_ours_lo(drv), mhi, 2, 58, bp, 16)
+}
+
+// Router Advertisement (type 134): learn the default router
+// and, from a Prefix Information option with the A flag and
+// a /64 prefix, form the SLAAC global address (prefix +
+// EUI-64 IID). Caller holds NET_BUSY (RX path).
+fn v6_handle_ra(
+    drv: usize,
+    icmp: usize,
+    icmp_len: usize,
+    src_hi: usize,
+    src_lo: usize,
+    src_mac: u64,
+) {
+    if icmp_len < 16 {
+        return;
+    }
+    // Source must be link-local (RFC 4861).
+    if (src_hi >> 54) != 1018 {
+        return;
+    }
+    let pd = pd_page(drv);
+    if pd == 0 {
+        return;
+    }
+    let lifetime = net_get16(icmp, 6) as usize;
+    if lifetime != 0 {
+        st_set(pd, PD_V6_GW_HI, src_hi);
+        st_set(pd, PD_V6_GW_LO, src_lo);
+        neigh_store(drv, src_hi, src_lo, src_mac);
+    }
+    let ticks = st_get(sched_addr(), ST_TICKS);
+    let mut o: usize = 16;
+    while o + 2 <= icmp_len {
+        let otype = read_u8_at(icmp + o) as usize;
+        let olen = (read_u8_at(icmp + o + 1) as usize) * 8;
+        if olen == 0 || o + olen > icmp_len {
+            break;
+        }
+        if otype == 3 && olen >= 32 {
+            let plen = read_u8_at(icmp + o + 2) as usize;
+            let flags = read_u8_at(icmp + o + 3) as usize;
+            let valid = net_get32(icmp, o + 4) as usize;
+            let pref = net_get32(icmp, o + 8) as usize;
+            let p_hi = v6_read_hi(icmp, o + 16);
+            // Autonomous /64 only; ignore link-local/multicast
+            // prefixes and zero valid lifetime (deprecation
+            // removes the address).
+            if plen == 64 && (flags & 64) != 0 && p_hi != 0
+                && (p_hi >> 54) != 1018 && (p_hi >> 56) != 255
+            {
+                if valid == 0 {
+                    if st_get(pd, PD_V6_GHI) == p_hi {
+                        st_set(pd, PD_V6_GHI, 0);
+                        st_set(pd, PD_V6_GLO, 0);
+                    }
+                } else {
+                    st_set(pd, PD_V6_GHI, p_hi);
+                    st_set(pd, PD_V6_GLO, v6_ours_lo(drv));
+                    st_set(pd, PD_V6_PLEN, 64);
+                    st_set(pd, PD_V6_VALID_UNTIL, ticks + valid * 100);
+                    st_set(pd, PD_V6_PREF_UNTIL, ticks + pref * 100);
+                    serial_write("SLAAC global address configured\r\n");
+                }
+            }
+        }
+        o += olen;
+    }
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """gen_httpd_strs.py — generate the fixed-string poke functions for
-user/httpd.fer (F8).
+services/httpd/httpd.fer (F8).
 
 Ring-3 user programs have no readable .rodata (F3.md D8), so every
 fixed string httpd needs (status lines, headers, MIME values, JSON
@@ -8,7 +8,7 @@ pieces, console messages) is poked byte by byte into a buffer at
 runtime. Writing those pokes by hand is error-prone, so this script
 emits them: one function per string, `s_<name>(p, o) -> usize`,
 which pokes the string at buffer `p` + offset `o` and returns the
-new offset. Paste the output into user/httpd.fer between the
+new offset. Paste the output into services/httpd/httpd.fer between the
 `HTTPD STRS BEGIN/END` markers (like tools/gen_shell.py for the
 kernel's shell strings).
 

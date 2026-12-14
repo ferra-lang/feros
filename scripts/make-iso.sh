@@ -10,7 +10,11 @@
 # not included yet (no grub-efi image, no EFI stub in the kernel).
 #
 # Usage: ./scripts/make-iso.sh [kernel.elf] [out.iso]
+#          [slot-a.elf slot-b.elf boot.conf]
 #   defaults: build/feros.elf -> build/feros.iso (legacy Server paths).
+#   With the three optional A/B arguments the ISO also carries
+#   /boot/feros-a.elf, /boot/feros-b.elf and /boot/boot.conf, and
+#   GRUB selects the slot from boot.conf (see boot/grub/grub.cfg).
 #   Edition builds pass e.g. build/desktop/feros-desktop.elf
 #   build/desktop/feros-desktop.iso.
 # Needs: grub-mkrescue (grub-common + grub-pc-bin) and xorriso.
@@ -38,5 +42,11 @@ rm -rf "$OUT_DIR/iso"
 mkdir -p "$OUT_DIR/iso/boot/grub"
 cp "$KERNEL_ELF" "$OUT_DIR/iso/boot/feros.elf"
 cp boot/grub/grub.cfg "$OUT_DIR/iso/boot/grub/grub.cfg"
+if [ $# -ge 5 ]; then
+    cp "$3" "$OUT_DIR/iso/boot/feros-a.elf"
+    cp "$4" "$OUT_DIR/iso/boot/feros-b.elf"
+    cp "$5" "$OUT_DIR/iso/boot/boot.conf"
+    echo "A/B ISO: slot kernels + boot.conf included"
+fi
 grub-mkrescue -o "$OUT_ISO" "$OUT_DIR/iso" 2>"$OUT_DIR/mkrescue.log"
 echo "built $OUT_ISO ($(wc -c < "$OUT_ISO") bytes)"

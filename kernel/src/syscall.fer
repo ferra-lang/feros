@@ -1,0 +1,502 @@
+// F3: a fault in a ring-3 task (e.g. a privileged instruction
+// such as cli, or a bad memory access) kills only that task:
+// record the fault, mark the task finished with exit code
+// 128+vec, and schedule the next task. The kernel survives.
+fn user_fault(sched: usize, vec: usize, err: usize, saved_sp: usize) -> usize {
+    let id = st_get(sched, ST_CURRENT);
+    st_set(sched, ST_UFAULT_VEC, vec);
+    st_set(sched, ST_UFAULT_TASK, id);
+    st_set(sched, ST_UFAULT_COUNT, st_get(sched, ST_UFAULT_COUNT) + 1);
+    st_set(sched, task_word(id, TASK_STATE), TASK_FINISHED);
+    st_set(sched, task_word(id, TASK_WAKE), st_get(sched, ST_TICKS));
+    st_set(sched, task_word(id, TASK_EXIT), 128usize + vec);
+    serial_write("USER FAULT vec=");
+    serial_write_dec(vec as u64);
+    serial_write(" task=");
+    serial_write_dec(id as u64);
+    serial_write(" cr2=0x");
+    serial_write_hex(read_cr2() as u64);
+    serial_write(" rip=0x");
+    serial_write_hex(read_u64_at(saved_sp + 136));
+    // Group 3 diagnostics: error code (P/U/I bits), the task's
+    // PML4 and the leaf PTE for RIP distinguish a stale-CR3
+    // fetch (supervisor leaf) from a not-present image page.
+    serial_write(" err=");
+    serial_write_dec(err as u64);
+    let fpml4 = task_pml4(sched, id);
+    serial_write(" pml4=0x");
+    serial_write_hex(fpml4 as u64);
+    serial_write(" pte=0x");
+    serial_write_hex(pt_walk_pml4(fpml4, read_u64_at(saved_sp + 136) as usize));
+    serial_write("\r\n");
+    schedule(sched, saved_sp)
+}
+
+// F3: is one page of user memory valid for user access? Walk the
+// page tables from the kernel PML4 (stored in the state page):
+// every level must be present, and the leaf must also carry the
+// user bit. A kernel page (no user bit), an unmapped page, or a
+// missing intermediate level all fail — so a bad user pointer
+// can never be followed by the kernel.
+fn page_is_user(pml4: usize, virt: usize) -> bool {
+    if pml4 == 0 {
+        return false;
+    }
+    let pml4e = read_u64_at(pml4 + ((virt >> 39) & 511) * 8);
+    if pml4e & 1u64 == 0u64 {
+        return false;
+    }
+    let pdpt = (pml4e as usize) & PAGE_MASK;
+    let pdpte = read_u64_at(pdpt + ((virt >> 30) & 511) * 8);
+    if pdpte & 1u64 == 0u64 {
+        return false;
+    }
+    let pd = (pdpte as usize) & PAGE_MASK;
+    let pde = read_u64_at(pd + ((virt >> 21) & 511) * 8);
+    if pde & 1u64 == 0u64 {
+        return false;
+    }
+    if pde & 128u64 != 0u64 {
+        return (pde & 4u64) != 0u64;
+    }
+    let tab = (pde as usize) & PAGE_MASK;
+    let pte = read_u64_at(tab + ((virt >> 12) & 511) * 8);
+    (pte & 1u64) != 0u64 && (pte & 4u64) != 0u64
+}
+
+// F3: is the whole user buffer [ptr, ptr+len) valid for user
+// access? Every page it touches must pass page_is_user. A
+// wrapping range (ptr+len overflows) is rejected.
+fn user_ptr_ok(sched: usize, ptr: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if len > 65536 {
+        return false;
+    }
+    let end = ptr + len;
+    if end < ptr {
+        return false;
+    }
+    let pml4 = task_pml4(sched, st_get(sched, ST_CURRENT));
+    if pml4 == 0 {
+        return false;
+    }
+    let mut p = ptr & PAGE_MASK;
+    let last = (end - 1) & PAGE_MASK;
+    loop {
+        if !page_is_user(pml4, p) {
+            return false;
+        }
+        if p == last {
+            break;
+        }
+        p += 4096;
+    }
+    true
+}
+
+// F3: write syscall (fd 1 = serial console). Returns the byte
+// count, or a negative errno.
+// F5: fd 2 (stderr) is the console too; fd >= 3 is a VFS file
+// (vfs_write_fd). fd 0 is read-only.
+fn kern_write(sched: usize, fd: usize, ptr: usize, len: usize) -> i64 {
+    if fd != 1 && fd != 2 && fd < VFS_FD_BASE {
+        return ERR_BADF;
+    }
+    if !user_ptr_ok(sched, ptr, len) {
+        return ERR_EFAULT;
+    }
+    let cur = st_get(sched, ST_CURRENT);
+    // Desktop UI: stdout/stderr redirected to a named pipe
+    // (Terminal app) wins over the service log redirect.
+    if fd == 1 || fd == 2 {
+        let out_ep = ta_get(sched, TA_STDIO, cur) >> 16;
+        if out_ep != 0 {
+            return stdio_write(sched, out_ep - 1, ptr, len);
+        }
+    }
+    // Phase C: service stdout/stderr goes to the log file init
+    // opened for it (TA_LOGFD), optionally teed to the console.
+    let logfd = ta_get(sched, TA_LOGFD, cur);
+    if (fd == 1 || fd == 2) && logfd != 0 {
+        let vfs = st_get(sched, ST_VFS);
+        if vfs == 0 {
+            return ERR_BADF;
+        }
+        if !vfs_lock_try_syscall(vfs) {
+            // The syscall handler runs with interrupts off, so
+            // blocking here would deadlock against main holding
+            // the VFS lock (e.g. starting the next service).
+            // Buffer into the service's log ring instead; init
+            // flushes it in svc_tick. Overflow drops bytes.
+            let sup = st_get(sched, ST_SUP);
+            let mut svc = ta_get(sched, TA_SVC, cur);
+            if svc == 0 && sup != 0 {
+                // A service's child (e.g. a cron job) inherits
+                // the log fd but is not itself supervised: find
+                // the owning service by its log fd so its output
+                // can use the same ring buffer.
+                let mut si: usize = 0;
+                while si < 8 {
+                    if svc_get(sup, si, SVC_LOGFD) & 65535 == logfd & 65535
+                        && svc_get(sup, si, SVC_LOGFD) != 0
+                    {
+                        svc = si + 1;
+                    }
+                    si += 1;
+                }
+            }
+            if sup != 0 && svc != 0 {
+                let i = svc - 1;
+                let ring = sup + 12288 + i * 1024;
+                let mut rlen = svc_get(sup, i, SVC_RING_LEN);
+                let mut q: usize = 0;
+                while q < len && rlen < 1024 {
+                    write_u8_at(ring + rlen, read_u8_at(ptr + q));
+                    rlen += 1;
+                    q += 1;
+                }
+                svc_set(sup, i, SVC_RING_LEN, rlen);
+                if logfd & 65536 == 0 {
+                    return len as i64;
+                }
+            } else if logfd & 65536 == 0 {
+                return ERR_EAGAIN;
+            }
+        } else {
+            vfs_set_caller(vfs, 0, 0, 0);
+            let r = vfs_write_fd(vfs, logfd & 65535, ptr, len);
+            vfs_lock_release(vfs);
+            if logfd & 65536 == 0 {
+                return r;
+            }
+        }
+        // tee: fall through to the console write as well
+    } else if fd >= VFS_FD_BASE {
+        let vfs = st_get(sched, ST_VFS);
+        if vfs == 0 {
+            return ERR_BADF;
+        }
+        if !vfs_lock_try_syscall(vfs) {
+            return ERR_EAGAIN;
+        }
+        vfs_set_caller_task(sched, vfs, cur);
+        let r = vfs_write_fd(vfs, fd, ptr, len);
+        vfs_lock_release(vfs);
+        return r;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        serial_write_byte(read_u8_at(ptr + i));
+        i += 1;
+    }
+    len as i64
+}
+
+// F3: read syscall (fd 0 = console input). Non-blocking:
+// returns the bytes available right now (0 when nothing has
+// been typed — the caller must poll or sleep and retry).
+// F4: once the drivers are initialised (ST_DRV != 0), input
+// comes from the interrupt-driven rings — the keyboard ring
+// first, then the serial ring — and the UART is never polled
+// directly: a poll could race the IRQ handler for the receiver
+// register. Before the drivers exist (the F3 phase) the old
+// direct poll runs, so the F3 read test still passes.
+// F5: fd >= 3 is a VFS file (vfs_read_fd). Other fds are bad.
+// Returns a negative errno on a bad fd or a bad user pointer.
+fn kern_read(sched: usize, fd: usize, ptr: usize, len: usize) -> i64 {
+    if fd != 0 && fd < VFS_FD_BASE {
+        return ERR_BADF;
+    }
+    if !user_ptr_ok(sched, ptr, len) {
+        return ERR_EFAULT;
+    }
+    if fd >= VFS_FD_BASE {
+        let vfs = st_get(sched, ST_VFS);
+        if vfs == 0 {
+            return ERR_BADF;
+        }
+        if !vfs_lock_try_syscall(vfs) {
+            return ERR_EAGAIN;
+        }
+        vfs_set_caller_task(sched, vfs, st_get(sched, ST_CURRENT));
+        let r = vfs_read_fd(vfs, fd, ptr, len);
+        vfs_lock_release(vfs);
+        return r;
+    }
+    // Desktop UI: stdin redirected from a named pipe (Terminal
+    // app) bypasses console ownership entirely.
+    let in_ep = ta_get(sched, TA_STDIO, st_get(sched, ST_CURRENT)) & 65535;
+    if in_ep != 0 {
+        return stdio_read(sched, in_ep - 1, ptr, len);
+    }
+    // Phase C: console input belongs to the session process;
+    // daemons (log-redirected) get EOF and other processes get
+    // nothing, so a background service cannot steal keystrokes.
+    let cur = st_get(sched, ST_CURRENT);
+    if ta_get(sched, TA_LOGFD, cur) != 0 {
+        return 0;
+    }
+    let console_proc = st_get(sched, ST_CONSOLE_PROC);
+    if console_proc != 0 && cur_proc(sched) != console_proc {
+        return 0;
+    }
+    let drv = st_get(sched, ST_DRV);
+    if drv == 0 {
+        // F3 path: poll COM1 directly (no driver yet).
+        let mut n0: usize = 0;
+        while n0 < len {
+            // LSR bit 0 (data ready) clear means no byte is waiting.
+            // An unconnected UART floats to 0xFF (every bit set),
+            // which is not real input: treat it as no data.
+            let lsr = inb(COM1_LSR);
+            if lsr == 255u8 || lsr & 1u8 == 0u8 {
+                break;
+            }
+            write_u8_at(ptr + n0, inb(COM1_DATA));
+            n0 += 1;
+        }
+        return n0 as i64;
+    }
+    // Phase E: while the display server owns input, PS/2 keys
+    // stay in the ring for SYS_INPUT poll (focused GUI client);
+    // serial bytes still reach the shell.
+    let kbd_to_gui = input_owned(sched, drv);
+    let mut n: usize = 0;
+    while n < len {
+        let k = if kbd_to_gui { -1i64 } else { kbd_pop(drv) };
+        if k >= 0 {
+            write_u8_at(ptr + n, k as u8);
+            n += 1;
+        } else {
+            let s = serial_pop(drv);
+            if s >= 0 {
+                write_u8_at(ptr + n, s as u8);
+                n += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    // Group 1 PTY line discipline: kernel echoes serial input
+    // (the shell reader suppresses its own echo when PTY on).
+    if n > 0 && ta_get(sched, TA_PTY, cur) & 1 == 1 {
+        pty_echo(sched, ptr, n);
+    }
+    n as i64
+}
+
+// F4: disk read/write syscalls (SYS_DISK_READ /
+// SYS_DISK_WRITE). Args: rdi = first sector (LBA), rsi =
+// user buffer, rdx = sector count (1..8). The user buffer
+// must hold count*512 bytes and pass user-pointer validation;
+// the transfer goes through the preallocated driver buffer
+// (blk_rw). Returns the sector count, or a negative errno
+// (-19 no disk, -22 bad count, -14 bad pointer, -5 I/O error).
+fn kern_disk_read(sched: usize, lba: usize, ptr: usize, count: usize) -> i64 {
+    // Phase C: raw disk access bypasses file permissions.
+    if cur_uid(sched) != 0 {
+        return ERR_PERM;
+    }
+    let drv = st_get(sched, ST_DRV);
+    if drv == 0 || st_get(drv, DRV_BLK_OK) != 1 {
+        return ERR_NODEV;
+    }
+    if count == 0 || count > BLK_MAX_SECTORS {
+        return ERR_EINVAL;
+    }
+    if !user_ptr_ok(sched, ptr, count * BLK_SECTOR) {
+        return ERR_EFAULT;
+    }
+    if !blk_rw(drv, false, lba, count) {
+        return ERR_EIO;
+    }
+    let data = st_get(drv, DRV_BLK_BUF) + 16;
+    let mut i: usize = 0;
+    while i < count * BLK_SECTOR {
+        write_u8_at(ptr + i, read_u8_at(data + i));
+        i += 1;
+    }
+    count as i64
+}
+
+fn kern_disk_write(sched: usize, lba: usize, ptr: usize, count: usize) -> i64 {
+    // Phase C: raw disk access bypasses file permissions.
+    if cur_uid(sched) != 0 {
+        return ERR_PERM;
+    }
+    let drv = st_get(sched, ST_DRV);
+    if drv == 0 || st_get(drv, DRV_BLK_OK) != 1 {
+        return ERR_NODEV;
+    }
+    if count == 0 || count > BLK_MAX_SECTORS {
+        return ERR_EINVAL;
+    }
+    if !user_ptr_ok(sched, ptr, count * BLK_SECTOR) {
+        return ERR_EFAULT;
+    }
+    let data = st_get(drv, DRV_BLK_BUF) + 16;
+    let mut i: usize = 0;
+    while i < count * BLK_SECTOR {
+        write_u8_at(data + i, read_u8_at(ptr + i));
+        i += 1;
+    }
+    if !blk_rw(drv, true, lba, count) {
+        return ERR_EIO;
+    }
+    count as i64
+}
+
+
+// Group 1: SYS_STATS(buf, len) — process/resource snapshot for
+// `top` and the Desktop System Monitor. Header (8 u64 words):
+// ticks, total_pages, free_pages, task_count, switches, current,
+// page_size, 0. Then one 16-word record per task slot:
+// pid, uid, gid, state (0 ready, 1 sleeping, 2 finished,
+// 3 blocked, 4 stopped, 5 running), cpu_ticks, resident_pages
+// (mapped image+heap+stack pages), parent, start_tick, ring,
+// proc, command[32 bytes in words 10..13], exit_code, svc.
+// Returns the task count, or a negative errno. Any user may read
+// it (like /proc): it exposes no memory contents or secrets.
+fn kern_stats(sched: usize, buf: usize, len: usize) -> i64 {
+    if len < 2112 || !user_ptr_ok(sched, buf, 2112) {
+        return ERR_EFAULT;
+    }
+    let count = st_get(sched, ST_COUNT);
+    write_u64_at(buf, st_get(sched, ST_TICKS) as u64);
+    write_u64_at(buf + 8, st_get(sched, ST_RAM_TOTAL) as u64);
+    write_u64_at(buf + 16, st_get(sched, ST_RAM_FREE) as u64);
+    write_u64_at(buf + 24, count as u64);
+    write_u64_at(buf + 32, st_get(sched, ST_SWITCHES) as u64);
+    write_u64_at(buf + 40, st_get(sched, ST_CURRENT) as u64);
+    write_u64_at(buf + 48, 4096u64);
+    write_u64_at(buf + 56, 0u64);
+    let cur = st_get(sched, ST_CURRENT);
+    let mut i: usize = 0;
+    while i < MAX_TASKS {
+        let rec = buf + 64 + i * 128;
+        let mut w: usize = 0;
+        while w < 16 {
+            write_u64_at(rec + w * 8, 0u64);
+            w += 1;
+        }
+        if i < count {
+            let state = st_get(sched, task_word(i, TASK_STATE));
+            let shown = if i == cur && state == TASK_READY {
+                5usize
+            } else {
+                state
+            };
+            // Resident pages: ELF load list (image+heap+argv+
+            // page tables) of the owning process + stacks.
+            let proc = ta_get(sched, TA_PROC, i);
+            let mut list = ta_get(sched, TA_LOADLIST, i);
+            if list == 0 && proc < MAX_TASKS {
+                list = ta_get(sched, TA_LOADLIST, proc);
+            }
+            let mut resident: usize = 0;
+            if list != 0 {
+                resident = st_get(list, 0);
+            }
+            if st_get(sched, task_word(i, TASK_STACK)) != 0 {
+                resident += TASK_KSTACK_PAGES;
+            }
+            if st_get(sched, task_word(i, TASK_USTACK)) != 0 {
+                resident += TASK_STACK_PAGES;
+            }
+            write_u64_at(rec, i as u64);
+            write_u64_at(rec + 8, ta_get(sched, TA_UID, i) as u64);
+            write_u64_at(rec + 16, ta_get(sched, TA_GID, i) as u64);
+            write_u64_at(rec + 24, shown as u64);
+            write_u64_at(rec + 32, ta_get(sched, TA_CPU, i) as u64);
+            write_u64_at(rec + 40, resident as u64);
+            write_u64_at(rec + 48, ta_get(sched, TA_PARENT, i) as u64);
+            write_u64_at(rec + 56, ta_get(sched, TA_START, i) as u64);
+            write_u64_at(rec + 64, st_get(sched, task_word(i, TASK_RING)) as u64);
+            write_u64_at(rec + 72, proc as u64);
+            let cmd = sched + (TA_CMD + i * 4) * 8;
+            let mut c: usize = 0;
+            while c < 32 {
+                write_u8_at(rec + 80 + c, read_u8_at(cmd + c));
+                c += 1;
+            }
+            if read_u8_at(rec + 80) == 0u8 {
+                // Kernel/main/embedded tasks have no ELF path.
+                let name = if i == 0 { "kernel-init" } else { "kernel-task" };
+                let mut k: usize = 0;
+                while k < (name.len() as usize) {
+                    write_u8_at(rec + 80 + k, name[k] as u8);
+                    k += 1;
+                }
+            }
+            write_u64_at(rec + 112, st_get(sched, task_word(i, TASK_EXIT)) as u64);
+            write_u64_at(rec + 120, ta_get(sched, TA_SVC, i) as u64);
+        }
+        i += 1;
+    }
+    count as i64
+}
+
+// Group 2: SYS_SERVICE op 0 — supervisor snapshot for
+// /bin/service list/status. Header (8 words): count, ticks,
+// record size (224), 0... Then one 224-byte record per
+// service: state, enabled, want, task, uid, gid, restarts,
+// restart policy, start_tick, last_exit (10 words), then
+// name[32] at +80, command[64] at +112, user[32] at +176.
+// State: 0 idle, 1 running, 2 stopped/done, 3 restart
+// pending. Any user may read it (like SYS_STATS).
+fn kern_service_list(sched: usize, buf: usize, len: usize) -> i64 {
+    if len < 1856 || !user_ptr_ok(sched, buf, 1856) {
+        return ERR_EFAULT;
+    }
+    let sup = st_get(sched, ST_SUP);
+    let count = if sup == 0 { 0usize } else { st_get(sup, 0) };
+    write_u64_at(buf, count as u64);
+    write_u64_at(buf + 8, st_get(sched, ST_TICKS) as u64);
+    write_u64_at(buf + 16, 224u64);
+    let mut w: usize = 3;
+    while w < 8 {
+        write_u64_at(buf + w * 8, 0u64);
+        w += 1;
+    }
+    let mut i: usize = 0;
+    while i < 8 {
+        let rec = buf + 64 + i * 224;
+        let mut q: usize = 0;
+        while q < 224 {
+            write_u8_at(rec + q, 0u8);
+            q += 1;
+        }
+        if i < count {
+            let base = svc_base(sup, i);
+            write_u64_at(rec, svc_get(sup, i, SVC_STATE) as u64);
+            write_u64_at(rec + 8, svc_get(sup, i, SVC_ENABLED) as u64);
+            write_u64_at(rec + 16, svc_get(sup, i, SVC_WANT) as u64);
+            write_u64_at(rec + 24, svc_get(sup, i, SVC_TASK) as u64);
+            write_u64_at(rec + 32, svc_get(sup, i, SVC_UID) as u64);
+            write_u64_at(rec + 40, svc_get(sup, i, SVC_GID) as u64);
+            write_u64_at(rec + 48, svc_get(sup, i, SVC_RESTARTS) as u64);
+            write_u64_at(rec + 56, svc_get(sup, i, SVC_RESTART) as u64);
+            write_u64_at(rec + 64, svc_get(sup, i, SVC_START_TICK) as u64);
+            write_u64_at(rec + 72, svc_get(sup, i, SVC_LAST_EXIT) as u64);
+            q = 0;
+            while q < 32 {
+                write_u8_at(rec + 80 + q, read_u8_at(base + q));
+                q += 1;
+            }
+            q = 0;
+            while q < 64 {
+                write_u8_at(rec + 112 + q, read_u8_at(base + 32 + q));
+                q += 1;
+            }
+            q = 0;
+            while q < 32 {
+                write_u8_at(rec + 176 + q, read_u8_at(base + 160 + q));
+                q += 1;
+            }
+        }
+        i += 1;
+    }
+    count as i64
+}

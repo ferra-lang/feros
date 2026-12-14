@@ -1,0 +1,74 @@
+// ---- /bin/burn: CPU / memory load generator (Group 1 gate) ----
+//   burn cpu [secs]      busy-loop (default 30 s)
+//   burn mem [mib] [secs] allocate + touch mib MiB, then sleep
+// Used to gate SYS_STATS / top / System Monitor with a process
+// whose CPU ticks and resident pages must stand out. The 16 MiB
+// heap note in burn-gnu.ld makes the mem resident set real.
+
+fn burn_secs(idx: usize, def: usize) -> usize {
+    if argc() > idx {
+        let p = argv_ptr(idx);
+        let n = parse_num(p, buf_len(p));
+        if n > 0 {
+            return n;
+        }
+    }
+    def
+}
+
+fn main() {
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut si: usize = 0;
+    while si < 1024 {
+        scratch_vec.push(0u64);
+        si += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    let mode = if argc() >= 2 { argv_ptr(1) } else { 0usize };
+    if mode != 0 && buf_eq_str(mode, buf_len(mode), "mem") {
+        let mib = burn_secs(2, 8);
+        let secs = burn_secs(3, 30);
+        let mut v: Vec<u64> = Vec::new();
+        let words = mib * 131072;
+        let mut i: usize = 0;
+        while i < words {
+            v.push(i as u64);
+            i += 1;
+        }
+        // Touch every page again so the allocation is resident,
+        // not just reserved in the bump heap.
+        let base: usize = unsafe { (&raw const v[0]) as usize };
+        let mut sum: usize = 0;
+        let mut off: usize = 0;
+        while off < mib * 1048576 {
+            sum += peek(base, off) as usize;
+            off += 4096;
+        }
+        print_str("burn mem mib=");
+        print_num(mib);
+        print_str(" sum=");
+        print_num(sum % 1000);
+        print_str("\r\n");
+        sleep_ms(secs * 1000);
+        print_str("burn mem done\r\n");
+        exit(0);
+    }
+    let secs = burn_secs(2, 30);
+    print_str("burn cpu secs=");
+    print_num(secs);
+    print_str("\r\n");
+    let end = ticks() + secs * 100;
+    let mut x: usize = 1;
+    while ticks() < end {
+        let mut i: usize = 0;
+        while i < 100000 {
+            x = (x * 1103515245 + 12345) % 2147483648;
+            i += 1;
+        }
+    }
+    print_str("burn cpu done x=");
+    print_num(x % 1000);
+    print_str("\r\n");
+    exit(0);
+}

@@ -1,0 +1,446 @@
+// ---- F2: task creation and entry ----
+
+fn task_trampoline_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, task_trampoline", out("rax") v);
+    }
+    v
+}
+
+// Call a task entry function with the task id as its argument.
+// The entry address is a runtime value (there are no fn pointers
+// in Ferra), so the call goes through a register.
+fn call_entry(entry: usize, arg: usize) {
+    // SAFETY: calls a kernel-chosen task entry point with its task id; entry comes from the task table, not user data.
+    unsafe {
+        asm!("call {0}", in("rcx") entry, in("rdi") arg);
+    }
+}
+
+// The first code a new task runs. Entered by iretq from the
+// stub's restore path (RIP = this function, RFLAGS with IF set,
+// on the task's own stack). Finds this task's entry function and
+// calls it with the task id; when it returns, the task is
+// finished and this yields forever (the scheduler never picks a
+// finished task again, so the loop body runs once).
+fn task_trampoline() {
+    let sched = sched_addr();
+    let id = st_get(sched, ST_CURRENT);
+    let entry = st_get(sched, task_word(id, TASK_ENTRY));
+    call_entry(entry, id);
+    st_set(sched, task_word(id, TASK_WAKE), st_get(sched, ST_TICKS));
+    st_set(sched, task_word(id, TASK_STATE), TASK_FINISHED);
+    loop {
+        yield_now();
+    }
+}
+
+// F6: find a free task slot. A fresh slot first (count below
+// MAX_TASKS); otherwise a reaped slot — FINISHED with both stacks
+// freed by reap_user_task. Slot 0 (main) is never returned.
+// Returns 0 when no slot is free.
+fn sched_free_slot(sched: usize) -> usize {
+    let count = st_get(sched, ST_COUNT);
+    if count < MAX_TASKS {
+        return count;
+    }
+    let mut i: usize = 1;
+    while i < MAX_TASKS {
+        if st_get(sched, task_word(i, TASK_STATE)) == TASK_FINISHED
+            && st_get(sched, task_word(i, TASK_STACK)) == 0
+            && st_get(sched, task_word(i, TASK_USTACK)) == 0
+            && ta_get(sched, TA_LOADLIST, i) == 0
+            && ta_get(sched, TA_SVC, i) == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    let none: usize = 0;
+    none
+}
+
+// A bare yield: the `int 129` software interrupt, without
+// touching the yield counter (used by the trampoline's finish
+// loop, where the count must not move after the task finished).
+fn yield_now() {
+    // SAFETY: software interrupt to the kernel's own IDT gate; no user-controlled vector.
+    unsafe {
+        asm!("int 129");
+    }
+}
+
+// Spawn a task running `entry` (a `fn(id: usize)` address, from
+// the task_*_addr helpers). Returns the task id (>= 1), or 0 on
+// failure (no free slot, or no pages for the stack). The stack
+// is 3 PMM pages: the lowest is unmapped as a guard page, so a
+// stack overflow faults instead of corrupting the page below;
+// the stack stays allocated in the PMM, only its mapping is
+// removed. The context is fabricated in the exact layout the
+// stub's restore path expects (kernel/isr.s): 15 zeroed GPRs,
+// vec, err, RIP=task_trampoline, CS=0x08, RFLAGS=0x202 (IF set),
+// RSP, SS=0x10.
+fn sched_spawn(sched: usize, pmm: &mut Pmm, pt: &PageTables, entry: usize) -> usize {
+    let count = st_get(sched, ST_COUNT);
+    let id = sched_free_slot(sched);
+    if id == 0 {
+        return 0;
+    }
+    let base = pmm.alloc_pages(TASK_KSTACK_PAGES);
+    if base == 0 {
+        return 0;
+    }
+    // Zero the pages while they are still mapped (the guard page
+    // is unmapped below, and zeroing it afterwards would fault).
+    let mut zp: usize = 0;
+    while zp < TASK_KSTACK_PAGES {
+        zero_page(base + zp * 4096);
+        zp += 1;
+    }
+    if !pt_unmap(pt, base) {
+        return 0;
+    }
+    let top = base + TASK_KSTACK_SIZE;
+    let sp = top - TASK_FRAME_BYTES;
+    // Fabricate the interrupt frame the stub's restore path expects
+    // (see kernel/isr.s). The CPU pushes SS, RSP, RFLAGS, CS, RIP
+    // in that order, so RIP is at the LOWEST address of the frame
+    // and SS at the highest; iretq pops them back in reverse
+    // (RIP, CS, RFLAGS, RSP, SS). The 15 GPR slots below the frame
+    // are already zero (the pages were zeroed above).
+    write_u64_at(sp + 120, TIMER_VECTOR as u64); // vec (skipped by the stub)
+    write_u64_at(sp + 128, 0u64); // err
+    write_u64_at(sp + 136, task_trampoline_addr() as u64); // RIP
+    write_u64_at(sp + 144, 8u64); // CS: kernel code segment
+    write_u64_at(sp + 152, 514u64); // RFLAGS: 0x202
+    write_u64_at(sp + 160, sp as u64); // RSP: the task runs with this stack
+    write_u64_at(sp + 168, 16u64); // SS: kernel data segment
+    st_set(sched, task_word(id, TASK_SP), sp);
+    // Group 3: publish last. A reused slot is visible to the
+    // scheduler immediately, so TASK_READY must be the final
+    // write; publishing earlier let a timer tick schedule the
+    // task with stale entry/pml4 fields (the Phase E
+    // exec-entry fault).
+    st_set(sched, task_word(id, TASK_STATE), TASK_BLOCKED);
+    st_set(sched, task_word(id, TASK_ENTRY), entry);
+    st_set(sched, task_word(id, TASK_WAKE), 0);
+    st_set(sched, task_word(id, TASK_STACK), base);
+    st_set(sched, task_word(id, TASK_PRINTS), 0);
+    st_set(sched, task_word(id, TASK_YIELDS), 0);
+    st_set(sched, task_word(id, TASK_SLEEP), 0);
+    st_set(sched, task_word(id, TASK_RING), 0);
+    st_set(sched, task_word(id, TASK_KSTACK), top);
+    st_set(sched, task_word(id, TASK_EXIT), 0);
+    st_set(sched, task_word(id, TASK_USTACK), 0);
+    ta_set(sched, TA_UID, id, 0);
+    ta_set(sched, TA_GID, id, 0);
+    ta_set(sched, TA_PML4, id, 0);
+    ta_set(sched, TA_PROC, id, id);
+    ta_set(sched, TA_LOGFD, id, 0);
+    ta_set(sched, TA_LOADLIST, id, 0);
+    ta_set(sched, TA_SVC, id, 0);
+    ta_set(sched, TA_AUTH, id, 0);
+    ta_set(sched, TA_WAIT, id, 0);
+    ta_set(sched, TA_STDIO, id, 0);
+    task_reset_stats(sched, id);
+    if id == count {
+        st_set(sched, ST_COUNT, count + 1);
+    }
+    st_set(sched, task_word(id, TASK_STATE), TASK_READY);
+    id
+}
+
+// F3: spawn a ring-3 user task running `entry` (a `fn(id: usize)`
+// address). Returns the task id (>= 1), or 0 on failure (no free
+// slot, or no pages for the stacks). The task gets TWO stacks:
+// a kernel stack (3 PMM pages, lowest unmapped as a guard — the
+// stack the CPU switches to via TSS rsp0 on a syscall or fault)
+// and a user stack (3 PMM pages, lowest unmapped as a guard,
+// the other two mapped user-accessible). The context is
+// fabricated in the layout the stub's restore path expects
+// (kernel/isr.s), but with user selectors: RIP=entry, CS=0x23,
+// RFLAGS=0x202, RSP=user stack top, SS=0x1B, and RDI=task id
+// (the entry argument). The entry function's page must already
+// be marked user-executable with pt_set_user_code (see main).
+fn sched_spawn_user(sched: usize, pmm: &mut Pmm, pt: &PageTables, entry: usize) -> usize {
+    let id = sched_spawn_user_ex(sched, pmm, pt, entry, 0, 0, 0, 999, 0, 0);
+    sched_publish(sched, id);
+    id
+}
+
+// Group 3: a task created by sched_spawn_user_ex starts
+// TASK_BLOCKED; the caller finishes its per-task fields
+// (load list, service index, stdio, parent, command) and then
+// publishes it. Publishing (TASK_READY) is the last write, so
+// the scheduler can never pick a half-initialised reused slot
+// — that race was the intermittent Phase E exec-entry fault
+// (fresh task fetched its entry on the kernel/stale tables).
+fn sched_publish(sched: usize, id: usize) {
+    if id != 0 {
+        st_set(sched, task_word(id, TASK_STATE), TASK_READY);
+    }
+}
+
+// Free both stacks after a failed spawn (restoring the kernel
+// guard identity mappings first, as reap does).
+fn spawn_free_stacks(pmm: &mut Pmm, pt: &PageTables, kbase: usize, ubase: usize) {
+    let _g1 = pt_map(pt, &mut *pmm, ubase, ubase, PTE_PRESENT_WRITE);
+    let _f1 = pmm.free_pages(ubase, TASK_STACK_PAGES);
+    let _g2 = pt_map(pt, &mut *pmm, kbase, kbase, PTE_PRESENT_WRITE);
+    let _f2 = pmm.free_pages(kbase, TASK_KSTACK_PAGES);
+}
+
+// Phase C: spawn a ring-3 task in a chosen address space with a
+// chosen identity. pml4 0 = kernel tables (embedded programs);
+// otherwise the process clone from elf_load / the caller's tables
+// for a spawned thread. proc_id 999 = this task is its own
+// process; otherwise it is a thread of that process (shared fds,
+// sockets and address space). logfd is the service log redirect
+// (0 = console). The user stack is mapped user-accessible only in
+// this process's tables (pt_ensure_private), never in the shared
+// kernel tables, so no other process can read it.
+fn sched_spawn_user_ex(
+    sched: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+    entry: usize,
+    pml4: usize,
+    uid: usize,
+    gid: usize,
+    proc_id: usize,
+    logfd: usize,
+    loadlist: usize,
+) -> usize {
+    let count = st_get(sched, ST_COUNT);
+    let id = sched_free_slot(sched);
+    if id == 0 {
+        return 0;
+    }
+    let my_proc = if proc_id == 999 { id } else { proc_id };
+    let kbase = pmm.alloc_pages(TASK_KSTACK_PAGES);
+    if kbase == 0 {
+        return 0;
+    }
+    let mut zp2: usize = 0;
+    while zp2 < TASK_KSTACK_PAGES {
+        zero_page(kbase + zp2 * 4096);
+        zp2 += 1;
+    }
+    if !pt_unmap(pt, kbase) {
+        return 0;
+    }
+    let ubase = pmm.alloc_pages(TASK_STACK_PAGES);
+    if ubase == 0 {
+        let _g = pt_map(pt, &mut *pmm, kbase, kbase, PTE_PRESENT_WRITE);
+        let _f = pmm.free_pages(kbase, TASK_KSTACK_PAGES);
+        return 0;
+    }
+    zero_page(ubase);
+    zero_page(ubase + 4096);
+    zero_page(ubase + 8192);
+    if pml4 == 0 {
+        // Embedded program on the kernel tables (pre-Phase-C path).
+        if !pt_unmap(pt, ubase) {
+            spawn_free_stacks(&mut *pmm, pt, kbase, ubase);
+            return 0;
+        }
+        if !pt_map(pt, &mut *pmm, ubase + 4096, ubase + 4096, PTE_PRESENT_WRITE | PTE_USER) {
+            spawn_free_stacks(&mut *pmm, pt, kbase, ubase);
+            return 0;
+        }
+        if !pt_map(pt, &mut *pmm, ubase + 8192, ubase + 8192, PTE_PRESENT_WRITE | PTE_USER) {
+            spawn_free_stacks(&mut *pmm, pt, kbase, ubase);
+            return 0;
+        }
+    } else {
+        let list = if loadlist != 0 {
+            loadlist
+        } else {
+            ta_get(sched, TA_LOADLIST, my_proc)
+        };
+        let priv1 = pt_ensure_private(sched, &mut *pmm, list, pml4, ubase);
+        let priv2 = pt_ensure_private(sched, &mut *pmm, list, pml4, ubase + 8192);
+        if !priv1 || !priv2 {
+            spawn_free_stacks(&mut *pmm, pt, kbase, ubase);
+            return 0;
+        }
+        // Guard page: unmap it when mapped. When the stack
+        // landed in the private user region (PD 16..67) the
+        // cloned PT is zeroed there, so the guard is already
+        // unmapped — that is success, not failure. Treating it
+        // as failure made exec return "cannot run" once the
+        // PMM next-fit hint marched past 32 MiB (Group 3).
+        if pt_walk_pml4(pml4, ubase) & 1u64 != 0u64 && !pt_unmap_in(pml4, ubase) {
+            spawn_free_stacks(&mut *pmm, pt, kbase, ubase);
+            return 0;
+        }
+        if !pt_map_in(pml4, ubase + 4096, ubase + 4096, PTE_PRESENT_WRITE | PTE_USER) {
+            spawn_free_stacks(&mut *pmm, pt, kbase, ubase);
+            return 0;
+        }
+        if !pt_map_in(pml4, ubase + 8192, ubase + 8192, PTE_PRESENT_WRITE | PTE_USER) {
+            spawn_free_stacks(&mut *pmm, pt, kbase, ubase);
+            return 0;
+        }
+    }
+    let ktop = kbase + TASK_KSTACK_SIZE;
+    let utop = ubase + TASK_STACK_SIZE;
+    let sp = ktop - TASK_FRAME_BYTES;
+    write_u64_at(sp + 64, id as u64); // RDI: the entry argument
+    write_u64_at(sp + 120, SYSCALL_VECTOR as u64); // vec (skipped by the stub)
+    write_u64_at(sp + 128, 0u64); // err
+    write_u64_at(sp + 136, entry as u64); // RIP
+    write_u64_at(sp + 144, USER_CS as u64); // CS: user code segment
+    write_u64_at(sp + 152, 514u64); // RFLAGS: 0x202
+    write_u64_at(sp + 160, utop as u64); // RSP: the user stack
+    write_u64_at(sp + 168, USER_SS as u64); // SS: user data segment
+    st_set(sched, task_word(id, TASK_SP), sp);
+    st_set(sched, task_word(id, TASK_STATE), TASK_BLOCKED);
+    st_set(sched, task_word(id, TASK_ENTRY), entry);
+    st_set(sched, task_word(id, TASK_WAKE), 0);
+    st_set(sched, task_word(id, TASK_STACK), kbase);
+    st_set(sched, task_word(id, TASK_PRINTS), 0);
+    st_set(sched, task_word(id, TASK_YIELDS), 0);
+    st_set(sched, task_word(id, TASK_SLEEP), 0);
+    st_set(sched, task_word(id, TASK_RING), 3);
+    st_set(sched, task_word(id, TASK_KSTACK), ktop);
+    st_set(sched, task_word(id, TASK_EXIT), 0);
+    st_set(sched, task_word(id, TASK_USTACK), ubase);
+    ta_set(sched, TA_UID, id, uid);
+    ta_set(sched, TA_GID, id, gid);
+    ta_set(sched, TA_PML4, id, pml4);
+    ta_set(sched, TA_PROC, id, my_proc);
+    ta_set(sched, TA_LOGFD, id, logfd);
+    // The load list is recorded before publishing: a task that
+    // runs and exits before the caller could set it would leak
+    // its image pages (or have them freed under a reused slot).
+    ta_set(sched, TA_LOADLIST, id, loadlist);
+    ta_set(sched, TA_SVC, id, 0);
+    ta_set(sched, TA_AUTH, id, 0);
+    ta_set(sched, TA_WAIT, id, 0);
+    ta_set(sched, TA_STDIO, id, 0);
+    ta_set(sched, TA_PTY, id, 0);
+    ta_set(sched, TA_PARENT, id, 0);
+    task_reset_stats(sched, id);
+    if id == count {
+        st_set(sched, ST_COUNT, count + 1);
+    }
+    id
+}
+
+// F3: TSS setup. Allocates one zeroed PMM page as the TSS, writes
+// its address into the GDT's TSS descriptor (selector 0x28,
+// kernel/boot.s), records it in the scheduler state, and loads
+// the task register with ltr. rsp0 is filled in by schedule()
+// before each ring-3 task is entered, so the TSS itself starts
+// with rsp0 = 0.
+fn gdt_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, gdt", out("rax") v);
+    }
+    v
+}
+
+fn tss_init(sched: usize, pmm: &mut Pmm) -> bool {
+    let tss = pmm.alloc_pages(1);
+    if tss == 0 {
+        return false;
+    }
+    zero_page(tss);
+    st_set(sched, ST_TSS_ADDR, tss);
+    let gdt = gdt_addr();
+    let base = tss as u64;
+    // 64-bit TSS descriptor, low quad: limit 103 | base 15:0 |
+    // base 23:16 | access 0x89 (present, DPL 0, type 9 = available
+    // 64-bit TSS) | base 31:24. High quad: base 63:32.
+    let low = 103u64 | ((base & 65535u64) << 16)
+        | (((base >> 16) & 255u64) << 32)
+        | (137u64 << 40)
+        | (((base >> 24) & 255u64) << 56);
+    write_u64_at(gdt + 40, low);
+    write_u64_at(gdt + 48, base >> 32);
+    // SAFETY: loads the kernel's own TSS selector (fixed GDT entry) during task setup.
+    unsafe {
+        asm!("mov ax, 40\nltr ax");
+    }
+    true
+}
+
+// ---- F2: task helpers (called from task code) ----
+
+fn task_note_print(id: usize) {
+    let sched = sched_addr();
+    let w = task_word(id, TASK_PRINTS);
+    st_set(sched, w, st_get(sched, w) + 1);
+}
+
+// Yield the rest of this task's time slice. The yield counter is
+// per-task (only the owning task increments it), so no update can
+// be lost to preemption.
+fn task_yield() {
+    let sched = sched_addr();
+    let id = st_get(sched, ST_CURRENT);
+    let w = task_word(id, TASK_YIELDS);
+    st_set(sched, w, st_get(sched, w) + 1);
+    yield_now();
+}
+
+// Sleep for `ms` milliseconds: mark this task sleeping until the
+// tick count reaches the wake tick, then yield. The scheduler
+// wakes the task when the time comes (schedule() checks wake
+// ticks on every timer tick).
+fn task_sleep(id: usize, ms: usize) {
+    let sched = sched_addr();
+    let wake = st_get(sched, ST_TICKS) + ms / 10;
+    st_set(sched, task_word(id, TASK_WAKE), wake);
+    st_set(sched, task_word(id, TASK_STATE), TASK_SLEEPING);
+    task_yield();
+}
+
+
+// Group 1: reset per-task stats/PTY words on (re)spawn and record
+// the command name (basename of the ELF path, 31 bytes max).
+fn task_reset_stats(sched: usize, id: usize) {
+    ta_set(sched, TA_CPU, id, 0);
+    ta_set(sched, TA_PARENT, id, 0);
+    ta_set(sched, TA_START, id, st_get(sched, ST_TICKS));
+    ta_set(sched, TA_FG, id, 0);
+    ta_set(sched, TA_PTY, id, 0);
+    let base = sched + (TA_CMD + id * 4) * 8;
+    let mut i: usize = 0;
+    while i < 32 {
+        write_u8_at(base + i, 0u8);
+        i += 1;
+    }
+}
+
+fn task_set_cmd(sched: usize, id: usize, kpath: usize, klen: usize) {
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < klen {
+        if read_u8_at(kpath + i) == 47u8 {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let base = sched + (TA_CMD + id * 4) * 8;
+    let mut j: usize = 0;
+    while start + j < klen && j < 31 {
+        write_u8_at(base + j, read_u8_at(kpath + start + j));
+        j += 1;
+    }
+    write_u8_at(base + j, 0u8);
+}
+
+fn task_copy_cmd(sched: usize, dst: usize, src: usize) {
+    let db = sched + (TA_CMD + dst * 4) * 8;
+    let sb = sched + (TA_CMD + src * 4) * 8;
+    let mut i: usize = 0;
+    while i < 32 {
+        write_u8_at(db + i, read_u8_at(sb + i));
+        i += 1;
+    }
+}

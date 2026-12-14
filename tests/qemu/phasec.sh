@@ -12,11 +12,12 @@ done
 FERRA="${FERRA:-$HOME/workspace/work/ferra-lang/release/ferra-4.5.0-linux-x86_64}"
 mkdir -p build/phasec
 
-build_pkg() {  # name — build user/<name>.fer to build/<name>.elf
-    "$FERRA" build "user/$1.fer" --target freestanding-x86_64 \
+build_pkg() {  # name — build the package's <name>.fer to build/<name>.elf
+    pkg_dir=$(python3 tools/packages.py dir "$1")
+    "$FERRA" build "$pkg_dir/$1.fer" --target freestanding-x86_64 \
         --emit-asm --output "build/$1" > "build/$1-build.log" 2>&1
     as "build/$1.s" -o "build/$1.o"
-    ld -T "user/$1-gnu.ld" "build/$1.o" -o "build/$1.elf" 2>/dev/null
+    ld -T "$pkg_dir/$1-gnu.ld" "build/$1.o" -o "build/$1.elf" 2>/dev/null
 }
 
 gate_services() {

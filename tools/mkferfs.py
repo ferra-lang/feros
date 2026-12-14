@@ -3,7 +3,7 @@
 
 Writes an 8 MiB (16384-sector) FerFS image mirroring exactly the
 on-disk layout the kernel's fs_format produces (see F5.md and
-kernel/main.fer, the FS_* constants):
+fs/ferfs/src/ferfs.fer, the FS_* constants):
 
   sector 0      superblock: magic "FERFS001", geometry, version 1
   sectors 1-15  inode table (120 inodes x 64 bytes)
@@ -32,6 +32,7 @@ and /home/readme.txt. /etc/version is deliberately NOT created
 here: the kernel writes it on first boot.
 
 Usage: ./tools/mkferfs.py [--packages a,b,c] [--edition-manifest FILE]
+       [--edition-decl FILE]
        [--extra GUEST_PATH=HOST_FILE[:UID:GID:MODE_OCTAL]]...
        [--builddir DIR]
        [image] [hello.elf] [args.elf] [nettest.elf]
@@ -107,7 +108,18 @@ FAIL2BAN_SVC = (b"name=fail2ban\ncommand=/bin/fail2ban\nrestart=always\n"
 DISPLAY_SVC = (b"name=display-server\ncommand=/bin/display-server\n"
                b"restart=always\nlog=/var/log/display-server.log\n"
                b"user=root\nconsole=tee\n")
+# Group 2: DHCP renewal daemon, disabled by default (static
+# config is the default); enable with `service enable dhcp`.
+DHCP_SVC = (b"name=dhcp\ncommand=/bin/dhcp daemon\n"
+            b"restart=always\nlog=/var/log/dhcp.log\n"
+            b"user=root\nconsole=tee\nenabled=false\n")
 DEFAULT_FAIL2BAN = b"maxretry=3\nfindtime=600\nbantime=600\n"
+# Argon2id parameters for new password hashes (Group 2).
+# Defaults unchanged; raise on real hardware (see FEROS.md
+# section 10.2). Bounds enforced by the kernel.
+DEFAULT_ARGON2 = (b"# Argon2id parameters for new password hashes\n"
+                  b"# m_kib 8..32768, t 1..10, p 1..4, m*t <= 131072\n"
+                  b"m_kib=8192\nt=2\np=1\n")
 
 
 class Image:
@@ -175,11 +187,14 @@ class Image:
         # of data; each chain block holds 127 data entries and
         # entry 127 points to the next chain block (0 = last).
         # Files that fit the old layout are byte-identical to
-        # before. Max: 10+128+127+8*127 = 1281 blocks
-        # (655872 bytes).
+        # before. Group 1 raised the cap from 8 to 16 chain
+        # blocks (the kernel reader walks any chain length;
+        # allocation caps hops at 16, freeing guards at 32):
+        # max 10+128+127+16*127 = 2297 blocks (1176064 bytes),
+        # which the growing desktop shell needs.
         nblocks = (len(data) + SECTOR - 1) // SECTOR
-        if nblocks > 10 + 128 + 127 + 8 * 127:
-            raise RuntimeError("mkferfs: file too large (max 655872 bytes)")
+        if nblocks > 10 + 128 + 127 + 16 * 127:
+            raise RuntimeError("mkferfs: file too large (max 1176064 bytes)")
         secs = []
         for b in range(nblocks):
             sec = self.alloc_block()
@@ -249,6 +264,7 @@ def main():
     argv = sys.argv[1:]
     packages = None
     manifest_path = None
+    decl_path = None
     extras = []
     builddir = "build"
     slots = False
@@ -260,6 +276,9 @@ def main():
             i += 2
         elif argv[i] == "--edition-manifest" and i + 1 < len(argv):
             manifest_path = argv[i + 1]
+            i += 2
+        elif argv[i] == "--edition-decl" and i + 1 < len(argv):
+            decl_path = argv[i + 1]
             i += 2
         elif argv[i] == "--extra" and i + 1 < len(argv):
             extras.append(argv[i + 1])
@@ -317,11 +336,13 @@ def main():
 
     for d in ("/bin", "/etc", "/etc/services", "/home", "/dev",
               "/tmp", "/var", "/var/log", "/var/lib",
-              "/var/lib/ferra-pkg", "/boot"):
+              "/var/lib/ferra-pkg", "/var/lib/ferra-pkg/registry", "/boot"):
         ensure_dir(d)
-    # /tmp world-writable (sticky bit not modelled); /var/log
-    # root-owned, group-readable for service logs.
-    dirs["/tmp"] = (0, 0, 0o777)
+    # Group 1 permission defaults: /tmp world-writable with
+    # the sticky bit (01777, enforced by the VFS), /root
+    # private (0700), /home world-traversable (homes are 0700).
+    dirs["/tmp"] = (0, 0, 0o1777)
+    dirs["/root"] = (0, 0, 0o700)
     dirs["/var/log"] = (0, 0, 0o750)
 
     pkg_sizes = {}
@@ -357,15 +378,17 @@ def main():
                 print(f"mkferfs: {p} missing")
                 return 1
             with open(p, "rb") as f:
-                add_file(f"/www/{name}", f.read(), 80, 80, 0o644)
+                add_file(f"/www/{name}", f.read(), 0, 0, 0o644)  # httpd (www) read-only
         p = os.path.join(www2_dir, "index.html")
         if not os.path.exists(p):
             print(f"mkferfs: {p} missing")
             return 1
         with open(p, "rb") as f:
-            add_file("/www2/index.html", f.read(), 80, 80, 0o644)
+            add_file("/www2/index.html", f.read(), 0, 0, 0o644)
     if "cron" in packages:
         add_file("/etc/services/cron.svc", CRON_SVC)
+    if "dhcp" in packages:
+        add_file("/etc/services/dhcp.svc", DHCP_SVC)
     if "httpsd" in packages:
         add_file("/etc/services/httpsd.svc", HTTPSD_SVC)
         ensure_dir("/etc/https", 80, 80, 0o700)
@@ -400,9 +423,16 @@ def main():
             return 1
         with open(manifest_path, "rb") as f:
             add_file("/etc/edition", f.read())
+    if decl_path is not None:
+        if not os.path.exists(decl_path):
+            print(f"mkferfs: {decl_path} missing")
+            return 1
+        with open(decl_path, "rb") as f:
+            add_file("/etc/edition.toml", f.read())
     # Phase C defaults (always present; --extra can replace).
     add_file("/etc/passwd", DEFAULT_PASSWD, 0, 0, 0o644)
     add_file("/etc/shadow", DEFAULT_SHADOW, 0, 0, 0o600)
+    add_file("/etc/argon2.conf", DEFAULT_ARGON2, 0, 0, 0o644)
     fw = DEFAULT_FIREWALL
     if "httpsd" in packages:
         fw += b"allow tcp 443\n"

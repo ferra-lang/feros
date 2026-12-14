@@ -102,7 +102,10 @@ def main():
                     step += 1
                     time.sleep(0.3)
                     continue
-            if b"feros$ " in buf[pos:] and (a.httpd == "off"
+            # Root's /bin/sh prompt is "feros# "; the embedded
+            # recovery shell (nonet variant) prompts "feros$ ".
+            if (b"feros$ " in buf[pos:] or b"feros# " in buf[pos:]) \
+                    and (a.httpd == "off"
                                           or b"HTTPD listening" in buf):
                 prompt = True
                 break

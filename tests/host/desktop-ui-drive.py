@@ -213,7 +213,7 @@ def main():
                        lambda p: pixel(p, 200, 714) == WINDOW)
         r.note(pixel(ppm, 200, 714) == WINDOW, "launcher menu shown",
                str(pixel(ppm, 200, 714)))
-        click(g, 118, 674)
+        click(g, 118, 634)
         r.note(g.wait_for("desktop: files listed /home/alice", 60),
                "files listed home")
         ppm = wait_ppm(g, "ui-10-files-home",
@@ -292,49 +292,49 @@ def main():
                str(pixel(ppm, 312, 300)))
         # Launcher -> Terminal, run real shell commands.
         click(g, 68, 748)
-        click(g, 118, 694)
+        click(g, 118, 654)
         r.note(g.wait_for("desktop: terminal connected", 90),
                "terminal shell connected")
         ppm = wait_ppm(g, "ui-15-terminal",
                        lambda p: pixel(p, 200, 200) == NAVY)
         r.note(pixel(ppm, 200, 200) == NAVY, "terminal output background",
                str(pixel(ppm, 200, 200)))
-        click(g, 512, 604)
+        click(g, 512, 626)
         type_text(g, "echo hello-feros")
         key(g, "ret")
         time.sleep(3)
         ppm2 = g.screendump("ui-16-terminal-echo")
-        diff = region_diff(ppm, ppm2, 136, 124, 880, 560)
+        diff = region_diff(ppm, ppm2, 166, 148, 918, 560)
         r.note(diff > 100, "terminal echo output rendered",
                f"{diff}px differ")
         type_text(g, "id")
         key(g, "ret")
         ppm3 = wait_ppm(
             g, "ui-17-terminal-id",
-            lambda p: region_diff(ppm2, p, 136, 124, 880, 560) > 50,
+            lambda p: region_diff(ppm2, p, 166, 148, 918, 560) > 50,
             timeout=90)
-        diff = region_diff(ppm2, ppm3, 136, 124, 880, 560)
+        diff = region_diff(ppm2, ppm3, 166, 148, 918, 560)
         r.note(diff > 50, "terminal id output rendered (uid=1000 shell)",
                f"{diff}px differ")
         # Launcher -> Settings, real values + category switch.
         click(g, 68, 748)
-        click(g, 118, 714)
+        click(g, 118, 674)
         r.note(g.wait_for("desktop: settings shown cat=0", 60),
                "settings display shown")
         ppm = wait_ppm(g, "ui-18-settings",
-                       lambda p: pixel(p, 140, 130) == TITLE)
-        r.note(pixel(ppm, 140, 130) == TITLE,
+                       lambda p: pixel(p, 210, 181) == TITLE)
+        r.note(pixel(ppm, 210, 181) == TITLE,
                "settings Display category selected",
-               str(pixel(ppm, 140, 130)))
-        content = region_count(ppm, 336, 124, 880, 420, (232, 238, 244))
+               str(pixel(ppm, 210, 181)))
+        content = region_count(ppm, 396, 180, 940, 520, (232, 238, 244))
         r.note(content > 100, "settings values rendered",
                f"{content}px")
-        click(g, 224, 187)
+        click(g, 284, 235)
         r.note(g.wait_for("desktop: settings shown cat=3", 60),
                "settings network shown")
         time.sleep(1)
         ppm = g.screendump("ui-19-settings-network")
-        content = region_count(ppm, 336, 124, 880, 420, (232, 238, 244))
+        content = region_count(ppm, 396, 180, 940, 520, (232, 238, 244))
         r.note(content > 50, "network values rendered", f"{content}px")
         # Taskbar switch back to Files, then close the window.
         click(g, 226, 748)
@@ -344,9 +344,9 @@ def main():
                "taskbar switches to Files")
         click(g, 889, 94)
         ppm = wait_ppm(g, "ui-21-closed",
-                       lambda p: pixel(p, 512, 300) == WALL_512)
-        r.note(pixel(ppm, 512, 300) == WALL_512, "window closed to desktop",
-               str(pixel(ppm, 512, 300)))
+                       lambda p: pixel(p, 700, 94) != TITLE)
+        r.note(pixel(ppm, 700, 94) != TITLE, "Files window closed (others stay)",
+               str(pixel(ppm, 700, 94)))
     finally:
         g.close("ui")
     return r.summary("desktop-ui")

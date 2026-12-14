@@ -9,7 +9,7 @@ packed table built at startup by shell_strs_fill, using poke8
 8-byte-aligned offset, because poke8 writes at word index i/8.
 
 Usage: ./tools/gen_shell.py   (prints the Ferra snippet to stdout;
-  paste it into kernel/main.fer in place of the generated block
+  paste it into services/supervisor/src/shell.fer in place of the generated block
   between the SHELL STRS BEGIN/END markers)
 """
 import struct

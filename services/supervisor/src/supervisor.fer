@@ -1,0 +1,1193 @@
+// ---- Phase C: service supervision (init) ----
+// init (main) reads declarations from /etc/services/*.svc:
+//   name=httpd
+//   command=/bin/httpd
+//   restart=always|on-failure|never
+//   log=/var/log/httpd.log
+//   user=www
+//   console=tee|log        (tee also mirrors stdout to serial)
+//   enabled=true|false
+// Each enabled service is spawned at boot as its user with
+// stdout/stderr redirected to its log file (append), supervised
+// in main's loop, and restarted per policy with exponential
+// backoff (0.5 s doubling, capped at 8 s). This replaces the F8
+// hard-coded httpd autostart; the Phase B edition toggle
+// httpd_autostart=false still wins over the httpd declaration,
+// and a disk with /bin/httpd but no declaration gets a synthetic
+// httpd service (pre-Phase-C images keep working).
+// Service table: 5 pages at ST_SUP. Page 0 is the header (word 0
+// = count); services start at page 1, 1024 bytes each, max 8:
+//   +0 name[32]  +32 command[64]  +96 log[64]  +160 user[32]
+//   +192 packed argv strings[256]  +512 fields (words, see SVC_*)
+const SVC_MAX: usize = 8;
+const SVC_RESTART: usize = 0; // 0 never, 1 always, 2 on-failure
+const SVC_ENABLED: usize = 1;
+const SVC_TASK: usize = 2;
+const SVC_RESTARTS: usize = 3;
+const SVC_NEXT_TICK: usize = 4;
+const SVC_BACKOFF: usize = 5;
+const SVC_UID: usize = 6;
+const SVC_GID: usize = 7;
+const SVC_ARGC: usize = 8;
+const SVC_LOGFD: usize = 9;
+const SVC_TEE: usize = 10;
+const SVC_STATE: usize = 11; // 0 idle, 1 running, 2 done, 3 restart pending
+const SVC_START_TICK: usize = 12;
+const SVC_RING_LEN: usize = 13; // bytes buffered in the log ring
+const SVC_WANT: usize = 14; // Group 2: manual desired state (1 = run)
+const SVC_LAST_EXIT: usize = 15; // Group 2: last exit code
+const SVC_RESTART_REQ: usize = 16; // Group 2: manual restart pending
+
+fn svc_base(sup: usize, i: usize) -> usize {
+    sup + 4096 + i * 1024
+}
+
+fn svc_get(sup: usize, i: usize, field: usize) -> usize {
+    st_get(svc_base(sup, i), field + 64)
+}
+
+fn svc_set(sup: usize, i: usize, field: usize, v: usize) {
+    st_set(svc_base(sup, i), field + 64, v);
+}
+
+// Copy the NUL-terminated string at `src` to serial.
+fn serial_write_cstr(src: usize) {
+    let mut i: usize = 0;
+    while i < 128 {
+        let b = read_u8_at(src + i);
+        if b == 0u8 {
+            break;
+        }
+        serial_write_byte(b);
+        i += 1;
+    }
+}
+
+// Does the byte range [buf, buf+len) equal `want`?
+fn range_eq_str(buf: usize, len: usize, want: &str) -> bool {
+    buf_eq_str(buf, len, want)
+}
+
+// Look up `name` (NUL-terminated at `name_ptr`) in /etc/passwd.
+// Returns uid | gid << 16, or all-ones when not found. Built-in
+// system accounts (root, www) resolve even without a passwd file.
+fn lookup_user(vfs: usize, sched: usize, pmm: &mut Pmm, name_ptr: usize) -> usize {
+    let mut nlen: usize = 0;
+    while nlen < 32 && read_u8_at(name_ptr + nlen) != 0u8 {
+        nlen += 1;
+    }
+    if range_eq_str(name_ptr, nlen, "root") {
+        return 0;
+    }
+    if range_eq_str(name_ptr, nlen, "www") {
+        return 80usize | (80usize * 65536);
+    }
+    // Numeric uid.
+    let mut num: usize = 0;
+    let mut numeric = nlen > 0;
+    let mut i: usize = 0;
+    while i < nlen {
+        let b = read_u8_at(name_ptr + i);
+        if b < 48u8 || b > 57u8 {
+            numeric = false;
+            break;
+        }
+        num = num * 10 + (b - 48u8) as usize;
+        i += 1;
+    }
+    if numeric {
+        return num | (num << 16);
+    }
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return 18446744073709551615usize;
+    }
+    vfs_set_caller(vfs, 0, 0, 0);
+    let n = vfs_read_file(vfs, "/etc/passwd", scratch, 4096);
+    if n <= 0 {
+        return 18446744073709551615usize;
+    }
+    // Lines: name:x:uid:gid:home:shell
+    let total = n as usize;
+    let mut pos: usize = 0;
+    while pos < total {
+        let mut eol = pos;
+        while eol < total && read_u8_at(scratch + eol) != 10u8 {
+            eol += 1;
+        }
+        // Field 0 = name, field 2 = uid, field 3 = gid.
+        let mut fields: [usize; 6] = [0, 0, 0, 0, 0, 0];
+        let mut lens: [usize; 6] = [0, 0, 0, 0, 0, 0];
+        let mut f: usize = 0;
+        let mut start = pos;
+        let mut p = pos;
+        while p <= eol && f < 6 {
+            if p == eol || read_u8_at(scratch + p) == 58u8 {
+                fields[f] = scratch + start;
+                lens[f] = p - start;
+                f += 1;
+                start = p + 1;
+            }
+            p += 1;
+        }
+        if f >= 4 && lens[0] == nlen && bytes_equal(fields[0], name_ptr, nlen) {
+            let uid = parse_dec_range(fields[2], lens[2]);
+            let gid = parse_dec_range(fields[3], lens[3]);
+            return uid | (gid << 16);
+        }
+        pos = eol + 1;
+    }
+    18446744073709551615usize
+}
+
+fn parse_dec_range(buf: usize, len: usize) -> usize {
+    let mut v: usize = 0;
+    let mut i: usize = 0;
+    while i < len {
+        let b = read_u8_at(buf + i);
+        if b < 48u8 || b > 57u8 {
+            break;
+        }
+        v = v * 10 + (b - 48u8) as usize;
+        i += 1;
+    }
+    v
+}
+
+// The shared kernel scratch page (exec argv copies, config
+// parsing). Allocated once, never freed.
+fn exec_scratch_page(sched: usize, pmm: &mut Pmm) -> usize {
+    let mut scratch = st_get(sched, ST_EXEC_SCRATCH);
+    if scratch == 0 {
+        scratch = pmm.alloc_pages(1);
+        if scratch != 0 {
+            zero_page(scratch);
+            st_set(sched, ST_EXEC_SCRATCH, scratch);
+        }
+    }
+    scratch
+}
+
+// Start service `i` now. Caller holds no FS lock; this takes it.
+fn svc_start(
+    sup: usize,
+    i: usize,
+    sched: usize,
+    vfs: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+) -> bool {
+    let base = svc_base(sup, i);
+    while !vfs_lock_acquire_main(vfs) {
+        halt_once();
+    }
+    vfs_set_caller(vfs, 0, 0, 0);
+    // Open the log file (append, 0640 root:service-gid).
+    let mut logfd: usize = 0;
+    if read_u8_at(base + 96) != 0u8 {
+        let mut llen: usize = 0;
+        while llen < 63 && read_u8_at(base + 96 + llen) != 0u8 {
+            llen += 1;
+        }
+        let fd = vfs_open_mode(
+            vfs,
+            base + 96,
+            llen,
+            OPEN_WRITE | OPEN_CREAT | OPEN_APPEND,
+            416, // 0640
+        );
+        if fd >= 0 {
+            logfd = fd as usize;
+            if svc_get(sup, i, SVC_TEE) != 0 {
+                logfd = logfd | 65536;
+            }
+            let _c = vfs_chmod_chown(
+                vfs,
+                base + 96,
+                llen,
+                65536,
+                0,
+                svc_get(sup, i, SVC_GID),
+            );
+        }
+    }
+    let mut clen: usize = 0;
+    while clen < 63 && read_u8_at(base + 32 + clen) != 0u8 {
+        clen += 1;
+    }
+    let id = elf_load_ex(
+        vfs,
+        sched,
+        &mut *pmm,
+        pt,
+        base + 32,
+        clen,
+        svc_get(sup, i, SVC_UID),
+        svc_get(sup, i, SVC_GID),
+        logfd,
+        base + 192,
+        svc_get(sup, i, SVC_ARGC),
+        i + 1,
+    );
+    vfs_lock_release(vfs);
+    if id == 0 {
+        serial_write("service ");
+        serial_write_cstr(base);
+        serial_write(" failed to start\r\n");
+        if logfd != 0 {
+            while !vfs_lock_acquire_main(vfs) {
+                halt_once();
+            }
+            vfs_set_caller(vfs, 0, 0, 0);
+            vfs_close_fd(vfs, logfd & 65535);
+            vfs_lock_release(vfs);
+        }
+        svc_set(sup, i, SVC_TASK, 0);
+        svc_set(sup, i, SVC_STATE, 3);
+        let backoff = svc_get(sup, i, SVC_BACKOFF);
+        svc_set(
+            sup,
+            i,
+            SVC_NEXT_TICK,
+            st_get(sched, ST_TICKS) + if backoff == 0 { 50 } else { backoff },
+        );
+        return false;
+    }
+    svc_set(sup, i, SVC_TASK, id);
+    svc_set(sup, i, SVC_LOGFD, logfd);
+    svc_set(sup, i, SVC_STATE, 1);
+    svc_set(sup, i, SVC_START_TICK, st_get(sched, ST_TICKS));
+    serial_write("service ");
+    serial_write_cstr(base);
+    serial_write(" started task=");
+    serial_write_dec(id as u64);
+    serial_write(" uid=");
+    serial_write_dec(svc_get(sup, i, SVC_UID) as u64);
+    serial_write(" restarts=");
+    serial_write_dec(svc_get(sup, i, SVC_RESTARTS) as u64);
+    serial_write("\r\n");
+    true
+}
+
+// Supervision pass (main loop): notice exits, reap, restart per
+// policy with backoff.
+// Flush a service's buffered log bytes to its log file.
+fn svc_flush_log(sup: usize, i: usize, vfs: usize) {
+    let rlen = svc_get(sup, i, SVC_RING_LEN);
+    let logfd = svc_get(sup, i, SVC_LOGFD);
+    if rlen == 0 || logfd == 0 {
+        return;
+    }
+    while !vfs_lock_acquire_main(vfs) {
+        halt_once();
+    }
+    vfs_set_caller(vfs, 0, 0, 0);
+    let _n = vfs_write_fd(vfs, logfd & 65535, sup + 12288 + i * 1024, rlen);
+    vfs_lock_release(vfs);
+    svc_set(sup, i, SVC_RING_LEN, 0);
+}
+
+fn svc_tick(
+    sup: usize,
+    sched: usize,
+    vfs: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+) {
+    if sup == 0 {
+        return;
+    }
+    let count = st_get(sup, 0);
+    let ticks = st_get(sched, ST_TICKS);
+    let mut i: usize = 0;
+    while i < count {
+        svc_flush_log(sup, i, vfs);
+        let state = svc_get(sup, i, SVC_STATE);
+        let want = svc_get(sup, i, SVC_WANT);
+        if state == 1 {
+            let task = svc_get(sup, i, SVC_TASK);
+            if task != 0
+                && st_get(sched, task_word(task, TASK_STATE)) == TASK_FINISHED
+            {
+                let code = st_get(sched, task_word(task, TASK_EXIT));
+                svc_set(sup, i, SVC_LAST_EXIT, code);
+                let ran = ticks - svc_get(sup, i, SVC_START_TICK);
+                serial_write("service ");
+                serial_write_cstr(svc_base(sup, i));
+                serial_write(" exited code=");
+                serial_write_dec(code as u64);
+                serial_write(" restarts=");
+                serial_write_dec(svc_get(sup, i, SVC_RESTARTS) as u64);
+                serial_write("\r\n");
+                reap_user_task(sched, &mut *pmm, pt, task);
+                reap_loaded_pages(sched, &mut *pmm, pt, task);
+                ta_set(sched, TA_SVC, task, 0);
+                svc_flush_log(sup, i, vfs);
+                let logfd = svc_get(sup, i, SVC_LOGFD);
+                if logfd != 0 {
+                    while !vfs_lock_acquire_main(vfs) {
+                        halt_once();
+                    }
+                    vfs_set_caller(vfs, 0, 0, 0);
+                    vfs_close_fd(vfs, logfd & 65535);
+                    vfs_lock_release(vfs);
+                    svc_set(sup, i, SVC_LOGFD, 0);
+                }
+                svc_set(sup, i, SVC_TASK, 0);
+                if svc_get(sup, i, SVC_RESTART_REQ) != 0 {
+                    // Manual restart wins over policy.
+                    svc_set(sup, i, SVC_RESTART_REQ, 0);
+                    svc_set(sup, i, SVC_RESTARTS,
+                        svc_get(sup, i, SVC_RESTARTS) + 1);
+                    svc_set(sup, i, SVC_WANT, 1);
+                    svc_set(sup, i, SVC_BACKOFF, 50);
+                    svc_set(sup, i, SVC_STATE, 0);
+                } else if want == 0 {
+                    // Manual stop: stay down regardless of policy.
+                    svc_set(sup, i, SVC_STATE, 2);
+                } else {
+                    let policy = svc_get(sup, i, SVC_RESTART);
+                    let want_restart =
+                        policy == 1 || (policy == 2 && code != 0);
+                    if want_restart {
+                        if ran > 6000 {
+                            svc_set(sup, i, SVC_BACKOFF, 50);
+                        }
+                        let mut backoff = svc_get(sup, i, SVC_BACKOFF);
+                        if backoff == 0 {
+                            backoff = 50;
+                        }
+                        svc_set(sup, i, SVC_NEXT_TICK, ticks + backoff);
+                        let doubled = backoff * 2;
+                        svc_set(
+                            sup,
+                            i,
+                            SVC_BACKOFF,
+                            if doubled > 800 { 800 } else { doubled },
+                        );
+                        svc_set(sup, i, SVC_STATE, 3);
+                    } else {
+                        svc_set(sup, i, SVC_STATE, 2);
+                    }
+                }
+            }
+        } else if state == 3 {
+            if want == 0 && svc_get(sup, i, SVC_RESTART_REQ) == 0 {
+                svc_set(sup, i, SVC_STATE, 2);
+            } else if ticks >= svc_get(sup, i, SVC_NEXT_TICK) {
+                svc_set(
+                    sup,
+                    i,
+                    SVC_RESTARTS,
+                    svc_get(sup, i, SVC_RESTARTS) + 1,
+                );
+                svc_start(sup, i, sched, vfs, &mut *pmm, pt);
+            }
+        } else if state == 0 && want != 0 {
+            svc_start(sup, i, sched, vfs, &mut *pmm, pt);
+        }
+        i += 1;
+    }
+}
+
+// Parse one declaration file's content into service slot `i`.
+// Returns true when it has a name and a command.
+fn svc_parse(sup: usize, i: usize, buf: usize, len: usize) -> bool {
+    let base = svc_base(sup, i);
+    let mut j: usize = 0;
+    while j < 1024 {
+        write_u8_at(base + j, 0u8);
+        j += 1;
+    }
+    svc_set(sup, i, SVC_RESTART, 2); // default on-failure
+    svc_set(sup, i, SVC_ENABLED, 1);
+    let mut pos: usize = 0;
+    while pos < len {
+        let mut eol = pos;
+        while eol < len && read_u8_at(buf + eol) != 10u8 {
+            eol += 1;
+        }
+        let mut line_end = eol;
+        if line_end > pos && read_u8_at(buf + line_end - 1) == 13u8 {
+            line_end -= 1;
+        }
+        // key=value, '#' comments and blank lines skipped.
+        if line_end > pos && read_u8_at(buf + pos) != 35u8 {
+            let mut eq = pos;
+            while eq < line_end && read_u8_at(buf + eq) != 61u8 {
+                eq += 1;
+            }
+            if eq < line_end {
+                let klen = eq - pos;
+                let vbuf = buf + eq + 1;
+                let vlen = line_end - eq - 1;
+                if range_eq_str(buf + pos, klen, "name") {
+                    copy_range_cstr(base, 32, vbuf, vlen);
+                } else if range_eq_str(buf + pos, klen, "command") {
+                    // Tokenize into packed argv; argv[0] is the
+                    // command path (bare names resolve under /bin).
+                    let mut argc: usize = 0;
+                    let mut off: usize = 0;
+                    let mut p: usize = 0;
+                    while p < vlen && argc < 8 {
+                        while p < vlen && read_u8_at(vbuf + p) == 32u8 {
+                            p += 1;
+                        }
+                        if p >= vlen {
+                            break;
+                        }
+                        let start = p;
+                        while p < vlen && read_u8_at(vbuf + p) != 32u8 {
+                            p += 1;
+                        }
+                        let tlen = p - start;
+                        if argc == 0 {
+                            if read_u8_at(vbuf + start) == 47u8 {
+                                copy_range_cstr(base + 32, 64, vbuf + start, tlen);
+                            } else {
+                                // /bin/<name>
+                                let pre = "/bin/";
+                                let mut q: usize = 0;
+                                while q < 5 {
+                                    write_u8_at(base + 32 + q, pre[q] as u8);
+                                    q += 1;
+                                }
+                                copy_range_cstr(
+                                    base + 32 + 5,
+                                    59,
+                                    vbuf + start,
+                                    tlen,
+                                );
+                            }
+                            let mut clen: usize = 0;
+                            while read_u8_at(base + 32 + clen) != 0u8 {
+                                clen += 1;
+                            }
+                            let mut q: usize = 0;
+                            while q <= clen && off + q < 255 {
+                                write_u8_at(
+                                    base + 192 + off + q,
+                                    read_u8_at(base + 32 + q),
+                                );
+                                q += 1;
+                            }
+                            off += clen + 1;
+                        } else {
+                            copy_range_cstr(
+                                base + 192 + off,
+                                256usize - off,
+                                vbuf + start,
+                                tlen,
+                            );
+                            off += tlen + 1;
+                        }
+                        argc += 1;
+                    }
+                    svc_set(sup, i, SVC_ARGC, argc);
+                } else if range_eq_str(buf + pos, klen, "restart") {
+                    if range_eq_str(vbuf, vlen, "always") {
+                        svc_set(sup, i, SVC_RESTART, 1);
+                    } else if range_eq_str(vbuf, vlen, "never") {
+                        svc_set(sup, i, SVC_RESTART, 0);
+                    } else {
+                        svc_set(sup, i, SVC_RESTART, 2);
+                    }
+                } else if range_eq_str(buf + pos, klen, "log") {
+                    copy_range_cstr(base + 96, 64, vbuf, vlen);
+                } else if range_eq_str(buf + pos, klen, "user") {
+                    copy_range_cstr(base + 160, 32, vbuf, vlen);
+                } else if range_eq_str(buf + pos, klen, "console") {
+                    if range_eq_str(vbuf, vlen, "tee") {
+                        svc_set(sup, i, SVC_TEE, 1);
+                    }
+                } else if range_eq_str(buf + pos, klen, "enabled") {
+                    if range_eq_str(vbuf, vlen, "false") {
+                        svc_set(sup, i, SVC_ENABLED, 0);
+                    }
+                }
+            }
+        }
+        pos = eol + 1;
+    }
+    read_u8_at(base) != 0u8 && read_u8_at(base + 32) != 0u8
+}
+
+fn copy_range_cstr(dst: usize, cap: usize, src: usize, len: usize) {
+    if cap == 0 {
+        return;
+    }
+    let mut n = len;
+    if n >= cap {
+        n = cap - 1;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        write_u8_at(dst + i, read_u8_at(src + i));
+        i += 1;
+    }
+    write_u8_at(dst + n, 0u8);
+}
+
+// Read declarations, resolve users, start enabled services.
+// Returns the httpd service's task id (0 when not running).
+fn svc_init(
+    sched: usize,
+    vfs: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+) -> usize {
+    // 3 pages of service table + 2 pages of log rings
+    // (8 services x 1024 bytes at sup+12288).
+    let sup = pmm.alloc_pages(5);
+    if sup == 0 {
+        return 0;
+    }
+    zero_page(sup);
+    zero_page(sup + 4096);
+    zero_page(sup + 8192);
+    zero_page(sup + 12288);
+    zero_page(sup + 16384);
+    st_set(sched, ST_SUP, sup);
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return 0;
+    }
+    vfs_set_caller(vfs, 0, 0, 0);
+    let _a = vfs_mkdir_ok(vfs, "/var");
+    let _b = vfs_mkdir_ok(vfs, "/var/log");
+    let _c = vfs_mkdir_ok(vfs, "/etc/services");
+    // List declarations.
+    let llen = vfs_path_copy(vfs, "/etc/services");
+    let n = vfs_list(vfs, vfs + VFS_PATH_OFF, llen, scratch, 2048);
+    let mut count: usize = 0;
+    if n > 0 {
+        // Copy the listing aside (scratch is reused for files):
+        // names are re-read one by one from a second buffer page
+        // in the supervisor header page (+2048).
+        let names = sup + 2048;
+        let mut k: usize = 0;
+        while k < n as usize && k < 2047 {
+            write_u8_at(names + k, read_u8_at(scratch + k));
+            k += 1;
+        }
+        write_u8_at(names + k, 0u8);
+        let mut pos: usize = 0;
+        while pos < n as usize && count < SVC_MAX {
+            let mut eol = pos;
+            while eol < n as usize && read_u8_at(names + eol) != 10u8 {
+                eol += 1;
+            }
+            let nlen = eol - pos;
+            if nlen > 4
+                && read_u8_at(names + eol - 4) == 46u8
+                && read_u8_at(names + eol - 3) == 115u8
+                && read_u8_at(names + eol - 2) == 118u8
+                && read_u8_at(names + eol - 1) == 99u8
+            {
+                // path = /etc/services/<name>
+                let path = scratch + 3072;
+                let pre = "/etc/services/";
+                let mut q: usize = 0;
+                while q < 14 {
+                    write_u8_at(path + q, pre[q] as u8);
+                    q += 1;
+                }
+                copy_range_cstr(path + 14, 64, names + pos, nlen);
+                let mut plen: usize = 0;
+                while read_u8_at(path + plen) != 0u8 {
+                    plen += 1;
+                }
+                let fd = vfs_open(vfs, path, plen, OPEN_READ);
+                if fd >= 0 {
+                    let got = vfs_read_fd(vfs, fd as usize, scratch, 3072);
+                    vfs_close_fd(vfs, fd as usize);
+                    if got > 0 && svc_parse(sup, count, scratch, got as usize) {
+                        count += 1;
+                    }
+                }
+            }
+            pos = eol + 1;
+        }
+    }
+    // Synthetic httpd service for pre-Phase-C disks.
+    let mut have_httpd = false;
+    let mut i: usize = 0;
+    while i < count {
+        if range_eq_str(svc_base(sup, i), 5, "httpd")
+            && read_u8_at(svc_base(sup, i) + 5) == 0u8
+        {
+            have_httpd = true;
+        }
+        i += 1;
+    }
+    if !have_httpd && !EDITION_HTTPD_AUTOSTART {
+        serial_write("httpd autostart disabled by edition config\r\n");
+    }
+    if !have_httpd && count < SVC_MAX && EDITION_HTTPD_AUTOSTART && vfs_exists(vfs, "/bin/httpd") {
+        let decl = "name=httpd\ncommand=/bin/httpd\nrestart=always\nlog=/var/log/httpd.log\nuser=www\nconsole=tee\n";
+        let mut q: usize = 0;
+        while q < decl.len() as usize {
+            write_u8_at(scratch + q, decl[q] as u8);
+            q += 1;
+        }
+        if svc_parse(sup, count, scratch, decl.len() as usize) {
+            count += 1;
+        }
+    }
+    st_set(sup, 0, count);
+    // Resolve users + edition toggle, then start.
+    i = 0;
+    while i < count {
+        let base = svc_base(sup, i);
+        let is_httpd = range_eq_str(base, 5, "httpd")
+            && read_u8_at(base + 5) == 0u8;
+        if is_httpd && !EDITION_HTTPD_AUTOSTART {
+            svc_set(sup, i, SVC_ENABLED, 0);
+            serial_write("httpd autostart disabled by edition config\r\n");
+        }
+        if read_u8_at(base + 160) == 0u8 {
+            copy_range_cstr(base + 160, 32, base, 0);
+            let r = "root";
+            let mut q: usize = 0;
+            while q < 4 {
+                write_u8_at(base + 160 + q, r[q] as u8);
+                q += 1;
+            }
+            write_u8_at(base + 160 + 4, 0u8);
+        }
+        let ug = lookup_user(vfs, sched, &mut *pmm, base + 160);
+        if ug == 18446744073709551615usize {
+            serial_write("service ");
+            serial_write_cstr(base);
+            serial_write(" unknown user ");
+            serial_write_cstr(base + 160);
+            serial_write(" (disabled)\r\n");
+            svc_set(sup, i, SVC_ENABLED, 0);
+        } else {
+            svc_set(sup, i, SVC_UID, ug & 65535);
+            svc_set(sup, i, SVC_GID, (ug >> 16) & 65535);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < count {
+        svc_set(sup, i, SVC_WANT, svc_get(sup, i, SVC_ENABLED));
+        if svc_get(sup, i, SVC_WANT) != 0 {
+            svc_start(sup, i, sched, vfs, &mut *pmm, pt);
+        }
+        i += 1;
+    }
+    // httpd task id for the F8 self-test.
+    i = 0;
+    while i < count {
+        let base = svc_base(sup, i);
+        if range_eq_str(base, 5, "httpd") && read_u8_at(base + 5) == 0u8 {
+            return svc_get(sup, i, SVC_TASK);
+        }
+        i += 1;
+    }
+    0
+}
+
+
+// ---- Group 2: manual service control (SYS_SERVICE) ----
+// op 1 start, 2 stop, 3 restart, 4 enable, 5 disable.
+// Root only (checked here and in the dispatcher). Start/stop/
+// restart act on the running supervisor state (SVC_WANT /
+// SVC_RESTART_REQ, honoured by svc_tick); enable/disable
+// flip the autostart flag and persist it to
+// /etc/services/<name>.svc (they do not start/stop the
+// service, like systemctl enable/disable). Returns 0,
+// ERR_NOENT (unknown service) or ERR_PERM.
+fn svc_find(sup: usize, name: usize, nlen: usize) -> usize {
+    let count = st_get(sup, 0);
+    let mut i: usize = 0;
+    while i < count {
+        let base = svc_base(sup, i);
+        let mut blen: usize = 0;
+        while blen < 32 && read_u8_at(base + blen) != 0u8 {
+            blen += 1;
+        }
+        if blen == nlen && bytes_equal(base, name, nlen) {
+            return i;
+        }
+        i += 1;
+    }
+    999
+}
+
+fn svc_persist_enabled(
+    sup: usize,
+    i: usize,
+    sched: usize,
+    vfs: usize,
+    pmm: &mut Pmm,
+    enabled: usize,
+) -> bool {
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return false;
+    }
+    let base = svc_base(sup, i);
+    // path = /etc/services/<name>.svc
+    let path = scratch + 3584;
+    let pre = "/etc/services/";
+    let mut plen: usize = 0;
+    while plen < 14 {
+        write_u8_at(path + plen, pre[plen] as u8);
+        plen += 1;
+    }
+    let mut q: usize = 0;
+    while q < 31 && read_u8_at(base + q) != 0u8 {
+        write_u8_at(path + plen, read_u8_at(base + q));
+        plen += 1;
+        q += 1;
+    }
+    let suf = ".svc";
+    q = 0;
+    while q < 4 {
+        write_u8_at(path + plen, suf[q] as u8);
+        plen += 1;
+        q += 1;
+    }
+    write_u8_at(path + plen, 0u8);
+    // Read existing declaration (if any) into scratch+2560.
+    let buf = scratch + 2560;
+    let mut blen: usize = 0;
+    while !vfs_lock_acquire_main(vfs) {
+        halt_once();
+    }
+    vfs_set_caller(vfs, 0, 0, 0);
+    let fd = vfs_open(vfs, path, plen, OPEN_READ);
+    if fd >= 0 {
+        let got = vfs_read_fd(vfs, fd as usize, buf, 1000);
+        vfs_close_fd(vfs, fd as usize);
+        if got > 0 {
+            blen = got as usize;
+        }
+    }
+    vfs_lock_release(vfs);
+    // Build new content at scratch+32 (capacity ~1900):
+    // existing lines except enabled=, then the new line. A
+    // missing file (synthetic httpd) gets a full declaration
+    // synthesised from the service table.
+    let out = scratch + 32;
+    let mut olen: usize = 0;
+    if blen == 0 {
+        olen = append_str(out, olen, "name=");
+        olen = append_cstr(out, olen, base);
+        olen = append_str(out, olen, "\ncommand=");
+        olen = append_cstr(out, olen, base + 32);
+        olen = append_str(out, olen, "\nrestart=");
+        let pol = svc_get(sup, i, SVC_RESTART);
+        olen = append_str(
+            out,
+            olen,
+            if pol == 1 {
+                "always"
+            } else if pol == 0 {
+                "never"
+            } else {
+                "on-failure"
+            },
+        );
+        if read_u8_at(base + 96) != 0u8 {
+            olen = append_str(out, olen, "\nlog=");
+            olen = append_cstr(out, olen, base + 96);
+        }
+        olen = append_str(out, olen, "\nuser=");
+        olen = append_cstr(out, olen, base + 160);
+        olen = append_str(out, olen, "\n");
+    } else {
+        let mut pos: usize = 0;
+        while pos < blen {
+            let mut eol = pos;
+            while eol < blen && read_u8_at(buf + eol) != 10u8 {
+                eol += 1;
+            }
+            let llen = eol - pos;
+            let is_enabled = llen >= 8
+                && range_eq_str(buf + pos, 8, "enabled=");
+            if !is_enabled && olen + llen + 1 < 1900 {
+                copy_mem(out + olen, buf + pos, llen);
+                olen += llen;
+                write_u8_at(out + olen, 10u8);
+                olen += 1;
+            }
+            pos = eol + 1;
+        }
+    }
+    olen = append_str(
+        out,
+        olen,
+        if enabled != 0 { "enabled=true\n" } else { "enabled=false\n" },
+    );
+    while !vfs_lock_acquire_main(vfs) {
+        halt_once();
+    }
+    vfs_set_caller(vfs, 0, 0, 0);
+    let wfd = vfs_open_mode(
+        vfs,
+        path,
+        plen,
+        OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC,
+        420,
+    );
+    let mut ok = false;
+    if wfd >= 0 {
+        let n = vfs_write_fd(vfs, wfd as usize, out, olen);
+        vfs_close_fd(vfs, wfd as usize);
+        ok = n == olen as i64;
+    }
+    vfs_lock_release(vfs);
+    ok
+}
+
+fn append_cstr(out: usize, olen: usize, src: usize) -> usize {
+    let mut o = olen;
+    let mut q: usize = 0;
+    while q < 96 && read_u8_at(src + q) != 0u8 && o < 1880 {
+        write_u8_at(out + o, read_u8_at(src + q));
+        o += 1;
+        q += 1;
+    }
+    o
+}
+
+fn svc_control(
+    sched: usize,
+    vfs: usize,
+    pmm: &mut Pmm,
+    caller: usize,
+    op: usize,
+    name_va: usize,
+) -> i64 {
+    if ta_get(sched, TA_UID, caller) != 0 {
+        return ERR_PERM;
+    }
+    let sup = st_get(sched, ST_SUP);
+    if sup == 0 {
+        return ERR_NOENT;
+    }
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return ERR_EIO;
+    }
+    let name = scratch + 2048;
+    let nlen_i = copy_user_cstr_from(sched, caller, name_va, name, 31);
+    if nlen_i <= 0 {
+        return ERR_EINVAL;
+    }
+    let i = svc_find(sup, name, nlen_i as usize);
+    if i == 999 {
+        return ERR_NOENT;
+    }
+    let state = svc_get(sup, i, SVC_STATE);
+    let task = svc_get(sup, i, SVC_TASK);
+    if op == 1 {
+        // start
+        svc_set(sup, i, SVC_WANT, 1);
+        if state != 1 {
+            svc_set(sup, i, SVC_BACKOFF, 50);
+            svc_set(sup, i, SVC_STATE, 0);
+        }
+    } else if op == 2 {
+        // stop
+        svc_set(sup, i, SVC_WANT, 0);
+        svc_set(sup, i, SVC_RESTART_REQ, 0);
+        if state == 1 && task != 0 {
+            let _k = kern_signal(sched, task, 15);
+        } else if state == 3 || state == 0 {
+            svc_set(sup, i, SVC_STATE, 2);
+        }
+    } else if op == 3 {
+        // restart
+        svc_set(sup, i, SVC_WANT, 1);
+        if state == 1 && task != 0 {
+            svc_set(sup, i, SVC_RESTART_REQ, 1);
+            let _k = kern_signal(sched, task, 15);
+        } else {
+            svc_set(sup, i, SVC_BACKOFF, 50);
+            svc_set(sup, i, SVC_STATE, 0);
+        }
+    } else if op == 4 || op == 5 {
+        let enabled = if op == 4 { 1usize } else { 0usize };
+        svc_set(sup, i, SVC_ENABLED, enabled);
+        if !svc_persist_enabled(sup, i, sched, vfs, &mut *pmm, enabled) {
+            return ERR_EIO;
+        }
+    } else {
+        return ERR_EINVAL;
+    }
+    serial_write("service ");
+    serial_write_cstr(svc_base(sup, i));
+    serial_write(" control op=");
+    serial_write_dec(op as u64);
+    serial_write("\r\n");
+    0
+}
+
+// Phase C deferred requests (auth/setpass/firewall): served by
+// main because they do file I/O. Implemented with user
+// management / the firewall below (serve_defer_full); this
+// wrapper keeps the main loop simple.
+fn serve_defer(
+    sched: usize,
+    vfs: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+) -> bool {
+    serve_defer_full(sched, vfs, &mut *pmm, pt)
+}
+
+
+// Does /etc/passwd contain an ordinary user (uid >= 1000)?
+fn has_ordinary_user(sched: usize, vfs: usize, pmm: &mut Pmm) -> bool {
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return false;
+    }
+    let buf = scratch + 2560;
+    let blen = read_file_main(vfs, "/etc/passwd", buf, 1400);
+    if blen <= 0 {
+        return false;
+    }
+    let len = blen as usize;
+    let mut pos: usize = 0;
+    while pos < len {
+        let mut eol = pos;
+        while eol < len && read_u8_at(buf + eol) != 10u8 {
+            eol += 1;
+        }
+        // uid is field 2 (name:x:uid:gid:...).
+        let mut colons: usize = 0;
+        let mut uid: usize = 0;
+        let mut i = pos;
+        while i < eol {
+            let b = read_u8_at(buf + i);
+            if b == 58u8 {
+                colons += 1;
+            } else if colons == 2 && b >= 48u8 && b <= 57u8 {
+                uid = uid * 10 + (b - 48u8) as usize;
+            }
+            i += 1;
+        }
+        if uid >= 1000 {
+            return true;
+        }
+        pos = eol + 1;
+    }
+    false
+}
+
+// Does root have a usable password in /etc/shadow?
+fn root_has_password(sched: usize, vfs: usize, pmm: &mut Pmm) -> bool {
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return false;
+    }
+    let buf = scratch + 2560;
+    let slen = read_file_main(vfs, "/etc/shadow", buf, 1400);
+    if slen <= 0 {
+        return false;
+    }
+    let salt = scratch + 2304;
+    let hash = scratch + 2368;
+    let info = scratch + 2400;
+    let root_name = scratch + 2048;
+    let rn = "root";
+    let mut q: usize = 0;
+    while q < 4 {
+        write_u8_at(root_name + q, rn[q] as u8);
+        q += 1;
+    }
+    shadow_lookup2(buf, slen as usize, root_name, 4, info, salt, hash)
+}
+
+// Is a login required? Yes when an ordinary user (uid >= 1000)
+// exists in /etc/passwd or root has a password in /etc/shadow.
+// Otherwise (fresh disk, single-user) the embedded root shell
+// starts directly — the documented recovery path: removing
+// /etc/passwd (or all ordinary users) restores it. Since the
+// first-time-setup round this only decides the session leader
+// when setup is not needed or /bin/setup is not installed.
+fn login_required(sched: usize, vfs: usize, pmm: &mut Pmm) -> bool {
+    if has_ordinary_user(sched, vfs, &mut *pmm) {
+        return true;
+    }
+    root_has_password(sched, vfs, &mut *pmm)
+}
+
+// Is first-time setup required? Yes when /etc/setup.conf has
+// no done=1 line AND the accounts are not already configured
+// (ordinary user + root password). Release images ship with
+// root/www locked and no ordinary user, so first boot runs
+// setup; a hand-configured disk (useradd + passwd) and a
+// completed setup never re-run it. Mirrors su_setup_needed in
+// user/setup/src/setup-core.fer (the wizards' shared core) — keep
+// the two in sync.
+fn setup_required(sched: usize, vfs: usize, pmm: &mut Pmm) -> bool {
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return false;
+    }
+    let buf = scratch + 2560;
+    let blen = read_file_main(vfs, "/etc/setup.conf", buf, 1400);
+    if blen > 0 {
+        let len = blen as usize;
+        let mut pos: usize = 0;
+        while pos < len {
+            let mut eol = pos;
+            while eol < len && read_u8_at(buf + eol) != 10u8 {
+                eol += 1;
+            }
+            if range_eq_str(buf + pos, eol - pos, "done=1") {
+                return false;
+            }
+            pos = eol + 1;
+        }
+    }
+    let ordinary = has_ordinary_user(sched, vfs, &mut *pmm);
+    if ordinary {
+        let root_pw = root_has_password(sched, vfs, &mut *pmm);
+        if root_pw {
+            return false;
+        }
+    }
+    true
+}
+
+// Spawn a /bin program as the console session leader in its
+// own address space, with one optional argument. Returns the
+// task id, or 0 when the program cannot be loaded.
+fn spawn_session_program(
+    sched: usize,
+    vfs: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+    prog: &str,
+    arg: &str,
+) -> usize {
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return 0;
+    }
+    // elf_load_ex takes argv as packed NUL-terminated strings.
+    let mut argc: usize = 1;
+    if arg.len() > 0 {
+        argc = 2;
+    }
+    let packed = scratch + 1280;
+    let mut off: usize = 0;
+    let mut k: usize = 0;
+    while k < prog.len() as usize {
+        write_u8_at(packed + off, prog[k] as u8);
+        off += 1;
+        k += 1;
+    }
+    write_u8_at(packed + off, 0u8);
+    off += 1;
+    if argc == 2 {
+        k = 0;
+        while k < arg.len() as usize {
+            write_u8_at(packed + off, arg[k] as u8);
+            off += 1;
+            k += 1;
+        }
+        write_u8_at(packed + off, 0u8);
+        off += 1;
+    }
+    while !vfs_lock_acquire_main(vfs) {
+        halt_once();
+    }
+    vfs_set_caller(vfs, 0, 0, 0);
+    let plen = vfs_path_copy(vfs, prog);
+    let id = elf_load_ex(
+        vfs,
+        sched,
+        &mut *pmm,
+        pt,
+        vfs + VFS_PATH_OFF,
+        plen,
+        0,
+        0,
+        0,
+        packed,
+        argc,
+        0,
+    );
+    vfs_lock_release(vfs);
+    id
+}
+
+// Spawn the console session leader in its own address space:
+// /bin/setup --session on first boot (no configured accounts;
+// it transitions to /bin/login when done, and on the Desktop
+// edition it waits for the GUI wizard unless Enter is pressed
+// on the console), else /bin/login when accounts exist, else
+// the embedded root shell. The shell remains the recovery
+// path when the setup/login programs are not installed
+// (minimal self-test images) or fail to load.
+fn spawn_session(
+    sched: usize,
+    vfs: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+) -> usize {
+    if setup_required(sched, vfs, &mut *pmm) && vfs_exists(vfs, "/bin/setup") {
+        let id = spawn_session_program(
+            sched, vfs, &mut *pmm, pt, "/bin/setup", "--session",
+        );
+        if id != 0 {
+            serial_write("setup required: starting /bin/setup\r\n");
+            return id;
+        }
+        serial_write("setup failed to start; recovery shell\r\n");
+    } else if login_required(sched, vfs, &mut *pmm)
+        && vfs_exists(vfs, "/bin/login")
+    {
+        let id = spawn_session_program(
+            sched, vfs, &mut *pmm, pt, "/bin/login", "",
+        );
+        if id != 0 {
+            serial_write("login required: starting /bin/login\r\n");
+            return id;
+        }
+        serial_write("login failed to start; recovery shell\r\n");
+    }
+    let list = pmm.alloc_pages(32);
+    if list == 0 {
+        return sched_spawn_user(sched, &mut *pmm, pt, user_shell_addr());
+    }
+    let mut lz: usize = 0;
+    while lz < 32 {
+        zero_page(list + lz * 4096);
+        lz += 1;
+    }
+    let pml4 = pt_clone(&mut *pmm, pt.pml4, list);
+    if pml4 == 0 {
+        free_loadlist(&mut *pmm, list);
+        return sched_spawn_user(sched, &mut *pmm, pt, user_shell_addr());
+    }
+    let id = sched_spawn_user_ex(
+        sched,
+        &mut *pmm,
+        pt,
+        user_shell_addr(),
+        pml4,
+        0,
+        0,
+        999,
+        0,
+        list,
+    );
+    if id == 0 {
+        free_loadlist(&mut *pmm, list);
+        return 0;
+    }
+    ta_set(sched, TA_LOADLIST, id, list);
+    sched_publish(sched, id);
+    id
+}
+
+

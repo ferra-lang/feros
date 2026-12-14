@@ -1,0 +1,525 @@
+// ---- F7: socket syscalls (numbers 14-20; see F7.md) ----
+
+// Allocate a socket slot: returns the index, or -1 when full.
+// A slot is free when it is CLOSED with local port 0.
+fn net_sock_alloc(drv: usize) -> i64 {
+    let mut i: usize = 0;
+    while i < NET_MAX_SOCKS {
+        if sk_get(drv, i, SK_STATE) == TCP_CLOSED && sk_get(drv, i, SK_LPORT) == 0 {
+            return i as i64;
+        }
+        i += 1;
+    }
+    let neg: i64 = -1;
+    neg
+}
+
+fn net_sock_free(drv: usize, s: usize) {
+    sk_set(drv, s, SK_STATE, TCP_CLOSED);
+    sk_set(drv, s, SK_TYPE, 0);
+    sk_set(drv, s, SK_LPORT, 0);
+    sk_set(drv, s, SK_RIP, 0);
+    sk_set(drv, s, SK_RPORT, 0);
+    sk_set(drv, s, SK_RX_LEN, 0);
+    sk_set(drv, s, SK_RX_OFF, 0);
+    sk_set(drv, s, SK_TX_LEN, 0);
+    sk_set(drv, s, SK_RETRIES, 0);
+    sk_set(drv, s, SK_ERR, 0);
+    sk_set(drv, s, SK_PARENT, NET_MAX_SOCKS);
+    sk_set(drv, s, SK_OWNER, 0);
+    sk_set(drv, s, SK_FAMILY, AF_INET);
+    sk_set(drv, s, SK_RIP6_HI, 0);
+    sk_set(drv, s, SK_RIP6_LO, 0);
+    sk_set(drv, s, SK_BIND_FLAGS, 0);
+}
+
+// Phase C: may the current process use socket `s`? The kernel
+// (process 0, boot self-tests) may use any; a user process only
+// its own (threads share the process id).
+fn sock_owner_ok(drv: usize, s: usize) -> bool {
+    let sched = sched_addr();
+    if sched == 0 {
+        return true;
+    }
+    let proc_id = cur_proc(sched);
+    if proc_id == 0 {
+        return true;
+    }
+    sk_get(drv, s, SK_OWNER) == proc_id + 1
+}
+
+// Syscall 14 socket(domain, type, proto): AF_INET (2) only;
+// type 1 = TCP stream, 2 = UDP datagram. Returns the socket
+// index (0-7), or -22 (EINVAL) / -24 (EMFILE, table full).
+fn kern_socket(drv: usize, dom: usize, typ: usize, proto: usize) -> i64 {
+    let _p = proto;
+    if st_get(drv, DRV_NET_OK) != 1 {
+        return ERR_NODEV;
+    }
+    if (dom != AF_INET && dom != AF_INET6)
+        || (typ != SOCK_STREAM && typ != SOCK_DGRAM && typ != SOCK_ICMP6)
+    {
+        return ERR_EINVAL;
+    }
+    if typ == SOCK_ICMP6 && dom != AF_INET6 {
+        return ERR_EINVAL;
+    }
+    let s = net_sock_alloc(drv);
+    if s < 0 {
+        return ERR_MFILE;
+    }
+    let si = s as usize;
+    sk_set(drv, si, SK_OWNER, cur_proc(sched_addr()) + 1);
+    sk_set(drv, si, SK_TYPE, typ);
+    sk_set(drv, si, SK_FAMILY, dom);
+    sk_set(drv, si, SK_RIP6_HI, 0);
+    sk_set(drv, si, SK_RIP6_LO, 0);
+    sk_set(drv, si, SK_BIND_FLAGS, 0);
+    sk_set(drv, si, SK_STATE, TCP_CLOSED);
+    // UDP sockets are usable once "connected"; give them a
+    // distinct state so the RX path and send can tell them
+    // apart from a closed TCP socket.
+    if typ == SOCK_DGRAM || typ == SOCK_ICMP6 {
+        sk_set(drv, si, SK_STATE, SK_UDP);
+    }
+    // Ephemeral local port: 49152 + 7 * index + (tick low bits).
+    let sched = sched_addr();
+    let ticks = st_get(sched, ST_TICKS);
+    sk_set(drv, si, SK_LPORT, 49152usize + si * 7 + (ticks % 16));
+    s
+}
+
+// Syscall 15 connect(sock, ip, port). TCP: resolve the next
+// hop, send a SYN, and poll until ESTABLISHED (0), a RST
+// closes the socket (-5), or the poll budget runs out (-11;
+// the socket stays SYN_SENT and a later connect call just
+// waits). UDP: record the peer and return 0 at once.
+fn kern_connect(drv: usize, s: usize, ip: usize, port: usize) -> i64 {
+    if s >= NET_MAX_SOCKS {
+        return ERR_EINVAL;
+    }
+    if sk_get(drv, s, SK_FAMILY) == AF_INET6 {
+        return ERR_EINVAL; // use SYS_CONNECT6
+    }
+    if !sock_owner_ok(drv, s) {
+        return ERR_PERM;
+    }
+    if sk_get(drv, s, SK_TYPE) == 0 || sk_get(drv, s, SK_LPORT) == 0 {
+        return ERR_EINVAL;
+    }
+    if port == 0 || port > 65535 || ip == 0 {
+        return ERR_EINVAL;
+    }
+    if sk_get(drv, s, SK_TYPE) == SOCK_DGRAM {
+        sk_set(drv, s, SK_RIP, ip);
+        sk_set(drv, s, SK_RPORT, port);
+        return 0;
+    }
+    let st = sk_get(drv, s, SK_STATE);
+    if st == TCP_ESTABLISHED {
+        return 0;
+    }
+    if st != TCP_CLOSED && st != TCP_SYN_SENT {
+        return ERR_EINVAL;
+    }
+    if st == TCP_CLOSED {
+        if !net_arp_resolve(drv, net_next_hop(drv, ip), 500000, false) {
+            return ERR_EAGAIN;
+        }
+        sk_set(drv, s, SK_RIP, ip);
+        sk_set(drv, s, SK_RPORT, port);
+        let isn = st_get(drv, DRV_NET_SEQ) + 1000;
+        st_set(drv, DRV_NET_SEQ, isn);
+        sk_set(drv, s, SK_SND_NXT, isn + 1);
+        sk_set(drv, s, SK_SND_UNA, isn);
+        sk_set(drv, s, SK_RCV_NXT, 0);
+        sk_set(drv, s, SK_TX_LEN, 0);
+        sk_set(drv, s, SK_RETRIES, 0);
+        sk_set(drv, s, SK_ERR, 0);
+        let sched = sched_addr();
+        sk_set(drv, s, SK_TX_TICK, st_get(sched, ST_TICKS));
+        sk_set(drv, s, SK_STATE, TCP_SYN_SENT);
+        if !net_lock_try(drv) {
+            return ERR_EAGAIN;
+        }
+        let ok = net_tcp_send_locked(drv, s, 2, isn, 0, 0);
+        net_unlock(drv);
+        if !ok {
+            sk_set(drv, s, SK_STATE, TCP_CLOSED);
+            sk_set(drv, s, SK_LPORT, 0);
+            return ERR_EIO;
+        }
+    }
+    // Wait briefly for the handshake: collect completed RX
+    // descriptors only (the SYN+ACK is processed by main's
+    // net_poll between this task's sleeps). A SYN retransmit
+    // is main's retransmit timer's job, not this wait's. The
+    // caller retries connect on EAGAIN; the socket stays
+    // SYN_SENT across retries.
+    let mut i: usize = 0;
+    while i < 200000 {
+        net_poll_collect(drv);
+        let st2 = sk_get(drv, s, SK_STATE);
+        if st2 == TCP_ESTABLISHED {
+            return 0;
+        }
+        if st2 == TCP_CLOSED {
+            return ERR_EIO;
+        }
+        i += 1;
+    }
+    ERR_EAGAIN
+}
+
+// Syscall 16 send(sock, buf, len): copy `len` bytes from the
+// user buffer and transmit them. TCP: one segment, fire and
+// forget (the ACK is tracked in the socket; a lost segment is
+// resent by net_retransmit from the unacked copy). A send on a
+// socket with unacked data resends that data instead of
+// queueing new bytes. UDP: one datagram. Returns `len`, or a
+// negative errno.
+fn kern_send(drv: usize, sched: usize, s: usize, ptr: usize, len: usize) -> i64 {
+    if s >= NET_MAX_SOCKS {
+        return ERR_EINVAL;
+    }
+    if !sock_owner_ok(drv, s) {
+        return ERR_PERM;
+    }
+    let typ = sk_get(drv, s, SK_TYPE);
+    if typ == 0 || sk_get(drv, s, SK_LPORT) == 0 {
+        return ERR_EINVAL;
+    }
+    if len == 0 || len > 1024 {
+        return ERR_EINVAL;
+    }
+    if !user_ptr_ok(sched, ptr, len) {
+        return ERR_EFAULT;
+    }
+    if typ == SOCK_ICMP6 {
+        // ICMPv6 echo request: payload is the echo data, the
+        // identifier is the socket's local port.
+        let dst_hi = sk_get(drv, s, SK_RIP6_HI);
+        let dst_lo = sk_get(drv, s, SK_RIP6_LO);
+        if dst_hi == 0 && dst_lo == 0 {
+            return ERR_EINVAL;
+        }
+        let mut pkt: [u64; 136] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+        let bp: usize = unsafe { (&raw const pkt[0]) as usize };
+        write_u8_at(bp, 128u8);
+        write_u8_at(bp + 1, 0u8);
+        net_put16(bp, 2, 0u32);
+        net_put16(bp, 4, sk_get(drv, s, SK_LPORT) as u32);
+        net_put16(bp, 6, 1u32);
+        let mut i: usize = 0;
+        while i < len {
+            write_u8_at(bp + 8 + i, read_u8_at(ptr + i));
+            i += 1;
+        }
+        let total = 8usize + len;
+        let src_hi = v6_src_hi(drv, dst_hi, dst_lo);
+        let src_lo = v6_src_lo(drv, dst_hi, dst_lo);
+        let acc = v6_pseudo_acc(src_hi, src_lo, dst_hi, dst_lo, 58, total)
+            + net_sum_raw(bp, total);
+        net_put16(bp, 2, (65535u64 - net_fold(acc)) as u32);
+        if v6_is_ours(drv, dst_hi, dst_lo) {
+            net_rx_icmp6(drv, bp, total, src_hi, src_lo, dst_hi, dst_lo, 0);
+            return len as i64;
+        }
+        let nh_hi = v6_next_hop_hi(drv, dst_hi, dst_lo);
+        let nh_lo = v6_next_hop_lo(drv, dst_hi, dst_lo);
+        if nh_hi == 0 && nh_lo == 0 {
+            return ERR_EINVAL; // off-link, no default router
+        }
+        if neigh_lookup(drv, nh_hi, nh_lo) == 0 {
+            // Kick ND resolution; caller retries (like ARP-on-send).
+            let pd = pd_page(drv);
+            if pd != 0 {
+                st_set(pd, PD_ND_HI, nh_hi);
+                st_set(pd, PD_ND_LO, nh_lo);
+                st_set(pd, PD_ND_WAIT, 1);
+            }
+            if net_lock_try(drv) {
+                let _ok = net_send_ns_locked(drv, nh_hi, nh_lo);
+                net_unlock(drv);
+            }
+            return ERR_EAGAIN;
+        }
+        if !net_lock_try(drv) {
+            return ERR_EAGAIN;
+        }
+        let ok = net_send_ip6_locked(drv, src_hi, src_lo, dst_hi, dst_lo, 58, bp, total);
+        net_unlock(drv);
+        if ok {
+            return len as i64;
+        }
+        return ERR_EIO;
+    }
+    if typ == SOCK_DGRAM && sk_get(drv, s, SK_FAMILY) == AF_INET6 {
+        let dst_hi = sk_get(drv, s, SK_RIP6_HI);
+        let dst_lo = sk_get(drv, s, SK_RIP6_LO);
+        if dst_hi == 0 && dst_lo == 0 {
+            return ERR_EINVAL;
+        }
+        let nh_hi = v6_next_hop_hi(drv, dst_hi, dst_lo);
+        let nh_lo = v6_next_hop_lo(drv, dst_hi, dst_lo);
+        if !v6_is_ours(drv, dst_hi, dst_lo)
+            && (nh_hi == 0 && nh_lo == 0
+                || neigh_lookup(drv, nh_hi, nh_lo) == 0)
+        {
+            if nh_hi == 0 && nh_lo == 0 {
+                return ERR_EINVAL;
+            }
+            let pd = pd_page(drv);
+            if pd != 0 {
+                st_set(pd, PD_ND_HI, nh_hi);
+                st_set(pd, PD_ND_LO, nh_lo);
+                st_set(pd, PD_ND_WAIT, 1);
+            }
+            if net_lock_try(drv) {
+                let _ok = net_send_ns_locked(drv, nh_hi, nh_lo);
+                net_unlock(drv);
+            }
+            return ERR_EAGAIN;
+        }
+        let txb = sk_get(drv, s, SK_TX_BUF);
+        let mut i: usize = 0;
+        while i < len {
+            write_u8_at(txb + i, read_u8_at(ptr + i));
+            i += 1;
+        }
+        if !net_lock_try(drv) {
+            return ERR_EAGAIN;
+        }
+        let ok = net_udp_send_locked(drv, s, txb, len);
+        net_unlock(drv);
+        if ok {
+            return len as i64;
+        }
+        return ERR_EIO;
+    }
+    if typ == SOCK_DGRAM {
+        if sk_get(drv, s, SK_RIP) == 0 {
+            return ERR_EINVAL;
+        }
+        // Resolve the next hop's MAC first (F7 D8): a UDP
+        // send to a destination whose MAC is not cached yet
+        // must ARP and let the caller retry, not fail
+        // outright — the reply is processed by main's net_poll
+        // between retries, and the reply handler only stores
+        // it when DRV_NET_ARP_REQ names that IP.
+        let rip0 = sk_get(drv, s, SK_RIP);
+        if rip0 != NET_BCAST_IP
+            && (sk_get(drv, s, SK_BIND_FLAGS) & 1) == 0
+            && net_arp_lookup(drv, net_next_hop(drv, rip0)) == 0
+        {
+            st_set(drv, DRV_NET_ARP_REQ, net_next_hop(drv, rip0));
+            st_set(drv, DRV_NET_ARP_WAIT, 1);
+            let _a = net_send_arp(drv, 1, net_next_hop(drv, rip0), 0);
+            return ERR_EAGAIN;
+        }
+        // Stage the datagram in the socket TX page, then send.
+        let txb = sk_get(drv, s, SK_TX_BUF);
+        let mut i: usize = 0;
+        while i < len {
+            write_u8_at(txb + i, read_u8_at(ptr + i));
+            i += 1;
+        }
+        if !net_lock_try(drv) {
+            return ERR_EAGAIN;
+        }
+        let ok = net_udp_send_locked(drv, s, txb, len);
+        net_unlock(drv);
+        if ok {
+            return len as i64;
+        }
+        return ERR_EIO;
+    }
+    // TCP: must be ESTABLISHED.
+    if sk_get(drv, s, SK_STATE) != TCP_ESTABLISHED {
+        return ERR_EAGAIN;
+    }
+    let txb = sk_get(drv, s, SK_TX_BUF);
+    if sk_get(drv, s, SK_TX_LEN) == 0 {
+        let mut i: usize = 0;
+        while i < len {
+            write_u8_at(txb + i, read_u8_at(ptr + i));
+            i += 1;
+        }
+        sk_set(drv, s, SK_TX_LEN, len);
+    }
+    let txl = sk_get(drv, s, SK_TX_LEN);
+    if !net_lock_try(drv) {
+        return ERR_EAGAIN;
+    }
+    let seq = sk_get(drv, s, SK_SND_UNA);
+    let ok = net_tcp_send_locked(drv, s, 24, seq, txb, txl);
+    net_unlock(drv);
+    if !ok {
+        return ERR_EIO;
+    }
+    // The segment is on the wire starting at SND_UNA; SND_NXT
+    // advances past it (a retransmit resends from SND_UNA).
+    sk_set(drv, s, SK_SND_NXT, seq + txl);
+    sk_set(drv, s, SK_TX_TICK, st_get(sched, ST_TICKS));
+    let r = txl as i64;
+    r
+}
+
+// Syscall 17 recv(sock, buf, len): copy up to `len` bytes
+// from the socket RX buffer to the user buffer. TCP: returns
+// the bytes available (0 = the peer closed and the buffer is
+// drained); UDP: one datagram at a time. -11 (EAGAIN) when
+// nothing arrives within the poll budget.
+fn kern_recv(drv: usize, s: usize, ptr: usize, len: usize) -> i64 {
+    if s >= NET_MAX_SOCKS {
+        return ERR_EINVAL;
+    }
+    if !sock_owner_ok(drv, s) {
+        return ERR_PERM;
+    }
+    if sk_get(drv, s, SK_TYPE) == 0 || sk_get(drv, s, SK_LPORT) == 0 {
+        return ERR_EINVAL;
+    }
+    if len == 0 || len > 2048 {
+        return ERR_EINVAL;
+    }
+    let sched = sched_addr();
+    if !user_ptr_ok(sched, ptr, len) {
+        return ERR_EFAULT;
+    }
+    let mut i: usize = 0;
+    while i < 50000 {
+        net_poll_collect(drv);
+        let rx_len = sk_get(drv, s, SK_RX_LEN);
+        let rx_off = sk_get(drv, s, SK_RX_OFF);
+        if rx_len > rx_off {
+            let avail = rx_len - rx_off;
+            let mut n = len;
+            if avail < n {
+                n = avail;
+            }
+            let rbuf = sk_get(drv, s, SK_RX_BUF);
+            let mut k: usize = 0;
+            while k < n {
+                write_u8_at(ptr + k, read_u8_at(rbuf + rx_off + k));
+                k += 1;
+            }
+            if rx_off + n == rx_len {
+                sk_set(drv, s, SK_RX_LEN, 0);
+                sk_set(drv, s, SK_RX_OFF, 0);
+            } else {
+                sk_set(drv, s, SK_RX_OFF, rx_off + n);
+            }
+            return n as i64;
+        }
+        let st = sk_get(drv, s, SK_STATE);
+        if sk_get(drv, s, SK_TYPE) == SOCK_STREAM && (st == TCP_CLOSE_WAIT || st == TCP_CLOSED || st == TCP_FIN_WAIT) {
+            return 0;
+        }
+        i += 1;
+    }
+    ERR_EAGAIN
+}
+
+// Syscall 18 listen(sock, port): bind a TCP socket to `port`
+// and listen for SYNs. Returns 0 or a negative errno.
+fn kern_listen(drv: usize, s: usize, port: usize) -> i64 {
+    if s >= NET_MAX_SOCKS {
+        return ERR_EINVAL;
+    }
+    if !sock_owner_ok(drv, s) {
+        return ERR_PERM;
+    }
+    if sk_get(drv, s, SK_TYPE) != SOCK_STREAM {
+        return ERR_EINVAL;
+    }
+    if port > 65535 {
+        return ERR_EINVAL;
+    }
+    if sk_get(drv, s, SK_STATE) != TCP_CLOSED {
+        return ERR_EINVAL;
+    }
+    if port != 0 {
+        sk_set(drv, s, SK_LPORT, port);
+    }
+    if sk_get(drv, s, SK_LPORT) == 0 {
+        return ERR_EINVAL;
+    }
+    sk_set(drv, s, SK_STATE, TCP_LISTEN);
+    0
+}
+
+// Syscall 19 accept(sock): return the index of a child
+// socket whose handshake completed, or -11 (EAGAIN) when
+// none is ready within the poll budget.
+fn kern_accept(drv: usize, s: usize) -> i64 {
+    if s >= NET_MAX_SOCKS {
+        return ERR_EINVAL;
+    }
+    if !sock_owner_ok(drv, s) {
+        return ERR_PERM;
+    }
+    if sk_get(drv, s, SK_STATE) != TCP_LISTEN {
+        return ERR_EINVAL;
+    }
+    let mut i: usize = 0;
+    while i < 50000 {
+        net_poll_collect(drv);
+        let mut j: usize = 0;
+        while j < NET_MAX_SOCKS {
+            if sk_get(drv, j, SK_PARENT) == s && sk_get(drv, j, SK_STATE) == TCP_ESTABLISHED {
+                sk_set(drv, j, SK_PARENT, NET_MAX_SOCKS);
+                return j as i64;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    ERR_EAGAIN
+}
+
+// Syscall 20 sock_close(sock): TCP sends a FIN when
+// established or close-wait. Phase A: the slot is NOT freed
+// at once — it moves to TCP_FIN_WAIT and stays until the
+// peer ACKs the FIN and any unacked data before it (or the
+// retransmit budget runs out, ~5 s). The old code freed the
+// slot immediately after staging the FIN, so a lost response
+// segment could never be retransmitted: the peer held the
+// FIN, waited for the data hole to fill, and hung until its
+// own timeout (one of the F8 concurrent-curl 000s). The
+// caller may reuse its own bookkeeping at once; only the
+// kernel slot lingers, with SK_PARENT cleared so accept
+// never hands it out again.
+fn kern_sock_close(drv: usize, s: usize) -> i64 {
+    if s >= NET_MAX_SOCKS {
+        return ERR_EINVAL;
+    }
+    if !sock_owner_ok(drv, s) {
+        return ERR_PERM;
+    }
+    if sk_get(drv, s, SK_TYPE) == 0 {
+        return ERR_EINVAL;
+    }
+    let st = sk_get(drv, s, SK_STATE);
+    if sk_get(drv, s, SK_TYPE) == SOCK_STREAM
+        && (st == TCP_ESTABLISHED || st == TCP_CLOSE_WAIT)
+    {
+        sk_set(drv, s, SK_PARENT, NET_MAX_SOCKS);
+        sk_set(drv, s, SK_STATE, TCP_FIN_WAIT);
+        sk_set(drv, s, SK_RETRIES, 0);
+        sk_set(drv, s, SK_TX_TICK, st_get(sched_addr(), ST_TICKS));
+        let seq = sk_get(drv, s, SK_SND_NXT);
+        sk_set(drv, s, SK_SND_NXT, seq + 1); // the FIN consumes one sequence number
+        if net_lock_try(drv) {
+            let _ok = net_tcp_send_locked(drv, s, 17, seq, 0, 0);
+            net_unlock(drv);
+        }
+        // If the lock was contended the FIN was not sent yet;
+        // net_retransmit resends it within a second.
+        return 0;
+    }
+    net_sock_free(drv, s);
+    0
+}
+
+
