@@ -1,0 +1,554 @@
+// ---- Group 4: ACPI (real hardware) ----
+// RSDP discovery (Multiboot2 tag 14/15 from GRUB or the EFI
+// loader, PVH start_info, or the legacy EBDA/BIOS scan), then
+// XSDT/RSDT -> MADT (CPU APIC ids feeding SMP, IOAPIC address)
+// and FADT (PM1 control blocks, reset register, DSDT). The
+// DSDT AML is scanned for the \_S5 package to get SLP_TYPa/b
+// for poweroff. No AML interpreter: \_S5 as a static package
+// is the common case (QEMU/OVMF and most firmware); a computed
+// \_S5 falls back to the QEMU/Bochs poweroff ports, then halt.
+// Reboot uses the FADT reset register, then the 8042 pulse,
+// then a triple fault. Tables are mapped supervisor-only,
+// cache-disabled, at their physical addresses.
+
+const ACPI_OK: usize = 0;
+const ACPI_RSDP: usize = 1;
+const ACPI_XSDT: usize = 2;
+const ACPI_TABLES: usize = 3;
+const ACPI_CPU_COUNT: usize = 4;
+const ACPI_CPU_IDS: usize = 5; // 8 words
+const ACPI_IOAPIC: usize = 13;
+const ACPI_LAPIC: usize = 14;
+const ACPI_PM1A_CNT: usize = 15; // I/O port, 0 = none
+const ACPI_PM1B_CNT: usize = 16;
+const ACPI_SLP_TYPA: usize = 17;
+const ACPI_SLP_TYPB: usize = 18;
+const ACPI_RESET_SPACE: usize = 19; // GAS space: 0 MMIO, 1 I/O
+const ACPI_RESET_ADDR: usize = 20;
+const ACPI_RESET_VAL: usize = 21;
+const ACPI_SMI_CMD: usize = 22;
+const ACPI_ENABLE_VAL: usize = 23;
+
+fn acpi_sig(addr: usize, sig: &str) -> bool {
+    let mut i: usize = 0;
+    while i < 4 {
+        if read_u8_at(addr + i) != sig[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn acpi_checksum_ok(addr: usize, len: usize) -> bool {
+    let mut sum: usize = 0;
+    let mut i: usize = 0;
+    while i < len {
+        sum += read_u8_at(addr + i) as usize;
+        i += 1;
+    }
+    sum % 256 == 0
+}
+
+fn acpi_map(pt: &PageTables, pmm: &mut Pmm, addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 || len > 16777216 {
+        return false;
+    }
+    mmio_map(pt, &mut *pmm, addr, len)
+}
+
+// RSDP candidate validation: signature, 20-byte checksum, and
+// (revision >= 2) length + extended checksum.
+fn acpi_rsdp_ok(addr: usize) -> bool {
+    if addr == 0 || !acpi_sig(addr, "RSD ") {
+        return false;
+    }
+    // "RSD PTR " is 8 bytes.
+    let tail = "PTR ";
+    let mut i: usize = 0;
+    while i < 4 {
+        if read_u8_at(addr + 4 + i) != tail[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    if !acpi_checksum_ok(addr, 20) {
+        return false;
+    }
+    let rev = read_u8_at(addr + 15);
+    if rev >= 2u8 {
+        let len = read_u32_at(addr + 20) as usize;
+        if len < 36 || len > 4096 {
+            return false;
+        }
+        if !acpi_checksum_ok(addr, len) {
+            return false;
+        }
+    }
+    true
+}
+
+fn acpi_scan_rsdp(base: usize, len: usize) -> usize {
+    let mut off: usize = 0;
+    while off + 36 <= len {
+        if acpi_rsdp_ok(base + off) {
+            return base + off;
+        }
+        off += 16;
+    }
+    0
+}
+
+fn acpi_find_rsdp(pt: &PageTables, pmm: &mut Pmm) -> usize {
+    let info = ferra_boot_info();
+    if info != 0 {
+        if read_u32_at(info) == PVH_MAGIC {
+            // PVH hvm_start_info rsdp_paddr at +32.
+            let rsdp = read_u64_at(info + 32) as usize;
+            if rsdp != 0 && acpi_map(pt, &mut *pmm, rsdp, 64)
+                && acpi_rsdp_ok(rsdp)
+            {
+                return rsdp;
+            }
+        } else {
+            // Multiboot2 tags 14 (ACPI 1.0 RSDP) / 15 (2.0+):
+            // the tag carries a copy of the RSDP.
+            let total = read_u32_at(info) as usize;
+            if total > 8 && total < 1048576 {
+                let mut off: usize = 8;
+                while off + 8 <= total {
+                    let tag_type = read_u32_at(info + off);
+                    let tag_size = read_u32_at(info + off + 4) as usize;
+                    if tag_type == 0u32 || tag_size < 8
+                        || off + tag_size > total
+                    {
+                        break;
+                    }
+                    if (tag_type == 14u32 || tag_type == 15u32)
+                        && tag_size >= 28
+                        && acpi_rsdp_ok(info + off + 8)
+                    {
+                        return info + off + 8;
+                    }
+                    off += ((tag_size + 7) / 8) * 8;
+                }
+            }
+        }
+    }
+    // Legacy scan: EBDA (segment at 0x40E) then 0xE0000-0xFFFFF.
+    let ebda = (read_u16_at(1038) as usize) << 4;
+    if ebda >= 4096 && ebda < 1048576 {
+        let r = acpi_scan_rsdp(ebda, 1024);
+        if r != 0 {
+            return r;
+        }
+    }
+    acpi_scan_rsdp(917504, 131072) // 0xE0000, 128 KiB
+}
+
+// Parse one AML integer object at pos; out[0]=value,
+// out[1]=next pos. Handles Zero/One/Ones/Byte/Word/DWord/QWord
+// prefixes. False on anything else (a computed \_S5).
+fn acpi_aml_int(dsdt: usize, pos: usize, end: usize, out: usize) -> bool {
+    if pos >= end {
+        return false;
+    }
+    let op = read_u8_at(dsdt + pos);
+    if op == 0u8 {
+        st_set(out, 0, 0);
+        st_set(out, 1, pos + 1);
+        return true;
+    }
+    if op == 1u8 {
+        st_set(out, 0, 1);
+        st_set(out, 1, pos + 1);
+        return true;
+    }
+    if op == 255u8 {
+        st_set(out, 0, 255);
+        st_set(out, 1, pos + 1);
+        return true;
+    }
+    if op == 10u8 && pos + 1 < end {
+        st_set(out, 0, read_u8_at(dsdt + pos + 1) as usize);
+        st_set(out, 1, pos + 2);
+        return true;
+    }
+    if op == 11u8 && pos + 2 < end {
+        st_set(out, 0, read_u16_at(dsdt + pos + 1) as usize);
+        st_set(out, 1, pos + 3);
+        return true;
+    }
+    if op == 12u8 && pos + 4 < end {
+        st_set(out, 0, read_u32_at(dsdt + pos + 1) as usize);
+        st_set(out, 1, pos + 5);
+        return true;
+    }
+    if op == 14u8 && pos + 8 < end {
+        st_set(out, 0, read_u64_at(dsdt + pos + 1) as usize);
+        st_set(out, 1, pos + 9);
+        return true;
+    }
+    false
+}
+
+// Find \_S5 in the DSDT and extract SLP_TYPa/b into the state.
+fn acpi_parse_s5(state: usize, dsdt: usize, len: usize) {
+    let mut pos: usize = 36;
+    while pos + 8 < len {
+        if read_u8_at(dsdt + pos) == 95u8 // '_'
+            && read_u8_at(dsdt + pos + 1) == 83u8 // 'S'
+            && read_u8_at(dsdt + pos + 2) == 53u8 // '5'
+            && read_u8_at(dsdt + pos + 3) == 95u8
+            && read_u8_at(dsdt + pos + 4) == 18u8
+        // PackageOp
+        {
+            let mut p = pos + 5;
+            // PkgLength: lead byte bits 6-7 = extra byte count.
+            let lead = read_u8_at(dsdt + p) as usize;
+            p = p + 1 + (lead >> 6);
+            if p >= len {
+                return;
+            }
+            let elems = read_u8_at(dsdt + p) as usize;
+            p += 1;
+            if elems < 1 {
+                return;
+            }
+            let mut scratch: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+            // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+            let sp: usize = unsafe { (&raw const scratch[3]) as usize };
+            if !acpi_aml_int(dsdt, p, len, sp) {
+                return;
+            }
+            st_set(state, ACPI_SLP_TYPA, st_get(sp, 0) & 7);
+            st_set(state, ACPI_SLP_TYPB, st_get(sp, 0) & 7);
+            if elems >= 2
+                && acpi_aml_int(dsdt, st_get(sp, 1), len, sp)
+            {
+                st_set(state, ACPI_SLP_TYPB, st_get(sp, 0) & 7);
+            }
+            return;
+        }
+        pos += 1;
+    }
+}
+
+fn acpi_parse_madt(state: usize, madt: usize, len: usize) {
+    st_set(state, ACPI_LAPIC, read_u32_at(madt + 36) as usize);
+    let mut pos: usize = 44;
+    let mut cpus: usize = 0;
+    while pos + 2 <= len {
+        let etype = read_u8_at(madt + pos);
+        let elen = read_u8_at(madt + pos + 1) as usize;
+        if elen < 2 || pos + elen > len {
+            break;
+        }
+        if etype == 0u8 && elen >= 8 {
+            // Processor Local APIC: id at +3, flags at +4
+            // (bit 0 enabled, bit 1 online-capable).
+            let flags = read_u32_at(madt + pos + 4);
+            if flags & 3u32 != 0u32 && cpus < 8 {
+                st_set(
+                    state,
+                    ACPI_CPU_IDS + cpus,
+                    read_u8_at(madt + pos + 3) as usize,
+                );
+                cpus += 1;
+            }
+        } else if etype == 1u8 && elen >= 12 {
+            // I/O APIC: address at +4.
+            if st_get(state, ACPI_IOAPIC) == 0 {
+                st_set(
+                    state,
+                    ACPI_IOAPIC,
+                    read_u32_at(madt + pos + 4) as usize,
+                );
+            }
+        } else if etype == 9u8 && elen >= 16 {
+            // Processor Local x2APIC: id at +4, flags at +8.
+            let flags = read_u32_at(madt + pos + 8);
+            if flags & 3u32 != 0u32 && cpus < 8 {
+                st_set(
+                    state,
+                    ACPI_CPU_IDS + cpus,
+                    read_u32_at(madt + pos + 4) as usize,
+                );
+                cpus += 1;
+            }
+        }
+        pos += elen;
+    }
+    st_set(state, ACPI_CPU_COUNT, cpus);
+}
+
+// GAS (Generic Address Structure) at fadt+off: space at +0,
+// address u64 at +4. Returns the address when the space is
+// I/O (1) or MMIO (0) as selected by want_space, else 0.
+fn acpi_gas(fadt: usize, off: usize, want_space: u8) -> usize {
+    if read_u8_at(fadt + off) != want_space {
+        return 0;
+    }
+    read_u64_at(fadt + off + 4) as usize
+}
+
+fn acpi_parse_fadt(
+    state: usize,
+    fadt: usize,
+    len: usize,
+    pt: &PageTables,
+    pmm: &mut Pmm,
+) {
+    if len < 90 {
+        return;
+    }
+    st_set(state, ACPI_SMI_CMD, read_u32_at(fadt + 48) as usize);
+    st_set(state, ACPI_ENABLE_VAL, read_u8_at(fadt + 52) as usize);
+    let mut pm1a = read_u32_at(fadt + 64) as usize;
+    let mut pm1b = read_u32_at(fadt + 68) as usize;
+    if len >= 196 {
+        // X_PM1a_CNT / X_PM1b_CNT GAS blocks override legacy.
+        let x = acpi_gas(fadt, 172, 1u8);
+        if x != 0 {
+            pm1a = x;
+        }
+        let y = acpi_gas(fadt, 184, 1u8);
+        if y != 0 {
+            pm1b = y;
+        }
+    }
+    st_set(state, ACPI_PM1A_CNT, pm1a);
+    st_set(state, ACPI_PM1B_CNT, pm1b);
+    if len >= 129 {
+        // RESET_REG GAS at +116, RESET_VALUE at +128.
+        let space = read_u8_at(fadt + 116);
+        let addr = read_u64_at(fadt + 120) as usize;
+        if addr != 0 && (space == 0u8 || space == 1u8) {
+            st_set(state, ACPI_RESET_SPACE, space as usize);
+            st_set(state, ACPI_RESET_ADDR, addr);
+            st_set(state, ACPI_RESET_VAL, read_u8_at(fadt + 128) as usize);
+            if space == 0u8 {
+                let _m = acpi_map(pt, &mut *pmm, addr, 4096);
+            }
+        }
+    }
+    // DSDT: X_DSDT (u64 at +140) preferred over DSDT (u32 +40).
+    let mut dsdt = read_u32_at(fadt + 40) as usize;
+    if len >= 148 {
+        let x = read_u64_at(fadt + 140) as usize;
+        if x != 0 {
+            dsdt = x;
+        }
+    }
+    if dsdt != 0 && acpi_map(pt, &mut *pmm, dsdt, 4096)
+        && acpi_sig(dsdt, "DSDT")
+    {
+        let dlen = read_u32_at(dsdt + 4) as usize;
+        if dlen >= 36 && dlen <= 4194304
+            && acpi_map(pt, &mut *pmm, dsdt, dlen)
+        {
+            acpi_parse_s5(state, dsdt, dlen);
+        }
+    }
+    // Enter ACPI mode when firmware left it in legacy mode:
+    // SCI_EN (PM1a_CNT bit 0) clear + SMI_CMD/ACPI_ENABLE set.
+    let smi = st_get(state, ACPI_SMI_CMD);
+    let enable = st_get(state, ACPI_ENABLE_VAL);
+    if smi != 0 && enable != 0 && pm1a != 0
+        && inw(pm1a as u16) & 1u16 == 0u16
+    {
+        outb(smi as u16, enable as u8);
+        let mut n: usize = 0;
+        while inw(pm1a as u16) & 1u16 == 0u16 && n < 1000000 {
+            n += 1;
+        }
+    }
+}
+
+// Discover and parse ACPI. Called from main before smp_init
+// (MADT CPU ids feed AP startup). Prints one summary line.
+fn acpi_init(sched: usize, pmm: &mut Pmm, pt: &PageTables) {
+    let rsdp = acpi_find_rsdp(pt, &mut *pmm);
+    if rsdp == 0 {
+        serial_write("acpi: no RSDP found\r\n");
+        return;
+    }
+    let state = pmm.alloc_pages(1);
+    if state == 0 {
+        return;
+    }
+    zero_page(state);
+    st_set(sched, ST_ACPI, state);
+    st_set(state, ACPI_RSDP, rsdp);
+    st_set(state, ACPI_SLP_TYPA, 5);
+    st_set(state, ACPI_SLP_TYPB, 5);
+    let rev = read_u8_at(rsdp + 15);
+    let mut sdt: usize = 0;
+    let mut entry_size: usize = 4;
+    if rev >= 2u8 {
+        sdt = read_u64_at(rsdp + 24) as usize; // XsdtAddress
+        entry_size = 8;
+    }
+    if sdt == 0 {
+        sdt = read_u32_at(rsdp + 16) as usize; // RsdtAddress
+        entry_size = 4;
+    }
+    st_set(state, ACPI_XSDT, sdt);
+    if sdt == 0 || !acpi_map(pt, &mut *pmm, sdt, 4096) {
+        serial_write("acpi: RSDP but no XSDT/RSDT\r\n");
+        return;
+    }
+    let sdt_len = read_u32_at(sdt + 4) as usize;
+    if sdt_len < 36 || sdt_len > 1048576
+        || !acpi_map(pt, &mut *pmm, sdt, sdt_len)
+        || !acpi_checksum_ok(sdt, sdt_len)
+    {
+        serial_write("acpi: bad XSDT/RSDT\r\n");
+        return;
+    }
+    let entries = (sdt_len - 36) / entry_size;
+    let mut tables: usize = 0;
+    let mut i: usize = 0;
+    while i < entries {
+        let mut table: usize = 0;
+        if entry_size == 8 {
+            table = read_u64_at(sdt + 36 + i * 8) as usize;
+        } else {
+            table = read_u32_at(sdt + 36 + i * 4) as usize;
+        }
+        if table != 0 && acpi_map(pt, &mut *pmm, table, 4096) {
+            let tlen = read_u32_at(table + 4) as usize;
+            if tlen >= 36 && tlen <= 4194304
+                && acpi_map(pt, &mut *pmm, table, tlen)
+                && acpi_checksum_ok(table, tlen)
+            {
+                tables += 1;
+                if acpi_sig(table, "APIC") {
+                    acpi_parse_madt(state, table, tlen);
+                } else if acpi_sig(table, "FACP") {
+                    acpi_parse_fadt(state, table, tlen, pt, &mut *pmm);
+                }
+            }
+        }
+        i += 1;
+    }
+    st_set(state, ACPI_TABLES, tables);
+    st_set(state, ACPI_OK, 1);
+    serial_write("acpi: rsdp=0x");
+    serial_write_hex(rsdp as u64);
+    serial_write(" rev=");
+    serial_write_dec(rev as u64);
+    serial_write(" tables=");
+    serial_write_dec(tables as u64);
+    serial_write(" cpus=");
+    serial_write_dec(st_get(state, ACPI_CPU_COUNT) as u64);
+    serial_write(" ids=");
+    let mut c: usize = 0;
+    while c < st_get(state, ACPI_CPU_COUNT) {
+        if c > 0 {
+            serial_write(",");
+        }
+        serial_write_dec(st_get(state, ACPI_CPU_IDS + c) as u64);
+        c += 1;
+    }
+    serial_write(" ioapic=0x");
+    serial_write_hex(st_get(state, ACPI_IOAPIC) as u64);
+    serial_write(" pm1a_cnt=0x");
+    serial_write_hex(st_get(state, ACPI_PM1A_CNT) as u64);
+    serial_write(" slp_typ=");
+    serial_write_dec(st_get(state, ACPI_SLP_TYPA) as u64);
+    serial_write("/");
+    serial_write_dec(st_get(state, ACPI_SLP_TYPB) as u64);
+    serial_write(" reset=0x");
+    serial_write_hex(st_get(state, ACPI_RESET_ADDR) as u64);
+    serial_write("\r\n");
+}
+
+fn acpi_cpu_count(sched: usize) -> usize {
+    let state = st_get(sched, ST_ACPI);
+    if state == 0 {
+        return 0;
+    }
+    st_get(state, ACPI_CPU_COUNT)
+}
+
+fn acpi_cpu_id_at(sched: usize, idx: usize) -> usize {
+    let state = st_get(sched, ST_ACPI);
+    if state == 0 || idx >= 8 {
+        return 0;
+    }
+    st_get(state, ACPI_CPU_IDS + idx)
+}
+
+// Power off via PM1 control (SLP_TYPa/b + SLP_EN). Fallbacks
+// are the QEMU/Bochs ports, used only when ACPI poweroff is
+// unavailable or does not take effect. Never returns.
+fn acpi_poweroff(sched: usize) {
+    serial_write("acpi: poweroff\r\n");
+    disable_interrupts();
+    let state = st_get(sched, ST_ACPI);
+    if state != 0 && st_get(state, ACPI_OK) == 1 {
+        let pm1a = st_get(state, ACPI_PM1A_CNT);
+        let pm1b = st_get(state, ACPI_PM1B_CNT);
+        if pm1a != 0 {
+            let v = ((st_get(state, ACPI_SLP_TYPA) as u16) << 10)
+                | 8192u16; // SLP_EN
+            outw(pm1a as u16, v);
+        }
+        if pm1b != 0 {
+            let v = ((st_get(state, ACPI_SLP_TYPB) as u16) << 10)
+                | 8192u16;
+            outw(pm1b as u16, v);
+        }
+        let mut n: usize = 0;
+        while n < 10000000 {
+            n += 1;
+        }
+    }
+    // QEMU (0x604, 0xB004) and Bochs (0x4004) fallback ports.
+    outw(1540u16, 8192u16); // 0x604, SLP_EN | SLP_TYP 0
+    outw(45060u16, 8192u16); // 0xB004
+    outw(16388u16, 8192u16); // 0x4004
+    serial_write("acpi: poweroff failed, halting\r\n");
+    halt_forever();
+}
+
+// Reboot via the FADT reset register, then the 8042 keyboard
+// controller pulse, then a triple fault. Never returns.
+fn acpi_reboot(sched: usize) {
+    serial_write("acpi: reboot\r\n");
+    disable_interrupts();
+    let state = st_get(sched, ST_ACPI);
+    if state != 0 && st_get(state, ACPI_OK) == 1 {
+        let addr = st_get(state, ACPI_RESET_ADDR);
+        let val = st_get(state, ACPI_RESET_VAL) as u8;
+        if addr != 0 {
+            if st_get(state, ACPI_RESET_SPACE) == 1 {
+                outb(addr as u16, val);
+            } else {
+                write_u8_at(addr, val);
+            }
+            let mut n: usize = 0;
+            while n < 10000000 {
+                n += 1;
+            }
+        }
+    }
+    // 8042 pulse: wait for input buffer empty, command 0xFE.
+    let mut n: usize = 0;
+    while inb(100u16) & 2u8 != 0u8 && n < 100000 {
+        n += 1;
+    }
+    outb(100u16, 254u8);
+    n = 0;
+    while n < 10000000 {
+        n += 1;
+    }
+    // Last resort: null IDT + interrupt = triple fault.
+    // SAFETY: triple-fault reboot path: loads a null IDT so the next interrupt resets the machine; only reached on explicit reboot.
+    unsafe {
+        asm!("lidt [rax]", in("rax") 0usize);
+        asm!("int3");
+    }
+    halt_forever();
+}

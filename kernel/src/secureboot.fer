@@ -1,0 +1,390 @@
+// ---- Group 3: Secure Boot groundwork ----
+// Signed-kernel verification in the boot path: the built ELF
+// carries an RSA-2048 PKCS#1 v1.5 SHA-256 signature over the
+// kernel .text+.rodata (placeholders in kernel/boot.s,
+// patched by tools/sign-kernel.py). Early in main, before
+// the PMM/scheduler, the kernel recomputes
+//   digest = SHA256(SHA256([__text_start, sig)) ||
+//                   SHA256([sig+256, __rodata_end)))
+// and verifies sig^65537 mod n against the embedded public
+// key (Montgomery multiplication, 32-bit limbs). A present
+// but invalid signature halts the boot; an all-zero
+// signature is an unsigned dev build and boots with a
+// warning so existing gates keep working.
+//
+// This is groundwork, not UEFI Secure Boot: the verifier
+// and key live in the image they check, so it proves
+// integrity against accidental corruption / a tampered
+// payload with an intact verifier, not against an attacker
+// who can rewrite the whole image. Real UEFI Secure Boot
+// still needs: a UEFI bootloader (signed shim/GRUB-EFI or a
+// PE/COFF UKI), db/dbx/MOK key enrollment, revocation, and
+// measured boot (TPM PCRs) — see docs/BACKLOG.md.
+fn sb_sym(which: usize) -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        if which == 0 {
+            asm!("lea {0}, feros_sig_pubkey", out("rax") v);
+        } else if which == 1 {
+            asm!("lea {0}, feros_sig_r2", out("rax") v);
+        } else if which == 2 {
+            asm!("lea {0}, feros_sig_nprime", out("rax") v);
+        } else if which == 3 {
+            asm!("lea {0}, feros_sig", out("rax") v);
+        } else if which == 4 {
+            asm!("lea {0}, __rodata_end", out("rax") v);
+        } else if which == 5 {
+            asm!("lea {0}, feros_sb_scratch", out("rax") v);
+        } else {
+            asm!("lea {0}, __text_start", out("rax") v);
+        }
+    }
+    v
+}
+
+// Big-endian 256-byte value -> 64 little-endian u32 limbs
+// stored as u64s in a Vec.
+fn sb_to_limbs(bytes: usize, out: &mut Vec<u64>) {
+    let mut i: usize = 0;
+    while i < 64 {
+        let p = bytes + 252 - 4usize * i;
+        let v = ((read_u8_at(p) as u64) << 24u64)
+            | ((read_u8_at(p + 1) as u64) << 16u64)
+            | ((read_u8_at(p + 2) as u64) << 8u64)
+            | (read_u8_at(p + 3) as u64);
+        out.push(v);
+        i += 1;
+    }
+}
+
+fn sb_zero_limbs(out: &mut Vec<u64>, n: usize) {
+    let mut i: usize = 0;
+    while i < n {
+        out.push(0u64);
+        i += 1;
+    }
+}
+
+// Montgomery multiplication (CIOS): out = a*b*R^-1 mod n,
+// R = 2^2048, nprime = -n^-1 mod 2^32.
+fn sb_mont_mul(
+    a: &Vec<u64>,
+    b: &Vec<u64>,
+    n: &Vec<u64>,
+    nprime: u64,
+    out: &mut Vec<u64>,
+) {
+    let mut t: Vec<u64> = Vec::new();
+    sb_zero_limbs(&mut t, 66);
+    let mut i: usize = 0;
+    while i < 64 {
+        let mut carry: u64 = 0;
+        let mut j: usize = 0;
+        while j < 64 {
+            let sum = t[j] + a[i] * b[j] + carry;
+            t[j] = sum & 4294967295u64;
+            carry = sum >> 32u64;
+            j += 1;
+        }
+        let sum = t[64] + carry;
+        t[64] = sum & 4294967295u64;
+        t[65] = sum >> 32u64;
+        let m = (t[0] * nprime) & 4294967295u64;
+        let sum0 = t[0] + m * n[0];
+        carry = sum0 >> 32u64;
+        j = 1;
+        while j < 64 {
+            let s2 = t[j] + m * n[j] + carry;
+            t[j - 1] = s2 & 4294967295u64;
+            carry = s2 >> 32u64;
+            j += 1;
+        }
+        let s3 = t[64] + carry;
+        t[63] = s3 & 4294967295u64;
+        t[64] = t[65] + (s3 >> 32u64);
+        t[65] = 0u64;
+        i += 1;
+    }
+    // Conditional subtract n.
+    let mut ge = true;
+    if t[64] == 0u64 {
+        let mut k: usize = 64;
+        ge = true;
+        while k > 0 {
+            k -= 1;
+            if t[k] < n[k] {
+                ge = false;
+                break;
+            }
+            if t[k] > n[k] {
+                ge = true;
+                break;
+            }
+        }
+    }
+    if ge {
+        let mut borrow: u64 = 0;
+        let mut j: usize = 0;
+        while j < 64 {
+            let need = n[j] + borrow;
+            if t[j] >= need {
+                t[j] = t[j] - need;
+                borrow = 0u64;
+            } else {
+                t[j] = t[j] + 4294967296u64 - need;
+                borrow = 1u64;
+            }
+            j += 1;
+        }
+    }
+    let mut j: usize = 0;
+    while j < 64 {
+        out.push(t[j]);
+        j += 1;
+    }
+}
+
+// Returns 1 = signature valid, 0 = unsigned, -1 = invalid.
+fn secureboot_verify() -> i64 {
+    let sig = sb_sym(3);
+    let mut any: usize = 0;
+    let mut i: usize = 0;
+    while i < 256 {
+        if read_u8_at(sig + i) != 0u8 {
+            any = 1;
+        }
+        i += 1;
+    }
+    if any == 0 {
+        serial_write("secureboot: unsigned dev build (no signature)\r\n");
+        return 0;
+    }
+    let scratch = sb_sym(5);
+    let rodata_end = sb_sym(4);
+    // digest = SHA256(SHA256(part1) || SHA256(part2))
+    let text_start = sb_sym(6);
+    sb_sha256(text_start, sig - text_start, scratch, scratch + 1024);
+    sb_sha256(sig + 256, rodata_end - (sig + 256), scratch + 32, scratch + 1024);
+    sb_sha256(scratch, 64, scratch + 64, scratch + 1024);
+    let digest = scratch + 64;
+    serial_write("secureboot digest=");
+    let mut d: usize = 0;
+    while d < 32 {
+        serial_write_hex(read_u8_at(digest + d) as u64);
+        d += 1;
+    }
+    serial_write("\r\n");
+    // RSA public exponentiation via Montgomery form.
+    let mut n: Vec<u64> = Vec::new();
+    sb_to_limbs(sb_sym(0), &mut n);
+    let mut r2: Vec<u64> = Vec::new();
+    sb_to_limbs(sb_sym(1), &mut r2);
+    let mut s: Vec<u64> = Vec::new();
+    sb_to_limbs(sig, &mut s);
+    let nprime = read_u64_at(sb_sym(2)) & 4294967295u64;
+    let mut one: Vec<u64> = Vec::new();
+    one.push(1u64);
+    sb_zero_limbs(&mut one, 63);
+    let mut base: Vec<u64> = Vec::new();
+    sb_mont_mul(&s, &r2, &n, nprime, &mut base);
+    let mut result: Vec<u64> = Vec::new();
+    let mut ci: usize = 0;
+    while ci < 64 {
+        result.push(base[ci]);
+        ci += 1;
+    }
+    // e = 65537: square base 16 times (s^65536), multiply by base.
+    let mut k: usize = 0;
+    while k < 16 {
+        let mut next: Vec<u64> = Vec::new();
+        sb_mont_mul(&result, &result, &n, nprime, &mut next);
+        result = next;
+        k += 1;
+    }
+    let mut next2: Vec<u64> = Vec::new();
+    sb_mont_mul(&result, &base, &n, nprime, &mut next2);
+    let mut m: Vec<u64> = Vec::new();
+    sb_mont_mul(&next2, &one, &n, nprime, &mut m);
+    // Serialize m big-endian at scratch+128.
+    let mb = scratch + 128;
+    i = 0;
+    while i < 64 {
+        let v = m[63usize - i];
+        write_u8_at(mb + 4usize * i, (v >> 24u64) as u8);
+        write_u8_at(mb + 4usize * i + 1, (v >> 16u64) as u8);
+        write_u8_at(mb + 4usize * i + 2, (v >> 8u64) as u8);
+        write_u8_at(mb + 4usize * i + 3, v as u8);
+        i += 1;
+    }
+    // PKCS#1 v1.5: 00 01 FF*202 00 DigestInfo(19) digest(32)
+    let mut ok = read_u8_at(mb) == 0u8 && read_u8_at(mb + 1) == 1u8;
+    i = 2;
+    while i < 204 {
+        if read_u8_at(mb + i) != 255u8 {
+            ok = false;
+        }
+        i += 1;
+    }
+    if read_u8_at(mb + 204) != 0u8 {
+        ok = false;
+    }
+    // DigestInfo prefix for SHA-256.
+    let di = scratch + 512;
+    write_u8_at(di, 48u8);
+    write_u8_at(di + 1, 49u8);
+    write_u8_at(di + 2, 48u8);
+    write_u8_at(di + 3, 13u8);
+    write_u8_at(di + 4, 6u8);
+    write_u8_at(di + 5, 9u8);
+    write_u8_at(di + 6, 96u8);
+    write_u8_at(di + 7, 134u8);
+    write_u8_at(di + 8, 72u8);
+    write_u8_at(di + 9, 1u8);
+    write_u8_at(di + 10, 101u8);
+    write_u8_at(di + 11, 3u8);
+    write_u8_at(di + 12, 4u8);
+    write_u8_at(di + 13, 2u8);
+    write_u8_at(di + 14, 1u8);
+    write_u8_at(di + 15, 5u8);
+    write_u8_at(di + 16, 0u8);
+    write_u8_at(di + 17, 4u8);
+    write_u8_at(di + 18, 32u8);
+    if !ct_eq(mb + 205, di, 19) {
+        ok = false;
+    }
+    if !ct_eq(mb + 224, digest, 32) {
+        ok = false;
+    }
+    if ok {
+        serial_write("secureboot: signature OK (RSA-2048 SHA-256)\r\n");
+        1
+    } else {
+        serial_write("secureboot: signature FAIL, halting\r\n");
+        -1
+    }
+}
+
+// Streaming SHA-256 for large inputs (auth.fer sha256 is
+// small-input only, len < 4096 with a stack message buffer).
+// work is a 3 KiB scratch area: h @0, K @64 (64 u64s),
+// w @576, final block @832.
+fn sb_sha256(buf: usize, len: usize, out: usize, work: usize) {
+    let h = work;
+    let k = work + 64;
+    let w = work + 576;
+    sha256_build_k(k);
+    write_u32_at(h, 1779033703u32);
+    write_u32_at(h + 4, 3144134277u32);
+    write_u32_at(h + 8, 1013904242u32);
+    write_u32_at(h + 12, 2773480762u32);
+    write_u32_at(h + 16, 1359893119u32);
+    write_u32_at(h + 20, 2600822924u32);
+    write_u32_at(h + 24, 528734635u32);
+    write_u32_at(h + 28, 1541459225u32);
+    let mut off: usize = 0;
+    while off + 64 <= len {
+        sb_sha256_block(h, k, w, buf + off);
+        off += 64;
+    }
+    // Final block(s) with padding.
+    let fin = work + 832;
+    let rem = len - off;
+    let mut i: usize = 0;
+    while i < 128 {
+        write_u8_at(fin + i, 0u8);
+        i += 1;
+    }
+    i = 0;
+    while i < rem {
+        write_u8_at(fin + i, read_u8_at(buf + off + i));
+        i += 1;
+    }
+    write_u8_at(fin + rem, 128u8);
+    let total = if rem < 56 { 64usize } else { 128usize };
+    let bitlen = len * 8;
+    let mut b: usize = 0;
+    while b < 8 {
+        write_u8_at(fin + total - 1usize - b, ((bitlen >> (b * 8)) & 255) as u8);
+        b += 1;
+    }
+    sb_sha256_block(h, k, w, fin);
+    if total == 128 {
+        sb_sha256_block(h, k, w, fin + 64);
+    }
+    i = 0;
+    while i < 8 {
+        let v = read_u32_at(h + i * 4);
+        write_u8_at(out + i * 4, (v >> 24u32) as u8);
+        write_u8_at(out + i * 4 + 1, (v >> 16u32) as u8);
+        write_u8_at(out + i * 4 + 2, (v >> 8u32) as u8);
+        write_u8_at(out + i * 4 + 3, v as u8);
+        i += 1;
+    }
+}
+
+fn sb_sha256_block(h: usize, k: usize, w: usize, chunk: usize) {
+    let mut t: usize = 0;
+    while t < 16 {
+        let o = chunk + t * 4;
+        write_u32_at(
+            w + t * 4,
+            ((read_u8_at(o) as u32) << 24u32)
+                | ((read_u8_at(o + 1) as u32) << 16u32)
+                | ((read_u8_at(o + 2) as u32) << 8u32)
+                | (read_u8_at(o + 3) as u32),
+        );
+        t += 1;
+    }
+    while t < 64 {
+        let x = read_u32_at(w + (t - 15) * 4);
+        let y = read_u32_at(w + (t - 2) * 4);
+        let s0 = sha256_rotr(x, 7u32) ^ sha256_rotr(x, 18u32) ^ (x >> 3u32);
+        let s1 = sha256_rotr(y, 17u32) ^ sha256_rotr(y, 19u32) ^ (y >> 10u32);
+        write_u32_at(
+            w + t * 4,
+            sha256_add(
+                sha256_add(read_u32_at(w + (t - 16) * 4), s0),
+                sha256_add(read_u32_at(w + (t - 7) * 4), s1),
+            ),
+        );
+        t += 1;
+    }
+    let mut a = read_u32_at(h);
+    let mut bb = read_u32_at(h + 4);
+    let mut c = read_u32_at(h + 8);
+    let mut d = read_u32_at(h + 12);
+    let mut e = read_u32_at(h + 16);
+    let mut f = read_u32_at(h + 20);
+    let mut g = read_u32_at(h + 24);
+    let mut hh = read_u32_at(h + 28);
+    t = 0;
+    while t < 64 {
+        let s1 = sha256_rotr(e, 6u32) ^ sha256_rotr(e, 11u32) ^ sha256_rotr(e, 25u32);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = sha256_add(
+            sha256_add(sha256_add(hh, s1), sha256_add(ch, read_k(k, t))),
+            read_u32_at(w + t * 4),
+        );
+        let s0 = sha256_rotr(a, 2u32) ^ sha256_rotr(a, 13u32) ^ sha256_rotr(a, 22u32);
+        let maj = (a & bb) ^ (a & c) ^ (bb & c);
+        let t2 = sha256_add(s0, maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = sha256_add(d, t1);
+        d = c;
+        c = bb;
+        bb = a;
+        a = sha256_add(t1, t2);
+        t += 1;
+    }
+    write_u32_at(h, sha256_add(read_u32_at(h), a));
+    write_u32_at(h + 4, sha256_add(read_u32_at(h + 4), bb));
+    write_u32_at(h + 8, sha256_add(read_u32_at(h + 8), c));
+    write_u32_at(h + 12, sha256_add(read_u32_at(h + 12), d));
+    write_u32_at(h + 16, sha256_add(read_u32_at(h + 16), e));
+    write_u32_at(h + 20, sha256_add(read_u32_at(h + 20), f));
+    write_u32_at(h + 24, sha256_add(read_u32_at(h + 24), g));
+    write_u32_at(h + 28, sha256_add(read_u32_at(h + 28), hh));
+}

@@ -1,0 +1,1251 @@
+// ---- F5: filesystem & VFS (FEROS.md M6) ----
+// FerFS: a simple on-disk filesystem (flat inode table, direct +
+// indirect blocks, free-space bitmap) shared by two backends —
+// the virtio-blk disk (persistent) and a ramdisk (a memory buffer
+// holding a FerFS image, for /tmp and for the root when no disk
+// is present). The VFS layer dispatches paths to the mounted
+// filesystem that owns them, plus a devfs for /dev. All state is
+// flat word pages (the F2 D4 pattern): no struct behind a raw
+// pointer, so the syscall handler can use it without borrowing
+// it, and no allocation happens in the syscall path — every
+// buffer is preallocated at mount time.
+//
+// On-disk layout (512-byte sectors, see F5.md):
+//   0: superblock ("FERFS001", geometry)
+//   1-15: inode table (120 inodes x 64 bytes)
+//   16-17: reserved scratch (the F4 raw-sector tests use these
+//     sectors; never allocated by the filesystem)
+//   18-21: free-space bitmap (bit i <-> sector data_start+i)
+//   22-31: unused padding
+//   32+: data blocks (file/dir data, indirect blocks)
+// An inode is 64 bytes: type u8 @0, mode u8 @1, size u64 @8,
+// direct[10] u32 @16..56, indirect[2] u32 @56..64. A directory
+// entry is 64 bytes: name[48] @0, inode u32 @48, kind u8 @52.
+// Max file: 10*512 + 2*128*512 = 136,192 bytes.
+//
+// Scratch-page discipline (each FS instance has four, allocated
+// at mount): A = data block, B = indirect block, D = bitmap
+// sector, E = inode-table sector. A function never holds live
+// data in a scratch page across a call that uses the same page;
+// the inode itself travels in a caller stack buffer ([u64; 8]),
+// never in a shared scratch page, so nested inode/block work
+// cannot clobber it. Single-threaded rule: the F5 test flow runs
+// FS operations only from main (task 0) while no other task is
+// runnable, or only from one user task while main waits — so no
+// two contexts share a scratch page. A lock is F6 work.
+const FS_SECTOR: usize = 512;
+const FS_INODE_COUNT: usize = 120;
+const FS_ITABLE_START: usize = 1;
+const FS_ITABLE_SECTORS: usize = 15;
+const FS_BITMAP_START: usize = 18;
+const FS_BITMAP_SECTORS: usize = 4;
+const FS_DATA_START: usize = 32;
+const FS_INODE_SIZE: usize = 64;
+const FS_DIRENT_SIZE: usize = 64;
+const FS_NAME_MAX: usize = 48;
+const FS_DIRECT: usize = 10;
+const FS_INDIRECT: usize = 2;
+const FS_INDIRECT_PER_BLOCK: usize = 128;
+const FS_TYPE_FILE: usize = 1;
+const FS_TYPE_DIR: usize = 2;
+const FS_RAMDISK_ROOT_SECTORS: usize = 2048; // 1 MiB ramdisk root (no disk)
+const FS_RAMDISK_TMP_SECTORS: usize = 512; // 256 KiB ramdisk /tmp
+const INO_TYPE: usize = 0; // inode field offsets
+const INO_MODE: usize = 1; // legacy simple mode byte (F5)
+const INO_UID: usize = 2; // Phase C: owner uid, u16
+const INO_GID: usize = 4; // Phase C: owner gid, u16
+const INO_MODE16: usize = 6; // Phase C: rwxrwxrwx mode, u16 (0 = legacy image, 0777)
+const INO_SIZE: usize = 8;
+const INO_DIRECT: usize = 16;
+const INO_INDIRECT: usize = 56;
+const DE_NAME: usize = 0; // directory entry field offsets
+const DE_INO: usize = 48;
+const DE_KIND: usize = 52;
+const SB_TOTAL: usize = 8; // superblock field offsets
+const SB_INODES: usize = 16;
+const SB_ITABLE: usize = 24;
+const SB_ITABLE_SECTORS: usize = 32;
+const SB_BITMAP: usize = 40;
+const SB_BITMAP_SECTORS: usize = 48;
+const SB_DATA: usize = 56;
+const SB_VERSION: usize = 64;
+const SB_ROOT: usize = 72;
+// FS state page (one PMM page per mounted filesystem), word indices.
+const FSK_KIND: usize = 0; // 0 = virtio-blk disk, 1 = ramdisk
+const FSK_BACKEND: usize = 1; // disk: driver page; ramdisk: memory base
+const FSK_TOTAL: usize = 2; // total sectors in this instance
+const FSK_INODES: usize = 3;
+const FSK_ITABLE: usize = 4;
+const FSK_ITABLE_SECTORS: usize = 5;
+const FSK_BITMAP: usize = 6;
+const FSK_BITMAP_SECTORS: usize = 7;
+const FSK_DATA: usize = 8;
+const FSK_SCRATCH_A: usize = 9; // data-block scratch page
+const FSK_SCRATCH_B: usize = 10; // indirect-block scratch page
+const FSK_SCRATCH_D: usize = 11; // bitmap-sector scratch page
+const FSK_SCRATCH_E: usize = 12; // inode-table-sector scratch page
+// VFS state page (one PMM page), word indices.
+const VFS_MOUNT_COUNT: usize = 0;
+const VFS_ERR: usize = 1; // last VFS errno (0 = ok), stored as an i64 bit pattern
+const VFS_RES_MOUNT: usize = 2; // resolve result: mount index
+const VFS_RES_INO: usize = 3; // resolve result: inode
+const VFS_RES_ISDIR: usize = 4; // resolve result: 1 = directory
+const VFS_RES_REL: usize = 5; // resolve result: relative-path pointer
+const VFS_RES_RELLEN: usize = 6; // resolve result: relative-path length
+const VFS_COMP_LEN: usize = 7; // component length from vfs_next_comp
+const VFS_DRV: usize = 8; // driver page address (devfs /dev/disk)
+const VFS_LOCK: usize = 9; // F6: FS lock: 0 = free, 1 = held by a syscall, 2 = held by main
+const VFS_CUR_UID: usize = 10; // Phase C: uid of the current VFS caller (permission checks)
+const VFS_CUR_GID: usize = 11; // Phase C: gid of the current VFS caller
+const VFS_CUR_PROC: usize = 12; // Phase C: process id of the current VFS caller (fd owner)
+const VFS_MOUNTS: usize = 16; // mount table: 4 mounts x 8 words
+const VFS_MOUNT_STRIDE: usize = 8;
+const VFS_MOUNT_KIND: usize = 0; // 0 = disk FerFS, 1 = ramdisk FerFS, 2 = devfs
+const VFS_MOUNT_FS: usize = 1; // FS state page (0 for devfs)
+const VFS_MOUNT_PATH: usize = 2; // path bytes start (6 words = 48 bytes)
+const VFS_MAX_MOUNTS: usize = 4;
+const VFS_FDS: usize = 64; // fd table: 32 fds x 6 words (words 64..255)
+const VFS_FD_STRIDE: usize = 6;
+const VFS_FD_USED: usize = 0;
+const VFS_FD_MOUNT: usize = 1;
+const VFS_FD_HANDLE: usize = 2; // FerFS inode, or devfs device id
+const VFS_FD_OFF: usize = 3;
+const VFS_FD_MODE: usize = 4;
+const VFS_FD_OWNER: usize = 5; // Phase C: owning process id (threads share)
+const VFS_MAX_FDS: usize = 32;
+const VFS_FD_BASE: usize = 3; // user-visible file fds start at 3 (0/1/2 = console)
+const VFS_PATH_OFF: usize = 2048; // kernel path buffer (256 bytes, in the VFS page)
+const VFS_PATH_MAX: usize = 255; // longest kernel path (buffer holds the NUL too)
+const VFS_COMP_OFF: usize = 2304; // component buffer (64 bytes, in the VFS page)
+const VFS_PATH2_OFF: usize = 2560; // second kernel path buffer (256 bytes, rename)
+
+// ---- F5: FerFS sector I/O (the backend boundary) ----
+
+fn fs_read_sector(fs: usize, sector: usize, buf: usize) -> bool {
+    // Group 5: on-disk block pointers are attacker-controlled
+    // on a crafted image; never touch a sector outside this
+    // volume (ramdisk: kernel memory; disk: the A/B slots and
+    // other volumes past the FerFS total).
+    if sector >= st_get(fs, FSK_TOTAL) {
+        return false;
+    }
+    if st_get(fs, FSK_KIND) == 1 {
+        // Ramdisk: the FerFS image is a plain memory buffer.
+        let base = st_get(fs, FSK_BACKEND);
+        let mut i: usize = 0;
+        while i < FS_SECTOR {
+            write_u8_at(buf + i, read_u8_at(base + sector * FS_SECTOR + i));
+            i += 1;
+        }
+        true
+    } else {
+        // Disk: one sector through the virtio-blk request buffer.
+        let drv = st_get(fs, FSK_BACKEND);
+        if !blk_rw(drv, false, sector, 1) {
+            return false;
+        }
+        let data = st_get(drv, DRV_BLK_BUF) + 16;
+        let mut i: usize = 0;
+        while i < FS_SECTOR {
+            write_u8_at(buf + i, read_u8_at(data + i));
+            i += 1;
+        }
+        // Group 3: AES-256-XTS layer (header sector stays plain).
+        if st_get(fs, FSK_ENC) == 1 && sector != ENC_HEADER_SECTOR {
+            xts_crypt(st_get(fs, FSK_KEYPAGE), sector, buf, FS_SECTOR, true);
+        }
+        true
+    }
+}
+
+fn fs_write_sector(fs: usize, sector: usize, buf: usize) -> bool {
+    // Group 5: on-disk block pointers are attacker-controlled
+    // on a crafted image; never touch a sector outside this
+    // volume (ramdisk: kernel memory; disk: the A/B slots and
+    // other volumes past the FerFS total).
+    if sector >= st_get(fs, FSK_TOTAL) {
+        return false;
+    }
+    if st_get(fs, FSK_KIND) == 1 {
+        let base = st_get(fs, FSK_BACKEND);
+        let mut i: usize = 0;
+        while i < FS_SECTOR {
+            write_u8_at(base + sector * FS_SECTOR + i, read_u8_at(buf + i));
+            i += 1;
+        }
+        true
+    } else {
+        let drv = st_get(fs, FSK_BACKEND);
+        let data = st_get(drv, DRV_BLK_BUF) + 16;
+        // Group 3: encrypt into the staging page so the
+        // caller's buffer keeps its plaintext.
+        let mut src = buf;
+        if st_get(fs, FSK_ENC) == 1 && sector != ENC_HEADER_SECTOR {
+            let stage = st_get(fs, FSK_ENC_SCRATCH);
+            let mut j: usize = 0;
+            while j < FS_SECTOR {
+                write_u8_at(stage + j, read_u8_at(buf + j));
+                j += 1;
+            }
+            xts_crypt(st_get(fs, FSK_KEYPAGE), sector, stage, FS_SECTOR, false);
+            src = stage;
+        }
+        let mut i: usize = 0;
+        while i < FS_SECTOR {
+            write_u8_at(data + i, read_u8_at(src + i));
+            i += 1;
+        }
+        blk_rw(drv, true, sector, 1)
+    }
+}
+
+// ---- F5: inodes (64 bytes, in a caller stack buffer) ----
+
+// Read inode `ino` into the caller's 64-byte buffer `buf`.
+// The sector is staged in SCRATCH_E, so the caller's buffer is
+// the only copy — nested inode/block work cannot clobber it.
+fn fs_inode_read(fs: usize, ino: usize, buf: usize) -> bool {
+    if ino >= st_get(fs, FSK_INODES) {
+        return false;
+    }
+    let sector = st_get(fs, FSK_ITABLE) + (ino * FS_INODE_SIZE) / FS_SECTOR;
+    let off = (ino * FS_INODE_SIZE) % FS_SECTOR;
+    let sc = st_get(fs, FSK_SCRATCH_E);
+    if !fs_read_sector(fs, sector, sc) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < FS_INODE_SIZE {
+        write_u8_at(buf + i, read_u8_at(sc + off + i));
+        i += 1;
+    }
+    true
+}
+
+// Write the caller's 64-byte inode buffer back to the table
+// (read-modify-write of the sector through SCRATCH_E).
+fn fs_inode_write(fs: usize, ino: usize, buf: usize) -> bool {
+    if ino >= st_get(fs, FSK_INODES) {
+        return false;
+    }
+    let sector = st_get(fs, FSK_ITABLE) + (ino * FS_INODE_SIZE) / FS_SECTOR;
+    let off = (ino * FS_INODE_SIZE) % FS_SECTOR;
+    let sc = st_get(fs, FSK_SCRATCH_E);
+    if !fs_read_sector(fs, sector, sc) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < FS_INODE_SIZE {
+        write_u8_at(sc + off + i, read_u8_at(buf + i));
+        i += 1;
+    }
+    fs_write_sector(fs, sector, sc)
+}
+
+
+// Phase C: inode ownership. The 64-byte inode had bytes 2..8
+// spare; they now hold uid u16 @2, gid u16 @4, mode u16 @6
+// (rwxrwxrwx). Images written before Phase C have mode16 == 0 and
+// are treated as 0777 root-owned (the old simple permissions);
+// mkferfs and fs_create always write real values now.
+fn fs_inode_meta(fs: usize, ino: usize) -> usize {
+    // Returns uid | gid << 16 | mode << 32, or all-ones on error.
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, ino, ibp) {
+        return 18446744073709551615usize;
+    }
+    let uid = read_u16_at(ibp + INO_UID) as usize;
+    let gid = read_u16_at(ibp + INO_GID) as usize;
+    let mut mode = read_u16_at(ibp + INO_MODE16) as usize;
+    if mode == 0 {
+        mode = 511; // 0777 legacy
+    }
+    uid | (gid << 16) | (mode << 32)
+}
+
+// May (uid, gid) access inode `ino` with `want` bits (4 read,
+// 2 write, 1 execute/search)? Root bypasses, as designed.
+fn fs_perm_ok(fs: usize, ino: usize, uid: usize, gid: usize, want: usize) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    let meta = fs_inode_meta(fs, ino);
+    if meta == 18446744073709551615usize {
+        return false;
+    }
+    let owner = meta & 65535;
+    let group = (meta >> 16) & 65535;
+    let mode = (meta >> 32) & 4095;
+    let bits = if uid == owner {
+        (mode >> 6) & 7
+    } else if gid == group {
+        (mode >> 3) & 7
+    } else {
+        mode & 7
+    };
+    bits & want == want
+}
+
+fn fs_set_meta(fs: usize, ino: usize, uid: usize, gid: usize, mode: usize) -> bool {
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, ino, ibp) {
+        return false;
+    }
+    write_u16_at(ibp + INO_UID, uid as u16);
+    write_u16_at(ibp + INO_GID, gid as u16);
+    write_u16_at(ibp + INO_MODE16, (mode & 4095) as u16);
+    fs_inode_write(fs, ino, ibp)
+}
+
+// ---- F5: block allocation (free-space bitmap, SCRATCH_D) ----
+
+// Allocate one data sector, or 0 when the filesystem is full.
+// Bit i of the bitmap <-> sector data_start+i; a set bit is used.
+fn fs_alloc_block(fs: usize) -> usize {
+    let total = st_get(fs, FSK_TOTAL);
+    let data = st_get(fs, FSK_DATA);
+    let nbits = total - data;
+    let sc = st_get(fs, FSK_SCRATCH_D);
+    let mut sec_i: usize = 0;
+    while sec_i < st_get(fs, FSK_BITMAP_SECTORS) {
+        let sector = st_get(fs, FSK_BITMAP) + sec_i;
+        if !fs_read_sector(fs, sector, sc) {
+            return 0;
+        }
+        let mut byte_i: usize = 0;
+        while byte_i < FS_SECTOR {
+            let b = read_u8_at(sc + byte_i);
+            if b != 255u8 {
+                let mut bit_i: usize = 0;
+                while bit_i < 8 {
+                    if (b >> (bit_i as u8)) & 1u8 == 0u8 {
+                        let found = sec_i * 4096 + byte_i * 8 + bit_i;
+                        if found >= nbits {
+                            return 0;
+                        }
+                        write_u8_at(sc + byte_i, b | (1u8 << (bit_i as u8)));
+                        if !fs_write_sector(fs, sector, sc) {
+                            return 0;
+                        }
+                        return data + found;
+                    }
+                    bit_i += 1;
+                }
+            }
+            byte_i += 1;
+        }
+        sec_i += 1;
+    }
+    0
+}
+
+// Free one data sector (clear its bitmap bit). Sectors below the
+// data area (superblock, inode table, bitmap, scratch) are never
+// handed out, so freeing one is rejected.
+fn fs_free_block(fs: usize, sector: usize) -> bool {
+    if sector < st_get(fs, FSK_DATA) || sector >= st_get(fs, FSK_TOTAL) {
+        return false;
+    }
+    let bit = sector - st_get(fs, FSK_DATA);
+    let sec = st_get(fs, FSK_BITMAP) + bit / 4096;
+    let sc = st_get(fs, FSK_SCRATCH_D);
+    if !fs_read_sector(fs, sec, sc) {
+        return false;
+    }
+    let at = (bit % 4096) / 8;
+    let sh = (bit % 8) as u8;
+    let b = read_u8_at(sc + at);
+    write_u8_at(sc + at, b & (255u8 - (1u8 << sh)));
+    fs_write_sector(fs, sec, sc)
+}
+
+// Write 512 zero bytes to `sector` (SCRATCH_A staging).
+fn fs_zero_sector(fs: usize, sector: usize) -> bool {
+    let sc = st_get(fs, FSK_SCRATCH_A);
+    let mut i: usize = 0;
+    while i < FS_SECTOR {
+        write_u8_at(sc + i, 0u8);
+        i += 1;
+    }
+    fs_write_sector(fs, sector, sc)
+}
+
+// ---- F5: block mapping (direct + indirect, via the inode buffer) ----
+
+// The data sector for logical block `idx` of the inode in `ibuf`,
+// or 0 when the block is not allocated (a hole reads as zeros).
+// The indirect block is staged in SCRATCH_B.
+fn fs_block_of_buf(fs: usize, ibuf: usize, idx: usize) -> usize {
+    if idx < FS_DIRECT {
+        return read_u32_at(ibuf + INO_DIRECT + idx * 4) as usize;
+    }
+    // Phase D chained indirect: logical blocks 10..137 via
+    // indirect[0] (128 entries), 138..264 via indirect[1]
+    // entries 0..126, and 265+ via chain blocks linked from
+    // indirect[1] entry 127 (each chain block: 127 data
+    // entries + next-chain pointer in entry 127). Files up to
+    // 265 blocks keep the pre-Phase-D layout exactly.
+    let sc = st_get(fs, FSK_SCRATCH_B);
+    if idx < 138 {
+        let isec = read_u32_at(ibuf + INO_INDIRECT) as usize;
+        if isec == 0 {
+            return 0;
+        }
+        if !fs_read_sector(fs, isec, sc) {
+            return 0;
+        }
+        return read_u32_at(sc + (idx - 10) * 4) as usize;
+    }
+    let isec = read_u32_at(ibuf + INO_INDIRECT + 4) as usize;
+    if isec == 0 {
+        return 0;
+    }
+    if !fs_read_sector(fs, isec, sc) {
+        return 0;
+    }
+    if idx < 265 {
+        return read_u32_at(sc + (idx - 138) * 4) as usize;
+    }
+    let mut chain = read_u32_at(sc + 508usize) as usize;
+    let mut rel = idx - 265;
+    while rel >= 127 {
+        if chain == 0 {
+            return 0;
+        }
+        if !fs_read_sector(fs, chain, sc) {
+            return 0;
+        }
+        chain = read_u32_at(sc + 508usize) as usize;
+        rel -= 127;
+    }
+    if chain == 0 {
+        return 0;
+    }
+    if !fs_read_sector(fs, chain, sc) {
+        return 0;
+    }
+    read_u32_at(sc + rel * 4) as usize
+}
+
+// The data sector for logical block `idx`, allocating it (and its
+// indirect block, if needed) when missing; 0 = no space. A newly
+// allocated data sector is zeroed on disk (through SCRATCH_A), so
+// a hole inside a file always reads as zeros and a partial write
+// to a fresh block never exposes stale disk content. The inode
+// buffer is updated and written back when a pointer changes.
+fn fs_block_alloc(fs: usize, ino: usize, ibuf: usize, idx: usize) -> usize {
+    if idx < FS_DIRECT {
+        let s = read_u32_at(ibuf + INO_DIRECT + idx * 4) as usize;
+        if s != 0 {
+            return s;
+        }
+        let ns = fs_alloc_block(fs);
+        if ns == 0 {
+            return 0;
+        }
+        if !fs_zero_sector(fs, ns) {
+            return 0;
+        }
+        write_u32_at(ibuf + INO_DIRECT + idx * 4, ns as u32);
+        if !fs_inode_write(fs, ino, ibuf) {
+            return 0;
+        }
+        return ns;
+    }
+    // Indirect / chained-indirect allocation (see
+    // fs_block_of_buf for the layout). Find the container
+    // block (indirect or chain) and slot for idx, creating
+    // container blocks on the way.
+    let sc = st_get(fs, FSK_SCRATCH_B);
+    let mut container: usize = 0;
+    let mut slot: usize = 0;
+    if idx < 138 {
+        container = fs_ensure_indirect(fs, ino, ibuf, 0);
+        slot = idx - 10;
+    } else if idx < 265 {
+        container = fs_ensure_indirect(fs, ino, ibuf, 1);
+        slot = idx - 138;
+    } else {
+        let isec = fs_ensure_indirect(fs, ino, ibuf, 1);
+        if isec == 0 {
+            return 0;
+        }
+        let rel = idx - 265;
+        let hops = rel / 127;
+        slot = rel % 127;
+        // Walk/create chain blocks: link slot is entry 127 of
+        // indirect[1], then entry 127 of each chain block.
+        let mut link_block = isec;
+        let mut hop: usize = 0;
+        loop {
+            if !fs_read_sector(fs, link_block, sc) {
+                return 0;
+            }
+            let mut chain = read_u32_at(sc + 508usize) as usize;
+            if chain == 0 {
+                chain = fs_alloc_block(fs);
+                if chain == 0 {
+                    return 0;
+                }
+                if !fs_zero_sector(fs, chain) {
+                    return 0;
+                }
+                if !fs_read_sector(fs, link_block, sc) {
+                    return 0;
+                }
+                write_u32_at(sc + 508usize, chain as u32);
+                if !fs_write_sector(fs, link_block, sc) {
+                    return 0;
+                }
+            }
+            if hop == hops {
+                container = chain;
+                break;
+            }
+            link_block = chain;
+            hop += 1;
+            if hop > 16 {
+                return 0;
+            }
+        }
+    }
+    if container == 0 {
+        return 0;
+    }
+    if !fs_read_sector(fs, container, sc) {
+        return 0;
+    }
+    let s = read_u32_at(sc + slot * 4) as usize;
+    if s != 0 {
+        return s;
+    }
+    let ns = fs_alloc_block(fs);
+    if ns == 0 {
+        return 0;
+    }
+    if !fs_zero_sector(fs, ns) {
+        return 0;
+    }
+    if !fs_read_sector(fs, container, sc) {
+        return 0;
+    }
+    write_u32_at(sc + slot * 4, ns as u32);
+    if !fs_write_sector(fs, container, sc) {
+        return 0;
+    }
+    ns
+}
+
+// Ensure indirect[which] exists; return its sector or 0.
+fn fs_ensure_indirect(fs: usize, ino: usize, ibuf: usize, which: usize) -> usize {
+    let mut isec = read_u32_at(ibuf + INO_INDIRECT + which * 4) as usize;
+    if isec != 0 {
+        return isec;
+    }
+    isec = fs_alloc_block(fs);
+    if isec == 0 {
+        return 0;
+    }
+    if !fs_zero_sector(fs, isec) {
+        return 0;
+    }
+    write_u32_at(ibuf + INO_INDIRECT + which * 4, isec as u32);
+    if !fs_inode_write(fs, ino, ibuf) {
+        return 0;
+    }
+    isec
+}
+
+// ---- F5: file read/write (through the inode buffer) ----
+
+// Read up to `len` bytes of file `ino` at `offset` into `buf`.
+// Returns bytes read (0 at EOF), or -1 on error. A hole reads
+// as zeros. `buf` is a kernel or validated user buffer.
+fn fs_read(fs: usize, ino: usize, offset: usize, buf: usize, len: usize) -> i64 {
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, ino, ibp) {
+        return -1;
+    }
+    if read_u8_at(ibp + INO_TYPE) as usize != FS_TYPE_FILE {
+        return -1;
+    }
+    let size = read_u64_at(ibp + INO_SIZE) as usize;
+    if offset >= size {
+        return 0;
+    }
+    let mut to_read = len;
+    if offset + to_read > size {
+        to_read = size - offset;
+    }
+    let sc = st_get(fs, FSK_SCRATCH_A);
+    let mut done: usize = 0;
+    while done < to_read {
+        let pos = offset + done;
+        let blk = pos / FS_SECTOR;
+        let within = pos % FS_SECTOR;
+        let sec = fs_block_of_buf(fs, ibp, blk);
+        let mut chunk = FS_SECTOR - within;
+        if chunk > to_read - done {
+            chunk = to_read - done;
+        }
+        if sec == 0 {
+            let mut i: usize = 0;
+            while i < chunk {
+                write_u8_at(buf + done + i, 0u8);
+                i += 1;
+            }
+        } else {
+            if !fs_read_sector(fs, sec, sc) {
+                return -1;
+            }
+            let mut i: usize = 0;
+            while i < chunk {
+                write_u8_at(buf + done + i, read_u8_at(sc + within + i));
+                i += 1;
+            }
+        }
+        done += chunk;
+    }
+    done as i64
+}
+
+// Write `len` bytes from `buf` into file `ino` at `offset`.
+// Returns bytes written, or -1 on error (no space). A partial
+// block is read-modify-written; a full block overwrites its
+// sector outright. The file size grows to cover the write.
+fn fs_write(fs: usize, ino: usize, offset: usize, buf: usize, len: usize) -> i64 {
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, ino, ibp) {
+        return -1;
+    }
+    if read_u8_at(ibp + INO_TYPE) as usize != FS_TYPE_FILE {
+        return -1;
+    }
+    let sc = st_get(fs, FSK_SCRATCH_A);
+    let mut done: usize = 0;
+    while done < len {
+        let pos = offset + done;
+        let blk = pos / FS_SECTOR;
+        let within = pos % FS_SECTOR;
+        let mut chunk = FS_SECTOR - within;
+        if chunk > len - done {
+            chunk = len - done;
+        }
+        let sec = fs_block_alloc(fs, ino, ibp, blk);
+        if sec == 0 {
+            if done == 0 {
+                return -1;
+            }
+            break;
+        }
+        if chunk < FS_SECTOR {
+            if !fs_read_sector(fs, sec, sc) {
+                return -1;
+            }
+        }
+        let mut i: usize = 0;
+        while i < chunk {
+            write_u8_at(sc + within + i, read_u8_at(buf + done + i));
+            i += 1;
+        }
+        if !fs_write_sector(fs, sec, sc) {
+            return -1;
+        }
+        done += chunk;
+    }
+    let size = read_u64_at(ibp + INO_SIZE) as usize;
+    if offset + done > size {
+        write_u64_at(ibp + INO_SIZE, (offset + done) as u64);
+        if !fs_inode_write(fs, ino, ibp) {
+            return -1;
+        }
+    }
+    done as i64
+}
+
+// Truncate file `ino` to zero length, freeing every data block
+// and indirect block it owned (no disk-space leak on O_TRUNC).
+fn fs_truncate(fs: usize, ino: usize) -> bool {
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, ino, ibp) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < FS_DIRECT {
+        let s = read_u32_at(ibp + INO_DIRECT + i * 4) as usize;
+        if s != 0 {
+            fs_free_block(fs, s);
+            write_u32_at(ibp + INO_DIRECT + i * 4, 0u32);
+        }
+        i += 1;
+    }
+    // indirect[0]: all 128 entries are data.
+    let isec0 = read_u32_at(ibp + INO_INDIRECT) as usize;
+    if isec0 != 0 {
+        let sc = st_get(fs, FSK_SCRATCH_B);
+        if fs_read_sector(fs, isec0, sc) {
+            let mut j: usize = 0;
+            while j < FS_INDIRECT_PER_BLOCK {
+                let s = read_u32_at(sc + j * 4) as usize;
+                if s != 0 {
+                    fs_free_block(fs, s);
+                }
+                j += 1;
+            }
+        }
+        fs_free_block(fs, isec0);
+        write_u32_at(ibp + INO_INDIRECT, 0u32);
+    }
+    // indirect[1]: entries 0..126 data, entry 127 chain head.
+    let isec1 = read_u32_at(ibp + INO_INDIRECT + 4) as usize;
+    if isec1 != 0 {
+        let sc = st_get(fs, FSK_SCRATCH_B);
+        let mut chain: usize = 0;
+        if fs_read_sector(fs, isec1, sc) {
+            let mut j: usize = 0;
+            while j < 127 {
+                let s = read_u32_at(sc + j * 4) as usize;
+                if s != 0 {
+                    fs_free_block(fs, s);
+                }
+                j += 1;
+            }
+            chain = read_u32_at(sc + 508usize) as usize;
+        }
+        fs_free_block(fs, isec1);
+        write_u32_at(ibp + INO_INDIRECT + 4, 0u32);
+        let mut guard: usize = 0;
+        while chain != 0 && guard < 32 {
+            let mut next: usize = 0;
+            if fs_read_sector(fs, chain, sc) {
+                let mut j: usize = 0;
+                while j < 127 {
+                    let s = read_u32_at(sc + j * 4) as usize;
+                    if s != 0 {
+                        fs_free_block(fs, s);
+                    }
+                    j += 1;
+                }
+                next = read_u32_at(sc + 508usize) as usize;
+            }
+            fs_free_block(fs, chain);
+            chain = next;
+            guard += 1;
+        }
+    }
+    write_u64_at(ibp + INO_SIZE, 0u64);
+    fs_inode_write(fs, ino, ibp)
+}
+
+// ---- F5: directories ----
+
+// Does the directory-entry name at `de_name` equal the `len`
+// bytes at `name`? Names are NUL-padded in the entry, so a
+// shorter name must be followed by a NUL byte in the entry.
+fn name_matches(de_name: usize, name: usize, len: usize) -> bool {
+    let mut i: usize = 0;
+    while i < len {
+        if read_u8_at(de_name + i) != read_u8_at(name + i) {
+            return false;
+        }
+        i += 1;
+    }
+    if len < FS_NAME_MAX {
+        if read_u8_at(de_name + len) != 0u8 {
+            return false;
+        }
+    }
+    true
+}
+
+// The length of the name stored in the directory entry at `d`
+// (bytes up to the first NUL, at most 48).
+fn dirent_name_len(d: usize) -> usize {
+    let mut i: usize = 0;
+    while i < FS_NAME_MAX {
+        if read_u8_at(d + DE_NAME + i) == 0u8 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+// Write one directory entry at `d` (64 bytes, zeroed first).
+fn write_dirent(d: usize, name: usize, name_len: usize, child: usize, kind: usize) {
+    let mut i: usize = 0;
+    while i < FS_DIRENT_SIZE {
+        write_u8_at(d + i, 0u8);
+        i += 1;
+    }
+    i = 0;
+    while i < name_len {
+        write_u8_at(d + i, read_u8_at(name + i));
+        i += 1;
+    }
+    write_u32_at(d + DE_INO, child as u32);
+    write_u8_at(d + DE_KIND, kind as u8);
+}
+
+// Look up `name` (len bytes) in directory `dir_ino`. Returns the
+// child inode, or -1 when the directory or the name is missing.
+// Directory blocks are staged in SCRATCH_A.
+fn fs_dir_lookup(fs: usize, dir_ino: usize, name: usize, name_len: usize) -> i64 {
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, dir_ino, ibp) {
+        return -1;
+    }
+    if read_u8_at(ibp + INO_TYPE) as usize != FS_TYPE_DIR {
+        return -1;
+    }
+    let size = read_u64_at(ibp + INO_SIZE) as usize;
+    let sc = st_get(fs, FSK_SCRATCH_A);
+    let mut off: usize = 0;
+    while off < size {
+        let blk = off / FS_SECTOR;
+        let sec = fs_block_of_buf(fs, ibp, blk);
+        if sec == 0 {
+            return -1;
+        }
+        if !fs_read_sector(fs, sec, sc) {
+            return -1;
+        }
+        let mut e: usize = 0;
+        while e < FS_SECTOR / FS_DIRENT_SIZE {
+            let d = sc + e * FS_DIRENT_SIZE;
+            let ino = read_u32_at(d + DE_INO) as usize;
+            if ino != 0 && name_matches(d + DE_NAME, name, name_len) {
+                return ino as i64;
+            }
+            e += 1;
+        }
+        off += FS_SECTOR;
+    }
+    let neg: i64 = -1;
+    neg
+}
+
+// Link `child` into directory `dir_ino` under `name`. Reuses a
+// free slot (inode 0) in an existing block, or appends a block.
+// A directory's size is always a multiple of 512 bytes.
+fn fs_dir_add(fs: usize, dir_ino: usize, name: usize, name_len: usize, child: usize, kind: usize) -> bool {
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, dir_ino, ibp) {
+        return false;
+    }
+    if read_u8_at(ibp + INO_TYPE) as usize != FS_TYPE_DIR {
+        return false;
+    }
+    let size = read_u64_at(ibp + INO_SIZE) as usize;
+    let sc = st_get(fs, FSK_SCRATCH_A);
+    let mut off: usize = 0;
+    while off < size {
+        let blk = off / FS_SECTOR;
+        let sec = fs_block_of_buf(fs, ibp, blk);
+        if sec == 0 {
+            return false;
+        }
+        if !fs_read_sector(fs, sec, sc) {
+            return false;
+        }
+        let mut e: usize = 0;
+        while e < FS_SECTOR / FS_DIRENT_SIZE {
+            let d = sc + e * FS_DIRENT_SIZE;
+            if read_u32_at(d + DE_INO) == 0u32 {
+                write_dirent(d, name, name_len, child, kind);
+                if !fs_write_sector(fs, sec, sc) {
+                    return false;
+                }
+                return true;
+            }
+            e += 1;
+        }
+        off += FS_SECTOR;
+    }
+    let blk = size / FS_SECTOR;
+    let sec = fs_block_alloc(fs, dir_ino, ibp, blk);
+    if sec == 0 {
+        return false;
+    }
+    if !fs_read_sector(fs, sec, sc) {
+        return false;
+    }
+    write_dirent(sc, name, name_len, child, kind);
+    if !fs_write_sector(fs, sec, sc) {
+        return false;
+    }
+    write_u64_at(ibp + INO_SIZE, (size + FS_SECTOR) as u64);
+    fs_inode_write(fs, dir_ino, ibp)
+}
+
+// List directory `dir_ino` into `buf`: one "name\n" line per
+// entry. Returns bytes written (a partial list when the buffer
+// fills), or -1 on error.
+fn fs_dir_list(fs: usize, dir_ino: usize, buf: usize, buf_len: usize) -> i64 {
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, dir_ino, ibp) {
+        return -1;
+    }
+    if read_u8_at(ibp + INO_TYPE) as usize != FS_TYPE_DIR {
+        return -1;
+    }
+    let size = read_u64_at(ibp + INO_SIZE) as usize;
+    let sc = st_get(fs, FSK_SCRATCH_A);
+    let mut done: usize = 0;
+    let mut off: usize = 0;
+    while off < size {
+        let blk = off / FS_SECTOR;
+        let sec = fs_block_of_buf(fs, ibp, blk);
+        if sec == 0 {
+            return -1;
+        }
+        if !fs_read_sector(fs, sec, sc) {
+            return -1;
+        }
+        let mut e: usize = 0;
+        while e < FS_SECTOR / FS_DIRENT_SIZE {
+            let d = sc + e * FS_DIRENT_SIZE;
+            let ino = read_u32_at(d + DE_INO) as usize;
+            if ino != 0 {
+                let nlen = dirent_name_len(d);
+                if done + nlen + 1 > buf_len {
+                    return done as i64;
+                }
+                let mut i: usize = 0;
+                while i < nlen {
+                    write_u8_at(buf + done + i, read_u8_at(d + DE_NAME + i));
+                    i += 1;
+                }
+                write_u8_at(buf + done + nlen, 10u8);
+                done += nlen + 1;
+            }
+            e += 1;
+        }
+        off += FS_SECTOR;
+    }
+    done as i64
+}
+
+// Allocate a free inode (type byte 0), or -1 when the table is
+// full. The slot is only claimed when the caller initialises and
+// writes it (fs_create); a failed create leaves it free.
+fn fs_alloc_inode(fs: usize) -> i64 {
+    let sc = st_get(fs, FSK_SCRATCH_E);
+    let mut sec_i: usize = 0;
+    while sec_i < st_get(fs, FSK_ITABLE_SECTORS) {
+        let sector = st_get(fs, FSK_ITABLE) + sec_i;
+        if !fs_read_sector(fs, sector, sc) {
+            return -1;
+        }
+        let mut slot: usize = 0;
+        while slot < FS_SECTOR / FS_INODE_SIZE {
+            let idx = sec_i * (FS_SECTOR / FS_INODE_SIZE) + slot;
+            if idx >= st_get(fs, FSK_INODES) {
+                return -1;
+            }
+            if read_u8_at(sc + slot * FS_INODE_SIZE + INO_TYPE) == 0u8 {
+                return idx as i64;
+            }
+            slot += 1;
+        }
+        sec_i += 1;
+    }
+    let neg: i64 = -1;
+    neg
+}
+
+// Create a file or directory `name` in `dir_ino`. Returns the new
+// inode, or -1 (no free inode, no space, or the directory is bad).
+// Phase C: the new inode is owned by (uid, gid) with `mode`
+// (0 = default 0644 file / 0755 directory).
+fn fs_create(
+    fs: usize,
+    dir_ino: usize,
+    name: usize,
+    name_len: usize,
+    kind: usize,
+    uid: usize,
+    gid: usize,
+    mode: usize,
+) -> i64 {
+    let ino = fs_alloc_inode(fs);
+    if ino < 0 {
+        return -1;
+    }
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    write_u8_at(ibp + INO_TYPE, kind as u8);
+    write_u8_at(ibp + INO_MODE, 3u8);
+    write_u16_at(ibp + INO_UID, uid as u16);
+    write_u16_at(ibp + INO_GID, gid as u16);
+    let m = if mode != 0 {
+        mode & 4095
+    } else if kind == FS_TYPE_DIR {
+        493 // 0755
+    } else {
+        420 // 0644
+    };
+    write_u16_at(ibp + INO_MODE16, m as u16);
+    write_u64_at(ibp + INO_SIZE, 0u64);
+    if !fs_inode_write(fs, ino as usize, ibp) {
+        return -1;
+    }
+    if !fs_dir_add(fs, dir_ino, name, name_len, ino as usize, kind) {
+        return -1;
+    }
+    ino
+}
+
+// ---- F5: format, superblock, mounts ----
+
+// Format the filesystem in place: superblock, zeroed inode
+// table and bitmap (out-of-range bits marked used, so a clear
+// bit is always a usable sector), and an empty root directory
+// (inode 0). The caller creates the FHS subdirectories.
+fn fs_format(fs: usize) -> bool {
+    let total = st_get(fs, FSK_TOTAL);
+    let sc = st_get(fs, FSK_SCRATCH_A);
+    let mut i: usize = 0;
+    while i < FS_SECTOR {
+        write_u8_at(sc + i, 0u8);
+        i += 1;
+    }
+    // Magic "FERFS001".
+    write_u8_at(sc + 0, 70u8);
+    write_u8_at(sc + 1, 69u8);
+    write_u8_at(sc + 2, 82u8);
+    write_u8_at(sc + 3, 70u8);
+    write_u8_at(sc + 4, 83u8);
+    write_u8_at(sc + 5, 48u8);
+    write_u8_at(sc + 6, 48u8);
+    write_u8_at(sc + 7, 49u8);
+    write_u64_at(sc + SB_TOTAL, total as u64);
+    write_u64_at(sc + SB_INODES, st_get(fs, FSK_INODES) as u64);
+    write_u64_at(sc + SB_ITABLE, st_get(fs, FSK_ITABLE) as u64);
+    write_u64_at(sc + SB_ITABLE_SECTORS, st_get(fs, FSK_ITABLE_SECTORS) as u64);
+    write_u64_at(sc + SB_BITMAP, st_get(fs, FSK_BITMAP) as u64);
+    write_u64_at(sc + SB_BITMAP_SECTORS, st_get(fs, FSK_BITMAP_SECTORS) as u64);
+    write_u64_at(sc + SB_DATA, st_get(fs, FSK_DATA) as u64);
+    write_u64_at(sc + SB_VERSION, 1u64);
+    write_u64_at(sc + SB_ROOT, 0u64);
+    if !fs_write_sector(fs, 0, sc) {
+        return false;
+    }
+    // Zero the inode table.
+    let mut s: usize = 0;
+    while s < st_get(fs, FSK_ITABLE_SECTORS) {
+        i = 0;
+        while i < FS_SECTOR {
+            write_u8_at(sc + i, 0u8);
+            i += 1;
+        }
+        if !fs_write_sector(fs, st_get(fs, FSK_ITABLE) + s, sc) {
+            return false;
+        }
+        s += 1;
+    }
+    // Zero the bitmap, marking bits past the last data sector used.
+    let nbits = total - st_get(fs, FSK_DATA);
+    s = 0;
+    while s < st_get(fs, FSK_BITMAP_SECTORS) {
+        i = 0;
+        while i < FS_SECTOR {
+            write_u8_at(sc + i, 0u8);
+            i += 1;
+        }
+        let start_bit = s * 4096;
+        if start_bit + 4096 > nbits {
+            // This sector reaches past the last data sector: mark
+            // every bit at or past nbits used (a whole sector past
+            // the end is marked entirely).
+            let mut b: usize = 0;
+            if start_bit < nbits {
+                b = nbits - start_bit;
+            }
+            while b < 4096 {
+                let at = b / 8;
+                let sh = (b % 8) as u8;
+                let cur = read_u8_at(sc + at);
+                write_u8_at(sc + at, cur | (1u8 << sh));
+                b += 1;
+            }
+        }
+        if !fs_write_sector(fs, st_get(fs, FSK_BITMAP) + s, sc) {
+            return false;
+        }
+        s += 1;
+    }
+    // Empty root directory (inode 0, size 0, no blocks yet).
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    write_u8_at(ibp + INO_TYPE, FS_TYPE_DIR as u8);
+    write_u8_at(ibp + INO_MODE, 3u8);
+    write_u16_at(ibp + INO_MODE16, 493u16); // 0755, root-owned
+    write_u64_at(ibp + INO_SIZE, 0u64);
+    fs_inode_write(fs, 0, ibp)
+}
+
+// Does sector 0 hold a FerFS superblock whose geometry matches
+// this instance? A blank or foreign disk fails here and the
+// caller formats it.
+fn fs_check_superblock(fs: usize) -> bool {
+    let sc = st_get(fs, FSK_SCRATCH_A);
+    if !fs_read_sector(fs, 0, sc) {
+        return false;
+    }
+    if read_u8_at(sc + 0) != 70u8
+        || read_u8_at(sc + 1) != 69u8
+        || read_u8_at(sc + 2) != 82u8
+        || read_u8_at(sc + 3) != 70u8
+        || read_u8_at(sc + 4) != 83u8
+        || read_u8_at(sc + 5) != 48u8
+        || read_u8_at(sc + 6) != 48u8
+        || read_u8_at(sc + 7) != 49u8
+    {
+        return false;
+    }
+    if read_u64_at(sc + SB_VERSION) != 1u64 {
+        return false;
+    }
+    if read_u64_at(sc + SB_TOTAL) as usize != st_get(fs, FSK_TOTAL) {
+        return false;
+    }
+    if read_u64_at(sc + SB_INODES) as usize != st_get(fs, FSK_INODES) {
+        return false;
+    }
+    if read_u64_at(sc + SB_DATA) as usize != st_get(fs, FSK_DATA) {
+        return false;
+    }
+    true
+}
+
+// Allocate an FS state page plus its four scratch pages (zeroed).
+// Returns the state page, or 0. The geometry is filled in by the
+// caller (fs_mount_disk / fs_mount_ramdisk).
+fn fs_alloc_state(pmm: &mut Pmm) -> usize {
+    let fs = pmm.alloc_pages(1);
+    if fs == 0 {
+        return 0;
+    }
+    zero_page(fs);
+    let mut i: usize = 0;
+    while i < 4 {
+        let pg = pmm.alloc_pages(1);
+        if pg == 0 {
+            return 0;
+        }
+        zero_page(pg);
+        st_set(fs, FSK_SCRATCH_A + i, pg);
+        i += 1;
+    }
+    // Group 3: encryption staging page (key page set on unlock).
+    let enc_stage = pmm.alloc_pages(1);
+    if enc_stage == 0 {
+        return 0;
+    }
+    zero_page(enc_stage);
+    st_set(fs, FSK_ENC_SCRATCH, enc_stage);
+    st_set(fs, FSK_ENC, 0);
+    st_set(fs, FSK_KEYPAGE, 0);
+    // Geometry is the same for every FerFS instance (the layout
+    // is fixed; only the total sector count varies).
+    st_set(fs, FSK_INODES, FS_INODE_COUNT);
+    st_set(fs, FSK_ITABLE, FS_ITABLE_START);
+    st_set(fs, FSK_ITABLE_SECTORS, FS_ITABLE_SECTORS);
+    st_set(fs, FSK_BITMAP, FS_BITMAP_START);
+    st_set(fs, FSK_BITMAP_SECTORS, FS_BITMAP_SECTORS);
+    st_set(fs, FSK_DATA, FS_DATA_START);
+    fs
+}
+
+// Mount the virtio-blk disk as a FerFS instance. Returns the FS
+// state page, or 0. The caller checks the superblock and formats
+// when it is absent.
+fn fs_mount_disk(drv: usize, pmm: &mut Pmm) -> usize {
+    let fs = fs_alloc_state(pmm);
+    if fs == 0 {
+        return 0;
+    }
+    st_set(fs, FSK_KIND, 0);
+    st_set(fs, FSK_BACKEND, drv);
+    // The FerFS volume is the first 16384 sectors (8 MiB); a
+    // larger disk carries the A/B kernel slots after it
+    // (Phase C), which are not part of the filesystem.
+    let cap = st_get(drv, DRV_BLK_CAP);
+    st_set(fs, FSK_TOTAL, if cap > 16384 { 16384 } else { cap });
+    fs
+}
+
+// Mount a ramdisk: a heap buffer of `total_sectors` * 512 bytes
+// holding a FerFS image. Returns the FS state page, or 0.
+fn fs_mount_ramdisk(heap: &mut Heap, pmm: &mut Pmm, total_sectors: usize) -> usize {
+    let fs = fs_alloc_state(&mut *pmm);
+    if fs == 0 {
+        return 0;
+    }
+    let base = heap_alloc(heap, &mut *pmm, total_sectors * FS_SECTOR);
+    if base == 0 {
+        return 0;
+    }
+    st_set(fs, FSK_KIND, 1);
+    st_set(fs, FSK_BACKEND, base);
+    st_set(fs, FSK_TOTAL, total_sectors);
+    fs
+}
+
+
+// Group 1: remove the dirent `name` from directory `dir_ino`
+// (rename). The inode itself is untouched.
+fn fs_dir_remove(fs: usize, dir_ino: usize, name: usize, name_len: usize) -> bool {
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, dir_ino, ibp) {
+        return false;
+    }
+    let size = read_u64_at(ibp + INO_SIZE) as usize;
+    let sc = st_get(fs, FSK_SCRATCH_A);
+    let mut off: usize = 0;
+    while off < size {
+        let blk = off / FS_SECTOR;
+        let sec = fs_block_of_buf(fs, ibp, blk);
+        if sec == 0 {
+            return false;
+        }
+        if !fs_read_sector(fs, sec, sc) {
+            return false;
+        }
+        let mut e: usize = 0;
+        while e < FS_SECTOR / FS_DIRENT_SIZE {
+            let d = sc + e * FS_DIRENT_SIZE;
+            if read_u32_at(d + DE_INO) != 0u32 && dirent_name_len(d) == name_len {
+                let mut same = true;
+                let mut i: usize = 0;
+                while i < name_len {
+                    if read_u8_at(d + DE_NAME + i) != read_u8_at(name + i) {
+                        same = false;
+                    }
+                    i += 1;
+                }
+                if same {
+                    let mut z: usize = 0;
+                    while z < FS_DIRENT_SIZE {
+                        write_u8_at(d + z, 0u8);
+                        z += 1;
+                    }
+                    return fs_write_sector(fs, sec, sc);
+                }
+            }
+            e += 1;
+        }
+        off += FS_SECTOR;
+    }
+    false
+}

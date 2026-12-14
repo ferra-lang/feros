@@ -199,23 +199,74 @@ layer was rejected by OpenSSH on server-to-client packets
 (MAC errors) while client-to-server decrypted fine, so the
 cipher is aes128-ctr + hmac-sha2-256.
 
-## 7. ACME — HTTP-01 responder only; full client blocked
+## 7. ACME — HTTP-01 responder (Phase D) + full client (Group 2)
 
-A full ACME client is **not** implemented. Blockers: a public
-domain with DNS pointing at the host, an outbound HTTPS
-client with CA validation (FerOS has a TLS *server* subset
-and a DNS resolver, but no HTTPS client or CA store), account
-key/JWS signing, order/finalize flow, and certificate
-installation/renewal into httpsd. The achievable piece is
-done: httpd serves `/.well-known/acme-challenge/<token>`
-from the document root, the image ships the challenge
-directory (owned by `www`) with a test token, and the gate
-(4/4) curls the token (`feros-acme-http01-test`, 200) and
-the index. Design when the blockers clear: HTTP-01 with the
-existing responder, account key ECDSA P-256 via the extracted
-crypto, JWS over the future HTTPS client, install to
-`/etc/https/`, restart httpsd via the supervisor, renew from
-cron.
+Phase D shipped the responder: httpd serves
+`/.well-known/acme-challenge/<token>` from the document root
+(gate 4/4).
+
+Group 2 (2026-12-14) added the full client, `/bin/acme`
+(`user/acme`, Server edition), configured by
+`/etc/acme/acme.conf` (`directory`, `domain`, `email`, `ca`,
+`webroot`, `cert`, `cert_pem`, `key`, `account_key`):
+
+- Outbound TLS 1.3 HTTPS client on the extracted crypto:
+  TLS_CHACHA20_POLY1305_SHA256 + X25519 only, SNI for DNS
+  names, minimal DNS A lookup (`/etc/resolv.conf`, else
+  netcfg), HTTP/1.1 with Content-Length and chunked bodies.
+  No ALPN, resumption, 0-RTT, HelloRetryRequest, or TLS 1.2.
+- CA validation: the Certificate message chain (leaf +
+  intermediates, max 4) is verified link by link to the
+  pinned CA certificate (`ca=`, DER): ECDSA P-256/SHA-256
+  signatures only, issuer/subject chaining,
+  basicConstraints CA:TRUE on issuers, validity window
+  against SYS_TIME, SAN dNSName (exact or one-label
+  wildcard) or iPAddress match for the directory host, then
+  CertificateVerify (`ecdsa_secp256r1_sha256`) and Finished.
+  A presented cert byte-identical to the pinned CA is the
+  trust anchor and needs no signature check.
+- RFC 8555 flow: directory, newNonce, newAccount (ES256
+  JWS with JWK; account key persisted raw 32-byte, 0600),
+  newOrder, authorization, http-01 (key authorization
+  written under `<webroot>/.well-known/acme-challenge/`,
+  served by the Phase D responder), challenge trigger +
+  polling, finalize with a fresh P-256 key and a CSR
+  carrying a SAN extension, order polling, certificate
+  download; installs PEM (`cert_pem`), first-cert DER
+  (`cert`, for httpsd) and the raw key (`key`, 0600).
+  badNonce is retried once with the fresh Replay-Nonce.
+- Process model: the parent respawns `/bin/acme` per ACME
+  request (one TLS handshake + one JWS sign per child,
+  state in `/etc/acme/state`), because the extracted
+  crypto's allocation volume plus the allocator quarantine
+  exhausts one process after ~1 handshake (httpsd is one
+  connection per process for the same reason). A full run
+  is ~9 child handshakes and takes minutes under QEMU TCG.
+
+Gate (`tests/qemu/group2.sh acme`, 21/21): a local mock
+ACME directory (`tests/host/acme-mock.py`, HTTPS leaf SAN
+IP:10.0.2.2 signed by a test P-256 CA) verifies JWS
+signatures and single-use nonces host-side, fetches the
+http-01 key authorization from the guest httpd via hostfwd
+and checks the account thumbprint, verifies the CSR with
+openssl and signs it with the test CA. A first run pinning
+the wrong CA (same subject name) is rejected at signature
+validation; the second run completes and the issued leaf
+verifies to the test CA with SAN `example.test`.
+
+**Unverified vs real Let's Encrypt:** not tested against
+LE or any public CA, and currently incompatible with LE's
+ECDSA chain: intermediates/root are P-384 with
+ECDSA-SHA384 signatures, which this client can neither
+verify (P-256 only) nor offer in `signature_algorithms`
+(so CertificateVerify would fail), and RSA chains are
+unsupported. There is no CA store (one pinned CA file),
+no dns-01/tls-alpn-01, no account key rollover/revocation,
+no external account binding, and renewal is not wired to
+cron or httpsd restart yet (run `acme` manually; httpsd
+picks up the new cert on its next restart). A public
+domain with DNS + port 80 reachability is still required
+for http-01 against a real CA.
 
 ## 8. fail2ban equivalent — subset
 

@@ -1,0 +1,279 @@
+// monitor.fer — Desktop System Monitor (Group 1).
+// Process table + CPU/RAM bars from SYS_STATS, refreshed
+// about once a second while visible. Click a row to select,
+// Kill button terminates it (kernel enforces root-or-same-uid).
+
+fn mon_stats(a: usize) -> usize {
+    a + B_MON_STATS // dedicated 2112-byte SYS_STATS snapshot
+}
+
+fn mon_refresh(a: usize) {
+    let buf = mon_stats(a);
+    // Save previous CPU ticks (dedicated B_MON_PREV).
+    let prev = a + B_MON_PREV;
+    let mut i: usize = 0;
+    while i < 16 {
+        write_u64(
+            prev + i * 8,
+            read_u64(buf + 64 + i * 128 + 32),
+        );
+        i += 1;
+    }
+    fs(a, F_MON_PREV_TICKS, read_u64(buf) as usize);
+    let n = sys_call(SYS_STATS, buf, 2112, 0);
+    if n < 0 {
+        fs(a, F_MON_STATE, 2);
+        return;
+    }
+    fs(a, F_MON_STATE, 1);
+    fs(a, F_MON_TICK, ticks());
+}
+
+fn mon_state_label(s: usize) -> &str {
+    if s == 5 {
+        "RUN"
+    } else if s == 0 {
+        "RDY"
+    } else if s == 1 {
+        "SLP"
+    } else if s == 3 {
+        "BLK"
+    } else if s == 4 {
+        "STP"
+    } else {
+        "END"
+    }
+}
+
+fn draw_monitor(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
+    draw_window_frame(a, &mut *fb, font, theme, 4, 0, "System Monitor");
+    let wx = win_x(a);
+    let wy = win_y(a);
+    let ww = win_w(a);
+    let wh = win_h(a);
+    let buf = mon_stats(a);
+    if fg(a, F_MON_STATE) != 1 {
+        inter_text_sz(
+            &mut *fb,
+            font,
+            wx + 16,
+            wy + 52,
+            "Loading...",
+            theme.text_fg,
+            1,
+        );
+        return;
+    }
+    let ticks_now = read_u64(buf) as usize;
+    let total = read_u64(buf + 8) as usize;
+    let free = read_u64(buf + 16) as usize;
+    let count = read_u64(buf + 24) as usize;
+    let prev_ticks = fg(a, F_MON_PREV_TICKS);
+    let dt = if ticks_now > prev_ticks {
+        ticks_now - prev_ticks
+    } else {
+        0
+    };
+    // Header lines: uptime, RAM bar, CPU bar (busy = sum of
+    // per-task deltas over elapsed ticks, capped at 100%).
+    let line = a + B_LINE;
+    let mut off = buf_put_str(line, 0, "Uptime ");
+    off = put_num(line, off, ticks_now / 100);
+    off = buf_put_str(line, off, " s    Tasks ");
+    off = put_num(line, off, count);
+    draw_buf(&mut *fb, font, wx + 16, wy + 44, line, 400, theme.text_fg, 1);
+    let ram_pct: usize = if total > 0 {
+        (total - free) * 100 / total
+    } else {
+        0
+    };
+    let mut busy: usize = 0;
+    let prev = a + B_MON_PREV;
+    let mut i: usize = 0;
+    while i < 16 {
+        let cpu = read_u64(buf + 64 + i * 128 + 32) as usize;
+        let pcpu = read_u64(prev + i * 8) as usize;
+        if cpu > pcpu {
+            busy += cpu - pcpu;
+        }
+        i += 1;
+    }
+    let cpu_pct: usize = if dt > 0 {
+        let p = busy * 100 / dt;
+        if p > 100 { 100 } else { p }
+    } else {
+        0
+    };
+    // Bars.
+    let bar_w = ww - 220;
+    inter_text_sz(&mut *fb, font, wx + 16, wy + 68, "CPU", theme.text_fg, 1);
+    fb_fill_rect(&mut *fb, wx + 64, wy + 64, bar_w, 14, theme.list_bg);
+    fb_rect(&mut *fb, wx + 64, wy + 64, bar_w, 14, theme.input_border);
+    fb_fill_rect(
+        &mut *fb,
+        wx + 65,
+        wy + 65,
+        (bar_w - 2) * (cpu_pct as i32) / 100,
+        12,
+        theme.accent,
+    );
+    let mut off2 = put_num(line, 0, cpu_pct);
+    off2 = buf_put_str(line, off2, "%");
+    draw_buf(
+        &mut *fb,
+        font,
+        wx + 72 + bar_w,
+        wy + 68,
+        line,
+        80,
+        theme.text_fg,
+        1,
+    );
+    inter_text_sz(&mut *fb, font, wx + 16, wy + 92, "RAM", theme.text_fg, 1);
+    fb_fill_rect(&mut *fb, wx + 64, wy + 88, bar_w, 14, theme.list_bg);
+    fb_rect(&mut *fb, wx + 64, wy + 88, bar_w, 14, theme.input_border);
+    fb_fill_rect(
+        &mut *fb,
+        wx + 65,
+        wy + 89,
+        (bar_w - 2) * (ram_pct as i32) / 100,
+        12,
+        theme.title_bg,
+    );
+    let mut off3 = put_num(line, 0, (total - free) * 4 / 1024);
+    off3 = buf_put_str(line, off3, "/");
+    off3 = put_num(line, off3, total * 4 / 1024);
+    off3 = buf_put_str(line, off3, " MiB");
+    draw_buf(
+        &mut *fb,
+        font,
+        wx + 72 + bar_w,
+        wy + 92,
+        line,
+        140,
+        theme.text_fg,
+        1,
+    );
+    // Table header.
+    let ty = wy + 116;
+    fb_fill_rect(&mut *fb, wx + 16, ty, ww - 32, 22, theme.input_bg);
+    fb_rect(&mut *fb, wx + 16, ty, ww - 32, 22, theme.input_border);
+    inter_text_sz(&mut *fb, font, wx + 24, ty + 7, "PID", theme.text_fg, 1);
+    inter_text_sz(&mut *fb, font, wx + 80, ty + 7, "UID", theme.text_fg, 1);
+    inter_text_sz(&mut *fb, font, wx + 136, ty + 7, "ST", theme.text_fg, 1);
+    inter_text_sz(&mut *fb, font, wx + 184, ty + 7, "CPU%", theme.text_fg, 1);
+    inter_text_sz(&mut *fb, font, wx + 248, ty + 7, "RES KiB", theme.text_fg, 1);
+    inter_text_sz(&mut *fb, font, wx + 344, ty + 7, "COMMAND", theme.text_fg, 1);
+    // Rows sorted by CPU ticks descending (order in B_LINE+384).
+    let order = a + B_MON_ORDER;
+    let mut n: usize = 0;
+    i = 0;
+    while i < count && i < 16 {
+        if read_u64(buf + 64 + i * 128 + 24) as usize != 2 {
+            write_u64(order + n * 8, i as u64);
+            n += 1;
+        }
+        i += 1;
+    }
+    let mut x: usize = 0;
+    while x < n {
+        let mut y: usize = 0;
+        while y + 1 < n - x {
+            let i1 = read_u64(order + y * 8) as usize;
+            let i2 = read_u64(order + (y + 1) * 8) as usize;
+            if read_u64(buf + 64 + i1 * 128 + 32)
+                < read_u64(buf + 64 + i2 * 128 + 32)
+            {
+                write_u64(order + y * 8, i2 as u64);
+                write_u64(order + (y + 1) * 8, i1 as u64);
+            }
+            y += 1;
+        }
+        x += 1;
+    }
+    fs(a, F_MON_ROWS, n);
+    let max_rows = ((wh - 190) / 18) as usize;
+    let mut row: usize = 0;
+    while row < n && row < max_rows {
+        let idx = read_u64(order + row * 8) as usize;
+        let rec = buf + 64 + idx * 128;
+        let ry = ty + 24 + (row as i32) * 18;
+        if fg(a, F_MON_SEL) == idx + 1 {
+            fb_fill_rect(
+                &mut *fb,
+                wx + 17,
+                ry,
+                ww - 34,
+                18,
+                theme.list_highlight,
+            );
+        }
+        let mut o = put_num(line, 0, idx);
+        draw_buf(&mut *fb, font, wx + 24, ry + 5, line, 48, theme.list_fg, 1);
+        o = put_num(line, 0, read_u64(rec + 8) as usize);
+        draw_buf(&mut *fb, font, wx + 80, ry + 5, line, 48, theme.list_fg, 1);
+        inter_text_sz(
+            &mut *fb,
+            font,
+            wx + 136,
+            ry + 5,
+            mon_state_label(read_u64(rec + 24) as usize),
+            theme.list_fg,
+            1,
+        );
+        let cpu = read_u64(rec + 32) as usize;
+        let pcpu = read_u64(prev + idx * 8) as usize;
+        let pct: usize = if dt > 0 && cpu >= pcpu {
+            (cpu - pcpu) * 100 / dt
+        } else {
+            0
+        };
+        o = put_num(line, 0, pct);
+        draw_buf(&mut *fb, font, wx + 184, ry + 5, line, 56, theme.list_fg, 1);
+        o = put_num(line, 0, (read_u64(rec + 40) as usize) * 4);
+        draw_buf(&mut *fb, font, wx + 248, ry + 5, line, 88, theme.list_fg, 1);
+        draw_buf(
+            &mut *fb,
+            font,
+            wx + 344,
+            ry + 5,
+            rec + 80,
+            ww - 372,
+            theme.list_fg,
+            1,
+        );
+        let _o = o;
+        row += 1;
+    }
+    draw_button(a, &mut *fb, font, theme, C_MON_KILL, "Kill selected", 1);
+    if fg(a, F_MON_MSG) != 0 {
+        inter_text_sz(
+            &mut *fb,
+            font,
+            wx + 176,
+            wy + wh - 30,
+            if fg(a, F_MON_MSG) == 1 {
+                "Killed"
+            } else {
+                "Kill failed (permission?)"
+            },
+            theme.accent,
+            1,
+        );
+    }
+}
+
+fn mon_kill_selected(a: usize) {
+    let sel = fg(a, F_MON_SEL);
+    if sel == 0 {
+        return;
+    }
+    let r = sys_call(SYS_KILL, sel - 1, 0, 0);
+    fs(a, F_MON_MSG, if r == 0 { 1 } else { 2 });
+    print_str("desktop: monitor kill pid=");
+    print_num(sel - 1);
+    print_str(" r=");
+    print_i64(r);
+    print_str("\r\n");
+    mon_refresh(a);
+}

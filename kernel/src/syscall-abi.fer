@@ -1,0 +1,152 @@
+// F3 syscall numbers (FEROS.md §6 draft table; frozen for F3).
+// ABI: `int 0x80`, number in rax, args in rdi/rsi/rdx, return in
+// rax (0 or positive on success, negative errno on failure).
+const SYS_EXIT: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_READ: usize = 2;
+const SYS_SPAWN: usize = 3;
+const SYS_YIELD: usize = 4;
+const SYS_SLEEP: usize = 5;
+const SYS_DISK_READ: usize = 6; // F4: read sectors from the virtio-blk disk
+const SYS_DISK_WRITE: usize = 7; // F4: write sectors to the virtio-blk disk
+const SYS_OPEN: usize = 8; // F5: open a file (VFS)
+const SYS_CLOSE: usize = 9; // F5: close a file descriptor
+const SYS_MKDIR: usize = 10; // F5: create a directory
+const SYS_LIST: usize = 11; // F5: list a directory (names, one per line)
+const SYS_EXEC: usize = 12; // F6: run a program from disk (path, argv block, argc)
+const SYS_WAIT: usize = 13; // F6: wait for a task to finish, return its exit code
+const SYS_SOCKET: usize = 14; // F7: socket(domain, type, proto)
+const SYS_CONNECT: usize = 15; // F7: connect(sock, ip, port)
+const SYS_SEND: usize = 16; // F7: send(sock, buf, len)
+const SYS_RECV: usize = 17; // F7: recv(sock, buf, len)
+const SYS_LISTEN: usize = 18; // F7: listen(sock, port)
+const SYS_ACCEPT: usize = 19; // F7: accept(sock)
+const SYS_SOCK_CLOSE: usize = 20; // F7: sock_close(sock)
+const SYS_TICKS: usize = 21; // F8: ticks() -> kernel timer ticks since boot (100 Hz)
+const SYS_GETUID: usize = 22; // Phase C: getuid() -> uid | gid << 32
+const SYS_SETUID: usize = 23; // Phase C: setuid(uid, gid) (root, or post-auth)
+const SYS_CHMOD: usize = 24; // Phase C: chmod(path, mode)
+const SYS_CHOWN: usize = 25; // Phase C: chown(path, uid, gid) (root)
+const SYS_UNLINK: usize = 26; // Phase C: unlink(path)
+const SYS_AUTH: usize = 27; // Phase C: auth(user, password) -> uid | gid << 32, deferred
+const SYS_SETPASS: usize = 28; // Phase C: setpass(user, newpassword), deferred
+const SYS_FW_RELOAD: usize = 29; // Phase C: reload /etc/firewall (root), deferred
+const SYS_TIME: usize = 30; // Phase C: time() -> Unix epoch seconds (RTC + ticks)
+const SYS_HALT: usize = 31; // Phase C: halt() (root only)
+const SYS_EXEC_AS: usize = 32; // Phase C: exec_as(path, argv, argc|uid<<8|gid<<24) (root)
+const SYS_STAT: usize = 34; // Phase C: stat(path, buf) -> uid,gid,mode,size,type words
+const SYS_BIND: usize = 35; // Phase D: bind(sock, port, flags) flags bit0 = broadcast/DHCP
+const SYS_NETCFG: usize = 36; // Phase D: netcfg(op, a, b) get/set config, peer, announce
+const SYS_GETRANDOM: usize = 37; // Phase D: getrandom(buf, len, 0) RDRAND or fallback
+const SYS_BAN: usize = 38; // Phase D: ban(op, ip_or_buf, secs) fail2ban kernel ban list
+const SYS_CONNECT6: usize = 39; // Phase D: connect6(sock, addr16_ptr, port) IPv6
+const SYS_GPU: usize = 40; // Phase E: gpu(op, a, b) framebuffer info/map/flush/release
+const SYS_INPUT: usize = 41; // Phase E: input(op, buf, max) claim/poll/release
+const SYS_SHM: usize = 42; // Phase E: shm(op, a, b) create/map/unmap/destroy
+const SYS_PIPE: usize = 43; // Phase E: pipe(op, a, b) named-pipe listen/connect/accept/send/recv/close
+const SYS_KILL: usize = 44; // Phase E: kill(task_id, 0) terminate a task (root or same uid)
+const SYS_STDIO_PIPE: usize = 45; // Desktop UI: stdio_pipe(op, ep) redirect stdin/stdout to a named pipe
+const SYS_STATS: usize = 46; // Group 1: stats(buf, len) process/RAM/uptime snapshot
+const SYS_RENAME: usize = 47; // Group 1: rename(old_path, new_path)
+const SYS_PTY: usize = 48; // Group 1: pty(op, arg) line discipline / fg / winsize
+const SYS_SERVICE: usize = 49; // Group 2: service(op, a, b) list snapshot / control (deferred)
+const SYS_SEEK: usize = 50; // Group 2: seek(fd, offset) absolute file offset (SFTP)
+// Key codes delivered through the keyboard ring / SYS_INPUT beyond
+// ASCII: Esc is 27, the rest are FerOS-private codes > 127.
+const KEY_UP: usize = 128;
+const KEY_DOWN: usize = 129;
+const KEY_LEFT: usize = 130;
+const KEY_RIGHT: usize = 131;
+const KEY_SHIFT_TAB: usize = 132;
+const KEY_PAGE_UP: usize = 133;
+const KEY_PAGE_DOWN: usize = 134;
+const KEY_HOME: usize = 135;
+const KEY_END: usize = 136;
+const KEY_DELETE: usize = 137;
+const KEY_F9: usize = 138; // Group 1: Vietnamese input toggle
+const KEY_F10: usize = 139;
+const KEY_CTRL_SPACE: usize = 140; // Group 1: Telex/VNI mode switch
+const SOCK_STREAM: usize = 1; // F7: TCP socket type
+const SOCK_DGRAM: usize = 2; // F7: UDP socket type
+const AF_INET: usize = 2; // F7: IPv4 domain
+const AF_INET6: usize = 10; // Phase D: IPv6 domain
+const SOCK_ICMP6: usize = 3; // Phase D: ICMPv6 echo socket type
+const EXEC_MAX_ARGC: usize = 16; // F6: most arguments one exec call may pass (16 since Group 2: kernel-install needs 3 + up to 13 chunk files as the kernel outgrew 5 chunks)
+
+// Errno values returned in rax (negative).
+const ERR_PERM: i64 = -1; // Phase C: operation not permitted
+const ERR_NOENT: i64 = -2; // F5: no such file or directory
+const ERR_ACCES: i64 = -13; // Phase C: permission denied
+const ERR_EIO: i64 = -5; // F4: disk I/O error (device error or timeout)
+const ERR_NOEXEC: i64 = -8; // F6: file is not a runnable ELF (exec)
+const ERR_BADF: i64 = -9; // bad file descriptor
+const ERR_EAGAIN: i64 = -11; // spawn request already pending
+const ERR_EFAULT: i64 = -14; // bad user pointer
+const ERR_BUSY: i64 = -16; // Phase C: file is open / directory not empty
+const ERR_EXIST: i64 = -17; // F5: file already exists
+const ERR_NODEV: i64 = -19; // F4: no such device (no virtio-blk disk)
+const ERR_NOTDIR: i64 = -20; // F5: not a directory
+const ERR_ISDIR: i64 = -21; // F5: is a directory
+const ERR_EINVAL: i64 = -22; // invalid argument
+const ERR_MFILE: i64 = -24; // F5: too many open files
+const ERR_NOSPC: i64 = -28; // F5: no space left on device
+const ERR_NAMETOOLONG: i64 = -36; // F5: file name too long
+const ERR_ENOSYS: i64 = -38; // unknown syscall number
+
+// F5: open flags (rsi of SYS_OPEN). Mode (rdx) is accepted but
+// ignored: the first filesystem has only simple owner/read-write
+// permissions (FEROS.md §8.1), no user/group support.
+const OPEN_READ: usize = 0;
+const OPEN_WRITE: usize = 1;
+const OPEN_RDWR: usize = 2;
+const OPEN_CREAT: usize = 64;
+const OPEN_TRUNC: usize = 512;
+const OPEN_APPEND: usize = 1024; // Phase C: writes start at end of file (service logs)
+
+// Ring-3 segment selectors (kernel/boot.s GDT): user code 0x20|3,
+// user data 0x18|3. TSS selector 0x28.
+const USER_CS: usize = 35; // 0x23
+const USER_SS: usize = 27; // 0x1B
+const TSS_SEL: u16 = 40; // 0x28
+const PTE_USER: usize = 4; // page-table entry: user-accessible bit
+
+// Scheduler state page layout (word indices; one word = 8 bytes).
+// Header words 0-15, schedule log words 16-79 (64 entries), task
+// slots words 80-271 (16 slots x 12 words), exec/wait request
+// words 272-281 (F6), driver state address word 320, VFS state
+// word 321, loaded-program words 322-323. Total 324 words =
+// 2592 bytes, inside one 4 KiB page.
+// (F4: ST_DRV must sit past the task slots — it was 176 when
+// MAX_TASKS was 8, and raising MAX_TASKS to 12 let task 8's
+// TASK_SP overwrite it, which the disk syscall then followed
+// into a fault.)
+const ST_TICKS: usize = 0; // timer ticks since boot
+const ST_SWITCHES: usize = 1; // context switches performed
+const ST_CURRENT: usize = 2; // id of the currently running task
+const ST_COUNT: usize = 3; // tasks created (including task 0)
+const ST_LOG_LEN: usize = 4; // schedule decisions recorded (capped)
+const ST_PF_EXPECT: usize = 5; // armed page-fault address (0 = none)
+const ST_PF_FIRED: usize = 6; // set to 1 when the #PF handler ran
+const ST_PT_PML4: usize = 7; // F3: kernel PML4 address (user-pointer validation)
+const ST_TSS_ADDR: usize = 8; // F3: TSS page address (0 = not set up yet)
+const ST_SPAWN_REQ: usize = 9; // F3: 1 = a spawn syscall awaits main
+const ST_SPAWN_ENTRY: usize = 10; // F3: entry address of the requested program
+const ST_SPAWN_CALLER: usize = 11; // F3: task id that issued the spawn
+const ST_SPAWN_RESULT: usize = 12; // F3: new task id (0 = spawn failed)
+const ST_UFAULT_VEC: usize = 13; // F3: last user-fault vector (0 = none)
+const ST_UFAULT_TASK: usize = 14; // F3: task id that last faulted in ring 3
+const ST_UFAULT_COUNT: usize = 15; // F3: ring-3 faults handled so far
+const ST_EXEC_REQ: usize = 272; // F6: 1 = an exec syscall awaits main
+const ST_EXEC_PATH: usize = 273; // F6: user path pointer of the exec request
+const ST_EXEC_ARGV: usize = 274; // F6: user argv-block pointer of the exec request
+const ST_EXEC_ARGC: usize = 275; // F6: argument count of the exec request
+const ST_EXEC_CALLER: usize = 276; // F6: task id that issued the exec
+const ST_WAIT_REQ: usize = 277; // F6: 1 = a wait syscall awaits main
+const ST_WAIT_CHILD: usize = 278; // F6: task id being waited on
+const ST_WAIT_CALLER: usize = 279; // F6: task id that issued the wait
+const ST_ARGV_PAGE: usize = 280; // F6: physical page of the argv page (0 = not mapped)
+const ST_ARGV_MAPPED: usize = 281; // F6: 1 = the argv page is mapped at USER_ARGV_ADDR
+const ST_DRV: usize = 320; // F4: driver state page address (0 = drivers not initialised)
+const ST_VFS: usize = 321; // F5: VFS state page address (0 = not initialised)
+const ST_LOAD_BASE: usize = 322; // F5: loaded program base (legacy; Phase C reaps per task)
+const ST_LOAD_PAGES: usize = 323; // pages of the most recent ELF load (incl. page tables)

@@ -1,0 +1,128 @@
+// ---- F2: scheduler ----
+
+fn sched_init_state(sched: usize) {
+    // Task 0 is main (the boot stack, not a PMM stack); its SP is
+    // filled in by the first schedule() call, which saves the
+    // stack pointer the timer stub passes in.
+    st_set(sched, ST_TICKS, 0);
+    st_set(sched, ST_SWITCHES, 0);
+    st_set(sched, ST_CURRENT, 0);
+    st_set(sched, ST_COUNT, 1);
+    st_set(sched, ST_LOG_LEN, 0);
+    st_set(sched, ST_PF_EXPECT, 0);
+    st_set(sched, ST_PF_FIRED, 0);
+    st_set(sched, ST_PT_PML4, 0);
+    st_set(sched, ST_TSS_ADDR, 0);
+    st_set(sched, ST_SPAWN_REQ, 0);
+    st_set(sched, ST_SPAWN_ENTRY, 0);
+    st_set(sched, ST_SPAWN_CALLER, 0);
+    st_set(sched, ST_SPAWN_RESULT, 0);
+    st_set(sched, ST_UFAULT_VEC, 0);
+    st_set(sched, ST_UFAULT_TASK, 0);
+    st_set(sched, ST_UFAULT_COUNT, 0);
+    st_set(sched, ST_EXEC_REQ, 0);
+    st_set(sched, ST_EXEC_PATH, 0);
+    st_set(sched, ST_EXEC_ARGV, 0);
+    st_set(sched, ST_EXEC_ARGC, 0);
+    st_set(sched, ST_EXEC_CALLER, 0);
+    st_set(sched, ST_WAIT_REQ, 0);
+    st_set(sched, ST_WAIT_CHILD, 0);
+    st_set(sched, ST_WAIT_CALLER, 0);
+    st_set(sched, ST_ARGV_PAGE, 0);
+    st_set(sched, ST_ARGV_MAPPED, 0);
+    st_set(sched, ST_DRV, 0); // F4: driver state page not allocated yet
+    st_set(sched, task_word(0, TASK_SP), 0);
+    st_set(sched, task_word(0, TASK_STATE), TASK_READY);
+    st_set(sched, task_word(0, TASK_ENTRY), 0);
+    st_set(sched, task_word(0, TASK_WAKE), 0);
+    st_set(sched, task_word(0, TASK_STACK), 0);
+    st_set(sched, task_word(0, TASK_PRINTS), 0);
+    st_set(sched, task_word(0, TASK_YIELDS), 0);
+    st_set(sched, task_word(0, TASK_SLEEP), 0);
+    st_set(sched, task_word(0, TASK_RING), 0);
+    st_set(sched, task_word(0, TASK_KSTACK), 0);
+    st_set(sched, task_word(0, TASK_EXIT), 0);
+    st_set(sched, task_word(0, TASK_USTACK), 0);
+}
+
+// Round-robin scheduler. Called only from irq_handler, i.e. with
+// interrupts disabled, so its word updates are atomic with respect
+// to task code. `saved_sp` is the outgoing task's stack pointer
+// (the top of the context the stub saved). Returns the stack
+// pointer of the task to resume.
+fn schedule(sched: usize, saved_sp: usize) -> usize {
+    let cur = st_get(sched, ST_CURRENT);
+    st_set(sched, task_word(cur, TASK_SP), saved_sp);
+    let ticks = st_get(sched, ST_TICKS);
+    let count = st_get(sched, ST_COUNT);
+    // Wake sleepers whose time has come.
+    let mut i: usize = 0;
+    while i < count {
+        if st_get(sched, task_word(i, TASK_STATE)) == TASK_SLEEPING
+            && ticks >= st_get(sched, task_word(i, TASK_WAKE)) {
+            st_set(sched, task_word(i, TASK_STATE), TASK_READY);
+        }
+        i += 1;
+    }
+    // Next Ready task after the current one, wrapping around.
+    // Task 0 (main) is always Ready, so a task is always found.
+    let mut next = cur;
+    let mut found = false;
+    let mut k: usize = 0;
+    while k < count {
+        next += 1;
+        if next >= count {
+            next = 0;
+        }
+        if st_get(sched, task_word(next, TASK_STATE)) == TASK_READY {
+            found = true;
+            break;
+        }
+        k += 1;
+    }
+    if !found {
+        next = 0;
+    }
+    // Log the decision (the first ST_LOG_CAP only). The log is the
+    // interleaving evidence; the early decisions are the ones that
+    // prove round-robin, so the log stops rather than wrapping.
+    let log_len = st_get(sched, ST_LOG_LEN);
+    if log_len < ST_LOG_CAP {
+        st_set(sched, ST_LOG + log_len, next);
+        st_set(sched, ST_LOG_LEN, log_len + 1);
+    }
+    if next != cur {
+        st_set(sched, ST_SWITCHES, st_get(sched, ST_SWITCHES) + 1);
+    }
+    st_set(sched, ST_CURRENT, next);
+    // F3: before entering a ring-3 task, point the TSS rsp0 at
+    // that task's kernel stack, so the next ring-3 -> ring-0
+    // transition (syscall or fault) lands on the right stack.
+    // (Kernel tasks need no rsp0: no privilege change happens
+    // while they run, and rsp0 is rewritten before any user
+    // task is entered again.)
+    if st_get(sched, task_word(next, TASK_RING)) == 3 {
+        let tss = st_get(sched, ST_TSS_ADDR);
+        if tss != 0 {
+            write_u64_at(tss + 4, st_get(sched, task_word(next, TASK_KSTACK)) as u64);
+        }
+    }
+    // Phase C: switch to the next task's address space. Kernel
+    // tasks and main run on the kernel tables; each ELF-loaded
+    // process has its own clone (task_pml4). Loading CR3 flushes
+    // the TLB. Skipped before the kernel tables are published
+    // (F2 runs on the boot tables, ST_PT_PML4 still 0).
+    let next_pml4 = task_pml4(sched, next);
+    // Group 3: compare against the live CR3, not the task id.
+    // next == cur with a changed CR3 (or a reused slot whose
+    // tables differ from the previous occupant's) must still
+    // switch; the old next != cur test skipped exactly that.
+    if next_pml4 != 0 && next_pml4 != read_cr3() {
+        // SAFETY: ring-0 control-register access; value is a kernel page-table/fault address.
+        unsafe {
+            asm!("mov cr3, {0}", in("rax") next_pml4);
+        }
+    }
+    st_get(sched, task_word(next, TASK_SP))
+}
+

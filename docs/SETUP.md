@@ -20,8 +20,8 @@ was created by hand (`useradd` + `passwd`) does not suddenly
 demand setup, and a half-finished setup (user created, root
 still locked, no marker) re-runs — the apply step is
 idempotent for an existing username. The kernel
-(`setup_required` in `kernel/main.fer`) and the wizards'
-shared core (`su_setup_needed` in `user/src/setup-core.fer`)
+(`setup_required` in `services/supervisor/src/supervisor.fer`) and the wizards'
+shared core (`su_setup_needed` in `user/setup/src/setup-core.fer`)
 implement the same condition; keep them in sync.
 
 ## Front ends, one core
@@ -45,7 +45,7 @@ implement the same condition; keep them in sync.
   polls and switches to sign-in if the console completes
   setup.
 - Both front ends call the same core
-  (`user/src/setup-core.fer`, included into both programs by
+  (`user/setup/src/setup-core.fer`, included into both programs by
   `tools/gen-user.py`): validation, account creation and
   config writes cannot drift.
 

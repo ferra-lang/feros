@@ -1,0 +1,962 @@
+// ---- Group 4: USB host (xHCI) + HID keyboard/mouse ----
+// PCI class 0C:03:30, BAR0 MMIO, polled event ring (no MSI /
+// INTx routing). Enumerates boot-protocol HID devices on the
+// root-hub ports: Enable Slot, Address Device, GET_DESCRIPTOR
+// (device/config), SET_CONFIGURATION, SET_PROTOCOL(boot),
+// Configure Endpoint for the interrupt-IN endpoint, then
+// queued interrupt transfers. Keyboard reports decode into
+// the shared PS/2 keyboard ring (shell + Desktop reroute work
+// unchanged); mouse reports update the Phase E pointer state
+// and queue input records for SYS_INPUT. Limits: root hub
+// only (no external hubs), boot protocol only (no report
+// descriptor parsing), <= 4 HID devices, no isochronous/bulk
+// storage, bus 0 / function 0 only.
+
+const USB_MAX_DEV: usize = 4;
+const USB_DEV_STRIDE: usize = 24; // words per device table entry
+const UD_SLOT: usize = 0;
+const UD_PORT: usize = 1;
+const UD_KIND: usize = 2; // 1 keyboard, 2 mouse
+const UD_IFACE: usize = 3;
+const UD_DCI: usize = 4;
+const UD_EP_RING: usize = 5;
+const UD_EP_TAIL: usize = 6;
+const UD_EP_CYCLE: usize = 7;
+const UD_REPORT: usize = 8;
+const UD_PREV_LO: usize = 9; // previous kbd keycodes 0-3 packed
+const UD_PREV_HI: usize = 10; // previous kbd keycodes 4-5 packed
+const UD_BUTTONS: usize = 11;
+const UD_MAXPACKET: usize = 12;
+const UD_EP0_RING: usize = 13;
+const UD_EP0_TAIL: usize = 14;
+const UD_EP0_CYCLE: usize = 15;
+const UD_SPEED: usize = 16;
+const UD_INPUT_CTX: usize = 17;
+const UD_DEV_CTX: usize = 18;
+
+fn usb_dev(drv: usize, idx: usize) -> usize {
+    let hw = st_get(drv, DRV_HW);
+    st_get(hw, HW_USB_TABLE) + idx * USB_DEV_STRIDE * 8
+}
+
+fn usb_alloc_page(drv: usize) -> usize {
+    let hw = st_get(drv, DRV_HW);
+    let off = st_get(hw, HW_USB_ARENA_OFF);
+    if off >= 96 {
+        return 0;
+    }
+    st_set(hw, HW_USB_ARENA_OFF, off + 1);
+    let page = st_get(hw, HW_USB_ARENA) + off * 4096;
+    zero_page(page);
+    page
+}
+
+fn usb_reg(drv: usize, off: usize) -> u32 {
+    let hw = st_get(drv, DRV_HW);
+    read_u32_at(st_get(hw, HW_USB_BASE) + off)
+}
+
+fn usb_op_reg(drv: usize, off: usize) -> u32 {
+    let hw = st_get(drv, DRV_HW);
+    read_u32_at(st_get(hw, HW_USB_OP) + off)
+}
+
+fn usb_set_op_reg(drv: usize, off: usize, v: u32) {
+    let hw = st_get(drv, DRV_HW);
+    write_u32_at(st_get(hw, HW_USB_OP) + off, v);
+}
+
+fn usb_trb(ring: usize, idx: usize, dw0: u32, dw1: u32, dw2: u32, dw3: u32) {
+    let t = ring + idx * 16;
+    write_u32_at(t, dw0);
+    write_u32_at(t + 4, dw1);
+    write_u32_at(t + 8, dw2);
+    write_u32_at(t + 12, dw3);
+}
+
+// Advance a 256-entry ring tail, handling the Link TRB at
+// index 255 (type 6, Toggle Cycle). tail/cycle are word
+// indices in the state block at `state`.
+fn usb_ring_advance(state: usize, tail_word: usize, cycle_word: usize, ring: usize) {
+    let tail = st_get(state, tail_word) + 1;
+    if tail >= 255 {
+        let cycle = st_get(state, cycle_word);
+        usb_trb(
+            ring,
+            255,
+            (ring & 4294967295) as u32,
+            (ring >> 32) as u32,
+            0u32,
+            (6u32 << 10) | 2u32 | (cycle as u32),
+        );
+        st_set(state, tail_word, 0);
+        st_set(state, cycle_word, cycle ^ 1);
+    } else {
+        st_set(state, tail_word, tail);
+    }
+}
+
+// Consume one event if available. out words: 0 type,
+// 1 completion code, 2 slot, 3 endpoint DCI, 4 residual len.
+// Returns false when the event ring is empty.
+fn usb_next_event(drv: usize, out: usize) -> bool {
+    let hw = st_get(drv, DRV_HW);
+    let ring = st_get(hw, HW_USB_EVT_RING);
+    let head = st_get(hw, HW_USB_EVT_HEAD);
+    let cycle = st_get(hw, HW_USB_EVT_CYCLE);
+    let t = ring + head * 16;
+    let dw3 = read_u32_at(t + 12);
+    if dw3 & 1u32 != cycle as u32 {
+        return false;
+    }
+    let dw2 = read_u32_at(t + 8);
+    st_set(out, 0, ((dw3 >> 10) & 63u32) as usize);
+    st_set(out, 1, (dw2 >> 24) as usize);
+    st_set(out, 2, (dw3 >> 24) as usize);
+    st_set(out, 3, ((dw3 >> 16) & 31u32) as usize);
+    st_set(out, 4, (dw2 & 16777215u32) as usize);
+    let mut new_head = head + 1;
+    if new_head >= 256 {
+        new_head = 0;
+        st_set(hw, HW_USB_EVT_CYCLE, cycle ^ 1);
+    }
+    st_set(hw, HW_USB_EVT_HEAD, new_head);
+    // ERDP = new dequeue pointer | EHB.
+    let runtime = st_get(hw, HW_USB_RUNTIME);
+    write_u64_at(
+        runtime + 32 + 24,
+        (ring + new_head * 16) as u64 | 8u64,
+    );
+    true
+}
+
+// Wait for an event of `want_type` (32 transfer, 33 command
+// completion); other events (port status etc.) are consumed
+// and dropped. Returns the completion code, or 255 timeout.
+fn usb_wait_event(drv: usize, want_type: usize, out: usize) -> usize {
+    let mut n: usize = 0;
+    loop {
+        if usb_next_event(drv, out) {
+            if st_get(out, 0) == want_type {
+                return st_get(out, 1);
+            }
+        }
+        n += 1;
+        if n > 50000000 {
+            return 255;
+        }
+    }
+}
+
+// Submit a command TRB and wait for completion. Returns the
+// completion code (1 = success); out gets the event words.
+fn usb_command(
+    drv: usize,
+    dw0: u32,
+    dw1: u32,
+    dw2: u32,
+    dw3_type_slot: u32,
+    out: usize,
+) -> usize {
+    let hw = st_get(drv, DRV_HW);
+    let ring = st_get(hw, HW_USB_CMD_RING);
+    let tail = st_get(hw, HW_USB_CMD_TAIL);
+    let cycle = st_get(hw, HW_USB_CMD_CYCLE);
+    usb_trb(ring, tail, dw0, dw1, dw2, dw3_type_slot | (cycle as u32));
+    usb_ring_advance(hw, HW_USB_CMD_TAIL, HW_USB_CMD_CYCLE, ring);
+    // Host controller doorbell.
+    write_u32_at(st_get(hw, HW_USB_DOORBELL), 0u32);
+    usb_wait_event(drv, 33, out)
+}
+
+// One EP0 control transfer. buf may be 0 when len is 0.
+fn usb_control(
+    drv: usize,
+    dev_idx: usize,
+    bm_req: u8,
+    req: u8,
+    w_value: usize,
+    w_index: usize,
+    buf: usize,
+    len: usize,
+    is_in: bool,
+) -> bool {
+    let dev = usb_dev(drv, dev_idx);
+    let ring = st_get(dev, UD_EP0_RING);
+    let slot = st_get(dev, UD_SLOT);
+    let mut tail = st_get(dev, UD_EP0_TAIL);
+    let mut cycle = st_get(dev, UD_EP0_CYCLE);
+    // Setup stage (immediate data).
+    let trt: u32 = if len == 0 {
+        0u32
+    } else if is_in {
+        3u32
+    } else {
+        2u32
+    };
+    usb_trb(
+        ring,
+        tail,
+        (bm_req as u32) | ((req as u32) << 8) | ((w_value as u32) << 16),
+        (w_index as u32) | ((len as u32) << 16),
+        8u32,
+        (2u32 << 10) | 64u32 | (trt << 16) | (cycle as u32),
+    );
+    usb_ring_advance(dev, UD_EP0_TAIL, UD_EP0_CYCLE, ring);
+    if len > 0 {
+        tail = st_get(dev, UD_EP0_TAIL);
+        cycle = st_get(dev, UD_EP0_CYCLE);
+        let dir: u32 = if is_in { 65536u32 } else { 0u32 };
+        usb_trb(
+            ring,
+            tail,
+            (buf & 4294967295) as u32,
+            (buf >> 32) as u32,
+            len as u32,
+            (3u32 << 10) | dir | (cycle as u32),
+        );
+        usb_ring_advance(dev, UD_EP0_TAIL, UD_EP0_CYCLE, ring);
+    }
+    // Status stage, opposite direction, IOC.
+    tail = st_get(dev, UD_EP0_TAIL);
+    cycle = st_get(dev, UD_EP0_CYCLE);
+    let sdir: u32 = if is_in && len > 0 { 0u32 } else { 65536u32 };
+    usb_trb(
+        ring,
+        tail,
+        0u32,
+        0u32,
+        0u32,
+        (4u32 << 10) | 32u32 | sdir | (cycle as u32),
+    );
+    usb_ring_advance(dev, UD_EP0_TAIL, UD_EP0_CYCLE, ring);
+    let hw = st_get(drv, DRV_HW);
+    write_u32_at(st_get(hw, HW_USB_DOORBELL) + slot * 4, 1u32);
+    let mut ev: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let ep: usize = unsafe { (&raw const ev[7]) as usize };
+    usb_wait_event(drv, 32, ep) == 1
+}
+
+fn usb_slot_ctx(drv: usize, dev_idx: usize, entries: usize) {
+    let hw = st_get(drv, DRV_HW);
+    let ctx_size = st_get(hw, HW_USB_CTX_SIZE);
+    let dev = usb_dev(drv, dev_idx);
+    let input = st_get(dev, UD_INPUT_CTX);
+    let slot_ctx = input + ctx_size;
+    let mut i: usize = 0;
+    while i < ctx_size / 8 {
+        write_u64_at(slot_ctx + i * 8, 0u64);
+        i += 1;
+    }
+    write_u32_at(
+        slot_ctx,
+        ((st_get(dev, UD_SPEED) as u32) << 20)
+            | ((entries as u32) << 27),
+    );
+    write_u32_at(slot_ctx + 4, ((st_get(dev, UD_PORT) + 1) as u32) << 16);
+}
+
+fn usb_ep_ctx(
+    drv: usize,
+    dev_idx: usize,
+    dci: usize,
+    ep_type: u32,
+    max_packet: usize,
+    ring: usize,
+    interval: u32,
+) {
+    let hw = st_get(drv, DRV_HW);
+    let ctx_size = st_get(hw, HW_USB_CTX_SIZE);
+    let dev = usb_dev(drv, dev_idx);
+    let input = st_get(dev, UD_INPUT_CTX);
+    let ep_ctx = input + (dci + 1) * ctx_size;
+    let mut i: usize = 0;
+    while i < ctx_size / 8 {
+        write_u64_at(ep_ctx + i * 8, 0u64);
+        i += 1;
+    }
+    write_u32_at(ep_ctx, interval << 16);
+    write_u32_at(
+        ep_ctx + 4,
+        (3u32 << 1) | (ep_type << 3) | ((max_packet as u32) << 16),
+    );
+    write_u64_at(ep_ctx + 8, (ring as u64) | 1u64); // dequeue | DCS
+    write_u32_at(
+        ep_ctx + 16,
+        (max_packet as u32) | ((max_packet as u32) << 16),
+    );
+}
+
+// Queue one interrupt-IN report transfer and ring the bell.
+fn usb_queue_report(drv: usize, dev_idx: usize) {
+    let dev = usb_dev(drv, dev_idx);
+    let ring = st_get(dev, UD_EP_RING);
+    let tail = st_get(dev, UD_EP_TAIL);
+    let cycle = st_get(dev, UD_EP_CYCLE);
+    let report = st_get(dev, UD_REPORT);
+    usb_trb(
+        ring,
+        tail,
+        (report & 4294967295) as u32,
+        (report >> 32) as u32,
+        st_get(dev, UD_MAXPACKET) as u32,
+        (1u32 << 10) | 32u32 | (cycle as u32), // Normal + IOC
+    );
+    usb_ring_advance(dev, UD_EP_TAIL, UD_EP_CYCLE, ring);
+    let hw = st_get(drv, DRV_HW);
+    write_u32_at(
+        st_get(hw, HW_USB_DOORBELL) + st_get(dev, UD_SLOT) * 4,
+        st_get(dev, UD_DCI) as u32,
+    );
+}
+
+// HID usage -> ASCII (0 = no character). shift/caps applied
+// by the caller through the modifier byte + caps state.
+fn usb_hid_ascii(usage: u8, shift: bool, caps: bool) -> u8 {
+    if usage >= 4u8 && usage <= 29u8 {
+        let base = 97u8 + (usage - 4u8);
+        if shift != caps {
+            return base - 32u8;
+        }
+        return base;
+    }
+    if usage >= 30u8 && usage <= 38u8 {
+        if shift {
+            let syms = "!@#$%^&*(";
+            return syms[(usage - 30u8) as usize] as u8;
+        }
+        return 49u8 + (usage - 30u8);
+    }
+    if usage == 39u8 {
+        if shift {
+            return 41u8; // ')'
+        }
+        return 48u8; // '0'
+    }
+    if usage == 40u8 {
+        return 10u8; // Enter
+    }
+    if usage == 41u8 {
+        return 27u8; // Esc
+    }
+    if usage == 42u8 {
+        return 8u8; // Backspace
+    }
+    if usage == 43u8 {
+        return 9u8; // Tab
+    }
+    if usage == 44u8 {
+        return 32u8; // Space
+    }
+    if usage == 45u8 {
+        if shift { return 95u8; }
+        return 45u8;
+    }
+    if usage == 46u8 {
+        if shift { return 43u8; }
+        return 61u8;
+    }
+    if usage == 47u8 {
+        if shift { return 123u8; }
+        return 91u8;
+    }
+    if usage == 48u8 {
+        if shift { return 125u8; }
+        return 93u8;
+    }
+    if usage == 49u8 {
+        if shift { return 124u8; }
+        return 92u8;
+    }
+    if usage == 51u8 {
+        if shift { return 58u8; }
+        return 59u8;
+    }
+    if usage == 52u8 {
+        if shift { return 34u8; }
+        return 39u8;
+    }
+    if usage == 53u8 {
+        if shift { return 126u8; }
+        return 96u8;
+    }
+    if usage == 54u8 {
+        if shift { return 60u8; }
+        return 44u8;
+    }
+    if usage == 55u8 {
+        if shift { return 62u8; }
+        return 46u8;
+    }
+    if usage == 56u8 {
+        if shift { return 63u8; }
+        return 47u8;
+    }
+    if usage == 79u8 {
+        return KEY_RIGHT as u8;
+    }
+    if usage == 80u8 {
+        return KEY_LEFT as u8;
+    }
+    if usage == 81u8 {
+        return KEY_DOWN as u8;
+    }
+    if usage == 82u8 {
+        return KEY_UP as u8;
+    }
+    if usage == 74u8 {
+        return KEY_HOME as u8;
+    }
+    if usage == 77u8 {
+        return KEY_END as u8;
+    }
+    if usage == 75u8 {
+        return KEY_PAGE_UP as u8;
+    }
+    if usage == 78u8 {
+        return KEY_PAGE_DOWN as u8;
+    }
+    if usage == 76u8 {
+        return KEY_DELETE as u8;
+    }
+    0u8
+}
+
+fn usb_prev_key(dev_addr: usize, usage: u8) -> bool {
+    let lo = st_get(dev_addr, UD_PREV_LO);
+    let hi = st_get(dev_addr, UD_PREV_HI);
+    let b0 = (lo & 255) as u8;
+    let b1 = ((lo >> 8) & 255) as u8;
+    let b2 = ((lo >> 16) & 255) as u8;
+    let b3 = ((lo >> 24) & 255) as u8;
+    let b4 = (hi & 255) as u8;
+    let b5 = ((hi >> 8) & 255) as u8;
+    b0 == usage || b1 == usage || b2 == usage || b3 == usage
+        || b4 == usage || b5 == usage
+}
+
+fn usb_handle_kbd(drv: usize, dev_idx: usize) {
+    let hw = st_get(drv, DRV_HW);
+    let dev = usb_dev(drv, dev_idx);
+    let report = st_get(dev, UD_REPORT);
+    let modifier = read_u8_at(report);
+    let shift = modifier & 34u8 != 0u8;
+    let ctrl = modifier & 17u8 != 0u8;
+    let mut i: usize = 0;
+    while i < 6 {
+        let usage = read_u8_at(report + 2 + i);
+        if usage == 57u8 {
+            // Caps lock toggle on press edge only.
+            let prev = usb_prev_key(dev, usage);
+            if !prev {
+                st_set(hw, HW_USB_CAPS, st_get(hw, HW_USB_CAPS) ^ 1);
+            }
+        } else if usage != 0u8 && !usb_prev_key(dev, usage) {
+            let caps = st_get(hw, HW_USB_CAPS) != 0;
+            let mut c = usb_hid_ascii(usage, shift, caps);
+            if ctrl && c >= 97u8 && c <= 122u8 {
+                c = c & 31u8;
+            }
+            if c != 0u8 {
+                let _pushed = kbd_push(drv, c);
+                serial_write("usb hid kbd key=");
+                if c >= 32u8 && c < 127u8 {
+                    serial_write_byte(c);
+                } else {
+                    serial_write_dec(c as u64);
+                }
+                serial_write("\r\n");
+            }
+        }
+        i += 1;
+    }
+    // Save current keycodes for edge detection.
+    let mut lo: usize = 0;
+    let mut hi: usize = 0;
+    i = 0;
+    while i < 4 {
+        lo = lo | ((read_u8_at(report + 2 + i) as usize) << (i * 8));
+        i += 1;
+    }
+    hi = (read_u8_at(report + 6) as usize)
+        | ((read_u8_at(report + 7) as usize) << 8);
+    st_set(dev, UD_PREV_LO, lo);
+    st_set(dev, UD_PREV_HI, hi);
+}
+
+
+// Pending mouse records for SYS_INPUT live in the table page
+// past the device entries: head/tail words, then 16 records
+// of 4 words (kind, x_px, y_px, buttons).
+fn usb_push_record(drv: usize, kind: usize, x: usize, y: usize, buttons: usize) {
+    let hw = st_get(drv, DRV_HW);
+    let base = st_get(hw, HW_USB_TABLE) + 8192;
+    let head = st_get(base, 0);
+    let tail = st_get(base, 1);
+    if (tail + 1) % 16 == head {
+        return;
+    }
+    let rec = base + (tail * 4 + 2) * 8;
+    st_set(rec, 0, kind);
+    st_set(rec, 1, x);
+    st_set(rec, 2, y);
+    st_set(rec, 3, buttons);
+    st_set(base, 1, (tail + 1) % 16);
+}
+
+fn usb_handle_mouse(drv: usize, dev_idx: usize) {
+    let dev = usb_dev(drv, dev_idx);
+    let report = st_get(dev, UD_REPORT);
+    let buttons = read_u8_at(report) as usize & 7;
+    let dxb = read_u8_at(report + 1) as usize;
+    let dyb = read_u8_at(report + 2) as usize;
+    let dx = if dxb >= 128 { dxb - 256 } else { dxb };
+    let dy = if dyb >= 128 { dyb - 256 } else { dyb };
+    // Signed deltas in usize wrap arithmetic, clamped below.
+    let pe = pe_state(drv);
+    let mut x: usize = 16384;
+    let mut y: usize = 16384;
+    if pe != 0 {
+        x = st_get(pe, PE_IN_X);
+        y = st_get(pe, PE_IN_Y);
+    }
+    x = x + dx * 32;
+    y = y + dy * 32;
+    if x > 32767 && dx < 256 {
+        x = 32767;
+    }
+    if x > 32767 {
+        x = 0;
+    }
+    if y > 32767 && dy < 256 {
+        y = 32767;
+    }
+    if y > 32767 {
+        y = 0;
+    }
+    if pe != 0 {
+        st_set(pe, PE_IN_X, x);
+        st_set(pe, PE_IN_Y, y);
+        st_set(pe, PE_IN_BUTTONS, buttons);
+        st_set(pe, PE_IN_OK, 1);
+        let vw = st_get(pe, PE_GPU_VW);
+        let vh = st_get(pe, PE_GPU_VH);
+        let px = if vw != 0 { x * vw / 32768 } else { x / 32 };
+        let py = if vh != 0 { y * vh / 32768 } else { y / 32 };
+        usb_push_record(drv, 1, px, py, buttons);
+        let prev = st_get(dev, UD_BUTTONS);
+        if buttons != prev {
+            let kind: usize = if buttons & (buttons ^ prev) != 0 { 2 } else { 3 };
+            usb_push_record(drv, kind, px, py, buttons);
+        }
+    }
+    st_set(dev, UD_BUTTONS, buttons);
+    serial_write("usb hid mouse dx=");
+    serial_write_dec(dxb as u64);
+    serial_write(" dy=");
+    serial_write_dec(dyb as u64);
+    serial_write(" buttons=");
+    serial_write_dec(buttons as u64);
+    serial_write("\r\n");
+}
+
+// Drain pending mouse records into a SYS_INPUT buffer at
+// record offset `start`. Returns records written.
+fn usb_drain_records(drv: usize, buf: usize, max: usize, start: usize) -> usize {
+    let hw = st_get(drv, DRV_HW);
+    if hw == 0 || st_get(hw, HW_USB_TABLE) == 0 {
+        return 0;
+    }
+    let base = st_get(hw, HW_USB_TABLE) + 8192;
+    let mut n: usize = 0;
+    loop {
+        if start + n >= max {
+            break;
+        }
+        let head = st_get(base, 0);
+        let tail = st_get(base, 1);
+        if head == tail {
+            break;
+        }
+        let rec = base + (head * 4 + 2) * 8;
+        let out = buf + (start + n) * 32;
+        write_u64_at(out, st_get(rec, 0) as u64);
+        write_u64_at(out + 8, st_get(rec, 1) as u64);
+        write_u64_at(out + 16, st_get(rec, 2) as u64);
+        write_u64_at(out + 24, st_get(rec, 3) as u64);
+        st_set(base, 0, (head + 1) % 16);
+        n += 1;
+    }
+    n
+}
+
+// Poll the event ring for HID transfer completions. Called
+// from the main loop and SYS_INPUT; never blocks.
+fn usb_poll(drv: usize) {
+    let hw = st_get(drv, DRV_HW);
+    if hw == 0 || st_get(hw, HW_USB_BASE) == 0 {
+        return;
+    }
+    let mut ev: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let ep: usize = unsafe { (&raw const ev[7]) as usize };
+    let mut guard: usize = 0;
+    while guard < 64 && usb_next_event(drv, ep) {
+        guard += 1;
+        if st_get(ep, 0) != 32 {
+            continue;
+        }
+        let slot = st_get(ep, 2);
+        let dci = st_get(ep, 3);
+        let mut i: usize = 0;
+        while i < USB_MAX_DEV {
+            let dev = usb_dev(drv, i);
+            if st_get(dev, UD_SLOT) == slot
+                && st_get(dev, UD_DCI) == dci
+                && st_get(dev, UD_KIND) != 0
+            {
+                if st_get(ep, 1) == 1 {
+                    if st_get(dev, UD_KIND) == 1 {
+                        usb_handle_kbd(drv, i);
+                    } else {
+                        usb_handle_mouse(drv, i);
+                    }
+                }
+                usb_queue_report(drv, i);
+                break;
+            }
+            i += 1;
+        }
+    }
+}
+
+// Enumerate one connected root-hub port. Returns true when a
+// boot HID device was configured.
+fn usb_enumerate(drv: usize, port: usize, speed: usize, dev_idx: usize) -> bool {
+    let hw = st_get(drv, DRV_HW);
+    let ctx_size = st_get(hw, HW_USB_CTX_SIZE);
+    let dev = usb_dev(drv, dev_idx);
+    let mut ev: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let ep: usize = unsafe { (&raw const ev[7]) as usize };
+    // Enable Slot (command type 9).
+    if usb_command(drv, 0u32, 0u32, 0u32, 9u32 << 10, ep) != 1 {
+        return false;
+    }
+    let slot = st_get(ep, 2);
+    if slot == 0 {
+        return false;
+    }
+    let input_ctx = usb_alloc_page(drv);
+    let dev_ctx = usb_alloc_page(drv);
+    let ep0_ring = usb_alloc_page(drv);
+    let report = usb_alloc_page(drv);
+    if input_ctx == 0 || dev_ctx == 0 || ep0_ring == 0 || report == 0 {
+        return false;
+    }
+    st_set(dev, UD_SLOT, slot);
+    st_set(dev, UD_PORT, port);
+    st_set(dev, UD_SPEED, speed);
+    st_set(dev, UD_INPUT_CTX, input_ctx);
+    st_set(dev, UD_DEV_CTX, dev_ctx);
+    st_set(dev, UD_EP0_RING, ep0_ring);
+    st_set(dev, UD_EP0_TAIL, 0);
+    st_set(dev, UD_EP0_CYCLE, 1);
+    st_set(dev, UD_REPORT, report);
+    st_set(dev, UD_EP_TAIL, 0);
+    st_set(dev, UD_EP_CYCLE, 1);
+    let dcbaa = st_get(hw, HW_USB_DCBAA);
+    write_u64_at(dcbaa + slot * 8, dev_ctx as u64);
+    // EP0 max packet by speed: low 8, full/high 64, super 512.
+    let mut ep0_max: usize = 64;
+    if speed == 2 {
+        ep0_max = 8;
+    } else if speed >= 4 {
+        ep0_max = 512;
+    }
+    // Address Device (command type 11): add slot + EP0.
+    write_u32_at(input_ctx, 0u32);
+    write_u32_at(input_ctx + 4, 3u32);
+    usb_slot_ctx(drv, dev_idx, 1);
+    usb_ep_ctx(drv, dev_idx, 1, 4u32, ep0_max, ep0_ring, 0u32);
+    if usb_command(
+        drv,
+        (input_ctx & 4294967295) as u32,
+        (input_ctx >> 32) as u32,
+        0u32,
+        (11u32 << 10) | ((slot as u32) << 24),
+        ep,
+    ) != 1
+    {
+        return false;
+    }
+    let buf = usb_alloc_page(drv);
+    if buf == 0 {
+        return false;
+    }
+    // GET_DESCRIPTOR device (18 bytes).
+    if !usb_control(drv, dev_idx, 128u8, 6u8, 256, 0, buf, 18, true) {
+        return false;
+    }
+    let vid = read_u16_at(buf + 8) as usize;
+    let pid = read_u16_at(buf + 10) as usize;
+    // GET_DESCRIPTOR config: 9 bytes for wTotalLength, then all.
+    if !usb_control(drv, dev_idx, 128u8, 6u8, 512, 0, buf, 9, true) {
+        return false;
+    }
+    let total = read_u16_at(buf + 2) as usize;
+    let config_val = read_u8_at(buf + 5) as usize;
+    if total < 9 || total > 4096 {
+        return false;
+    }
+    if !usb_control(drv, dev_idx, 128u8, 6u8, 512, 0, buf, total, true) {
+        return false;
+    }
+    // Parse interfaces/endpoints for boot HID + interrupt IN.
+    let mut kind: usize = 0;
+    let mut iface: usize = 0;
+    let mut ep_addr: usize = 0;
+    let mut max_packet: usize = 8;
+    let mut cur_kind: usize = 0;
+    let mut cur_iface: usize = 0;
+    let mut pos: usize = 0;
+    while pos + 2 <= total {
+        let dlen = read_u8_at(buf + pos) as usize;
+        let dtype = read_u8_at(buf + pos + 1);
+        if dlen < 2 || pos + dlen > total {
+            break;
+        }
+        if dtype == 4u8 && dlen >= 9 {
+            cur_iface = read_u8_at(buf + pos + 2) as usize;
+            cur_kind = 0;
+            if read_u8_at(buf + pos + 5) == 3u8
+                && read_u8_at(buf + pos + 6) == 1u8
+            {
+                let proto = read_u8_at(buf + pos + 7);
+                if proto == 1u8 {
+                    cur_kind = 1;
+                } else if proto == 2u8 {
+                    cur_kind = 2;
+                }
+            }
+        } else if dtype == 5u8 && dlen >= 7 && cur_kind != 0 && kind == 0 {
+            let addr = read_u8_at(buf + pos + 2) as usize;
+            let attr = read_u8_at(buf + pos + 3);
+            if addr & 128 != 0 && attr & 3u8 == 3u8 {
+                kind = cur_kind;
+                iface = cur_iface;
+                ep_addr = addr & 15;
+                max_packet = read_u16_at(buf + pos + 4) as usize & 2047;
+            }
+        }
+        pos += dlen;
+    }
+    if kind == 0 || ep_addr == 0 {
+        serial_write("usb: port ");
+        serial_write_dec((port + 1) as u64);
+        serial_write(" not boot HID, skipped\r\n");
+        return false;
+    }
+    if max_packet == 0 || max_packet > 1024 {
+        max_packet = 8;
+    }
+    // SET_CONFIGURATION, SET_PROTOCOL(boot), SET_IDLE(0).
+    if !usb_control(drv, dev_idx, 0u8, 9u8, config_val, 0, 0, 0, false) {
+        return false;
+    }
+    let _proto = usb_control(drv, dev_idx, 33u8, 11u8, 0, iface, 0, 0, false);
+    let _idle = usb_control(drv, dev_idx, 33u8, 10u8, 0, iface, 0, 0, false);
+    // Configure Endpoint (command type 12) for interrupt IN.
+    let dci = ep_addr * 2 + 1;
+    let ep_ring = usb_alloc_page(drv);
+    if ep_ring == 0 {
+        return false;
+    }
+    st_set(dev, UD_KIND, kind);
+    st_set(dev, UD_IFACE, iface);
+    st_set(dev, UD_DCI, dci);
+    st_set(dev, UD_EP_RING, ep_ring);
+    st_set(dev, UD_MAXPACKET, max_packet);
+    let mut i: usize = 0;
+    while i < 512 {
+        write_u64_at(input_ctx + i * 8, 0u64);
+        i += 1;
+    }
+    write_u32_at(input_ctx, 0u32);
+    write_u32_at(input_ctx + 4, (1u32 << (dci as u32)) | 1u32);
+    usb_slot_ctx(drv, dev_idx, dci);
+    usb_ep_ctx(drv, dev_idx, dci, 7u32, max_packet, ep_ring, 3u32);
+    if usb_command(
+        drv,
+        (input_ctx & 4294967295) as u32,
+        (input_ctx >> 32) as u32,
+        0u32,
+        (12u32 << 10) | ((slot as u32) << 24),
+        ep,
+    ) != 1
+    {
+        st_set(dev, UD_KIND, 0);
+        return false;
+    }
+    let _ = ctx_size;
+    serial_write("usb hid ");
+    if kind == 1 {
+        serial_write("keyboard");
+    } else {
+        serial_write("mouse");
+    }
+    serial_write(" port=");
+    serial_write_dec((port + 1) as u64);
+    serial_write(" slot=");
+    serial_write_dec(slot as u64);
+    serial_write(" vid=0x");
+    serial_write_hex(vid as u64);
+    serial_write(" maxpkt=");
+    serial_write_dec(max_packet as u64);
+    serial_write(" pid=0x");
+    serial_write_hex(pid as u64);
+    serial_write("\r\n");
+    usb_queue_report(drv, dev_idx);
+    true
+}
+
+fn usb_init(drv: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    let dev_pci = pci_find_class(12u32, 3u32, 48u32);
+    if dev_pci >= 32 {
+        return false;
+    }
+    let base = pci_mmio_bar(dev_pci, 0);
+    if base == 0 {
+        return false;
+    }
+    let cmd = pci_read(0, dev_pci, 0, 4);
+    pci_write(0, dev_pci, 0, 4, cmd | 6u32);
+    if !mmio_map(pt, &mut *pmm, base, 65536) {
+        return false;
+    }
+    let hw = hw_ensure(drv, &mut *pmm);
+    let arena = pmm.alloc_pages(96);
+    let table = pmm.alloc_pages(2);
+    if hw == 0 || arena == 0 || table == 0 {
+        return false;
+    }
+    zero_page(table);
+    zero_page(table + 4096);
+    st_set(hw, HW_USB_BASE, base);
+    st_set(hw, HW_USB_ARENA, arena);
+    st_set(hw, HW_USB_ARENA_OFF, 0);
+    st_set(hw, HW_USB_TABLE, table);
+    st_set(hw, HW_USB_CAPS, 0);
+    let caplength = read_u8_at(base) as usize;
+    let op = base + caplength;
+    st_set(hw, HW_USB_OP, op);
+    let hcs1 = read_u32_at(base + 4);
+    let max_slots = (hcs1 & 255u32) as usize;
+    let max_ports = (hcs1 >> 24) as usize;
+    let hcc1 = read_u32_at(base + 16);
+    let ctx_size: usize = if hcc1 & 4u32 != 0u32 { 64 } else { 32 };
+    st_set(hw, HW_USB_CTX_SIZE, ctx_size);
+    st_set(hw, HW_USB_DOORBELL, base + (read_u32_at(base + 20) & 4294967292u32) as usize);
+    st_set(hw, HW_USB_RUNTIME, base + (read_u32_at(base + 24) & 4294967264u32) as usize);
+    st_set(hw, HW_USB_PORTS, max_ports);
+    // Wait for controller not-ready to clear, reset, wait again.
+    let mut n: usize = 0;
+    while usb_op_reg(drv, 4) & 2048u32 != 0u32 && n < 1000000 {
+        n += 1;
+    }
+    usb_set_op_reg(drv, 0, usb_op_reg(drv, 0) & 4294967294u32); // stop
+    n = 0;
+    while usb_op_reg(drv, 4) & 1u32 == 0u32 && n < 1000000 {
+        n += 1;
+    }
+    usb_set_op_reg(drv, 0, 2u32); // HCRST
+    n = 0;
+    while (usb_op_reg(drv, 0) & 2u32 != 0u32
+        || usb_op_reg(drv, 4) & 2048u32 != 0u32)
+        && n < 1000000
+    {
+        n += 1;
+    }
+    let slots_en: usize = if max_slots > 8 { 8 } else { max_slots };
+    usb_set_op_reg(drv, 56, slots_en as u32); // CONFIG
+    // DCBAA + scratchpad buffers when the controller wants them.
+    let dcbaa = usb_alloc_page(drv);
+    let cmd_ring = usb_alloc_page(drv);
+    let evt_ring = usb_alloc_page(drv);
+    let erst = usb_alloc_page(drv);
+    if dcbaa == 0 || cmd_ring == 0 || evt_ring == 0 || erst == 0 {
+        return false;
+    }
+    st_set(hw, HW_USB_DCBAA, dcbaa);
+    st_set(hw, HW_USB_CMD_RING, cmd_ring);
+    st_set(hw, HW_USB_CMD_TAIL, 0);
+    st_set(hw, HW_USB_CMD_CYCLE, 1);
+    st_set(hw, HW_USB_EVT_RING, evt_ring);
+    st_set(hw, HW_USB_EVT_HEAD, 0);
+    st_set(hw, HW_USB_EVT_CYCLE, 1);
+    st_set(hw, HW_USB_ERST, erst);
+    let hcs2 = read_u32_at(base + 8);
+    let scratch = (((hcs2 >> 21) & 31u32) << 5) | ((hcs2 >> 27) & 31u32);
+    if scratch > 0u32 {
+        let array = usb_alloc_page(drv);
+        let mut i: usize = 0;
+        while i < scratch as usize && i < 512 {
+            let page = usb_alloc_page(drv);
+            write_u64_at(array + i * 8, page as u64);
+            i += 1;
+        }
+        write_u64_at(dcbaa, array as u64);
+    }
+    write_u64_at(op + 48, dcbaa as u64); // DCBAAP
+    write_u64_at(op + 24, (cmd_ring as u64) | 1u64); // CRCR | RCS
+    // Event ring segment table + interrupter 0 registers.
+    write_u64_at(erst, evt_ring as u64);
+    write_u32_at(erst + 8, 256u32);
+    let runtime = st_get(hw, HW_USB_RUNTIME);
+    write_u32_at(runtime + 32 + 8, 1u32); // ERSTSZ
+    write_u64_at(runtime + 32 + 16, erst as u64); // ERSTBA
+    write_u64_at(runtime + 32 + 24, (evt_ring as u64) | 8u64); // ERDP
+    // Run (no interrupt enable: polled).
+    usb_set_op_reg(drv, 0, usb_op_reg(drv, 0) | 1u32);
+    serial_write("usb xhci: dev=");
+    serial_write_dec(dev_pci as u64);
+    serial_write(" ports=");
+    serial_write_dec(max_ports as u64);
+    serial_write(" slots=");
+    serial_write_dec(max_slots as u64);
+    serial_write("\r\n");
+    // Enumerate connected root-hub ports.
+    let mut devices: usize = 0;
+    let mut port: usize = 0;
+    while port < max_ports && devices < USB_MAX_DEV {
+        let portsc_addr = op + 1024 + port * 16;
+        let portsc = read_u32_at(portsc_addr);
+        if portsc & 1u32 != 0u32 {
+            // Connected: reset unless already enabled (USB3).
+            if portsc & 2u32 == 0u32 {
+                let v = (portsc & 4293918719u32) | 16u32 | 512u32;
+                write_u32_at(portsc_addr, v);
+                n = 0;
+                while read_u32_at(portsc_addr) & 2u32 == 0u32
+                    && n < 5000000
+                {
+                    n += 1;
+                }
+            }
+            let after = read_u32_at(portsc_addr);
+            if after & 2u32 != 0u32 {
+                let speed = ((after >> 10) & 15u32) as usize;
+                if usb_enumerate(drv, port, speed, devices) {
+                    devices += 1;
+                }
+            }
+        }
+        port += 1;
+    }
+    st_set(hw, HW_USB_DEVICES, devices);
+    serial_write("usb hid devices=");
+    serial_write_dec(devices as u64);
+    serial_write("\r\n");
+    devices > 0
+}

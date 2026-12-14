@@ -1,0 +1,105 @@
+// ---- Phase C: A/B kernel slots (boot-count + fallback) ----
+// Slot A lives at sector 16384 and slot B at sector 18432
+// (2048 sectors = 1 MiB each) after the 8 MiB FerFS volume;
+// ferra-pkg writes them with the raw disk syscalls. The state
+// machine lives in /boot/boot.conf (active/booted/tries):
+// the bootloader sets booted=<slot> and loads that slot; a
+// boot that reaches the session marks tries=0; a failed boot
+// (simulated by /boot/fail-next, or a real crash before this
+// point on the next attempt) leaves tries>=1, and the next
+// boot of the other slot falls back (active := booted).
+// GRUB side (Group 2): boot/grub/grub.cfg sources a mirror of
+// boot.conf from the GRUB-readable boot filesystem (the file is
+// valid GRUB script: active=/booted=/tries= assignments plus '#'
+// padding), selects the slot (active, or the previous slot when
+// tries>=1), loads /boot/feros-<slot>.elf and passes
+// feros.slot=<slot> on the Multiboot2 command line, which
+// boot_bookkeeping reads back below as booted=. Remaining limit:
+// FerOS cannot yet write the boot filesystem (no FAT/ext2/ISO9660
+// driver), so the mirror must be synced by the installer/host
+// from /boot/boot.conf on FerFS; selection and fallback are
+// GRUB+kernel, not host, decisions.
+fn boot_conf_write(vfs: usize, active: u8, booted: u8, tries: usize) {
+    let mut buf: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let bp: usize = unsafe { (&raw const buf[15]) as usize };
+    let tmpl = "active=a\nbooted=a\ntries=0\n";
+    let mut i: usize = 0;
+    while i < tmpl.len() as usize {
+        write_u8_at(bp + i, tmpl[i] as u8);
+        i += 1;
+    }
+    write_u8_at(bp + 7, active);
+    write_u8_at(bp + 16, booted);
+    write_u8_at(bp + 24, (48usize + tries % 10) as u8);
+    // Pad to a fixed 128 bytes so a bootloader can rewrite the
+    // file in place without reallocating FerFS blocks.
+    while i < 128 {
+        write_u8_at(bp + i, 35u8);
+        i += 1;
+    }
+    let _w = write_file_main(vfs, "/boot/boot.conf", bp, 128, 420);
+}
+
+fn boot_bookkeeping(sched: usize, vfs: usize, pmm: &mut Pmm) {
+    let scratch = exec_scratch_page(sched, &mut *pmm);
+    if scratch == 0 {
+        return;
+    }
+    let buf = scratch + 2560;
+    let blen = read_file_main(vfs, "/boot/boot.conf", buf, 256);
+    if blen < 25 {
+        return;
+    }
+    let active = read_u8_at(buf + 7);
+    let mut booted = read_u8_at(buf + 16);
+    // The bootloader's selection wins over the recorded value:
+    // GRUB passes feros.slot=<slot> for the kernel it loaded
+    // (parsed early in parse_boot_mem and stashed in the Pmm,
+    // because the Multiboot2 info page is reused long before
+    // this runs).
+    let loaded = pmm.boot_slot as u8;
+    if loaded != 0u8 {
+        booted = loaded;
+    }
+    let tries_b = read_u8_at(buf + 24);
+    let mut tries: usize = 0;
+    if tries_b >= 48u8 && tries_b <= 57u8 {
+        tries = (tries_b - 48u8) as usize;
+    }
+    // Simulated failed boot: consume the marker, count the
+    // failure, and stop before services/session start.
+    let flen = read_file_main(vfs, "/boot/fail-next", buf + 512, 16);
+    if flen >= 0 {
+        while !vfs_lock_acquire_main(vfs) {
+            halt_once();
+        }
+        vfs_set_caller(vfs, 0, 0, 0);
+        let plen = vfs_path_copy(vfs, "/boot/fail-next");
+        let _u = vfs_unlink(vfs, vfs + VFS_PATH_OFF, plen);
+        vfs_lock_release(vfs);
+        boot_conf_write(vfs, active, booted, tries + 1);
+        serial_write("A/B: simulated boot failure on slot ");
+        serial_write_byte(booted);
+        serial_write(" (tries=");
+        serial_write_dec((tries + 1) as u64);
+        serial_write(")\r\n");
+        test_exit(false);
+    }
+    if booted != active && tries >= 1 {
+        serial_write("A/B fallback: slot ");
+        serial_write_byte(active);
+        serial_write(" failed, falling back to slot ");
+        serial_write_byte(booted);
+        serial_write("\r\n");
+        boot_conf_write(vfs, booted, booted, 0);
+        return;
+    }
+    serial_write("A/B: booted slot ");
+    serial_write_byte(booted);
+    serial_write(" (active=");
+    serial_write_byte(active);
+    serial_write(")\r\n");
+    boot_conf_write(vfs, active, booted, 0);
+}
+

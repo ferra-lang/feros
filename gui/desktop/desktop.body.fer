@@ -64,6 +64,31 @@ const F_SETUP_NET: usize = 54; // 0 DHCP, 1 static
 const F_SETUP_WALL: usize = 55; // 0 waves wallpaper, 1 flat navy
 const F_SETUP_POLL: usize = 56; // tick of last external-completion poll
 const F_SETUP_BUSY: usize = 57; // 1 while applying (controls disabled)
+// Group 1 fields.
+const F_IME: usize = 58; // 0 off, 1 Telex, 2 VNI
+const F_PIN_COUNT: usize = 59;
+const F_PIN_SEL: usize = 60;
+const F_FILES_MODE: usize = 61; // 0 list 1 editor 2 new-file 3 new-folder 4 rename 5 confirm-delete
+const F_EDIT_DIRTY: usize = 62;
+const F_EDIT_LEN: usize = 63;
+const F_SET_MSG: usize = 64;
+const F_MON_STATE: usize = 65;
+const F_MON_SEL: usize = 66; // selected pid + 1
+const F_MON_TICK: usize = 67;
+const F_MON_PREV_TICKS: usize = 68;
+const F_MON_ROWS: usize = 69;
+const F_MON_MSG: usize = 70;
+const F_RES_IDX: usize = 71; // settings resolution choice
+const F_WALL_PREF: usize = 72; // 0 waves, 1 flat
+const F_ZSEQ: usize = 73;
+const F_DRAG_APP: usize = 74;
+const F_TERM_INPUT_LEN: usize = 75;
+const F_MODAL_MSG: usize = 76; // 0 folder, 1 large file
+const F_UI_SCALE: usize = 77; // 100/125/150 percent
+const F_LAYOUT: usize = 78; // 0 secondary right, 1 left
+// Per-app window geometry at 80 + (app-1)*6: x, y, w, h,
+// minimized, z-sequence. Apps: 1 Files 2 Terminal 3 Settings
+// 4 System Monitor.
 
 // Arena text buffers (byte offsets).
 const B_USERNAME: usize = 4096; // 128
@@ -92,6 +117,13 @@ const B_SU_MASK: usize = 53856; // 32
 const B_SU_GW: usize = 53888; // 32
 const B_SU_DNS: usize = 53920; // 32
 const B_SU_WORK: usize = 54272; // 4096 setup-core scratch
+const B_PIN: usize = 58368; // 24 * 80 pinned ~/Desktop entries
+const B_CLIP: usize = 60352; // 1024 clipboard text
+const B_EDIT_PATH: usize = 61376; // 256 editor file path
+const B_PROMPT: usize = 61632; // 128 Files prompt input
+const B_MON_STATS: usize = 61760; // 2112 SYS_STATS snapshot
+const B_MON_PREV: usize = 63872; // 16 u64 previous CPU ticks
+const B_MON_ORDER: usize = 64000; // 16 u64 sorted task order
 // Asset pixels decoded at startup (arena is ~3.3 MiB):
 const B_WALL: usize = 65536; // 1024*768 u32 wallpaper
 const B_ICONS: usize = 3211264; // 16 slots * 16*16 u32
@@ -144,6 +176,29 @@ const C_SU_DNS: usize = 60;
 const C_SU_WALL: usize = 61;
 const C_SU_BACK: usize = 62;
 const C_SU_NEXT: usize = 63;
+// Group 1 controls.
+const C_TASK_MON: usize = 17;
+const C_LAUNCH_MON: usize = 18;
+const C_LAUNCH_SIGNOUT: usize = 19;
+const C_MIN: usize = 23; // was 21, colliding with C_TERM_OUT
+const C_FILES_NEW: usize = 42;
+const C_FILES_FOLDER: usize = 43;
+const C_FILES_RENAME: usize = 44;
+const C_FILES_DELETE: usize = 45;
+const C_FILES_EDIT: usize = 46;
+const C_FILES_COPY: usize = 47;
+const C_FILES_PASTE: usize = 48;
+const C_SET_BTN1: usize = 70;
+const C_SET_BTN2: usize = 71;
+const C_SET_BTN3: usize = 72;
+const C_MON_KILL: usize = 73;
+const C_MON_LIST: usize = 74;
+const C_EDIT_AREA: usize = 75;
+const C_PROMPT_OK: usize = 76;
+const C_PROMPT_CANCEL: usize = 77;
+const C_PROMPT_INPUT: usize = 78;
+const C_SET_BTN4: usize = 79;
+const C_SET_BTN5: usize = 80;
 
 fn fg(a: usize, idx: usize) -> usize {
     read_u64(a + idx * 8) as usize
@@ -151,6 +206,21 @@ fn fg(a: usize, idx: usize) -> usize {
 
 fn fs(a: usize, idx: usize, v: usize) {
     write_u64(a + idx * 8, v as u64);
+}
+
+// Shell canvas: 2048x800 logical, spanning the virtual
+// desktop so app windows can be dragged across displays.
+// The 1024x768 layout (taskbar/sign-in/pinned icons) is
+// anchored centred on the primary display; layout coords +
+// shell origin = canvas coords. Taskbar is primary-only.
+fn shell_ox() -> i32 {
+    let pw = disp_prim_w();
+    let c = if pw > 1024 { (pw - 1024) / 2 } else { 0 };
+    (disp_prim_x() + c) as i32
+}
+fn shell_oy() -> i32 {
+    let ph = disp_prim_h();
+    if ph > 768 { ((ph - 768) / 2) as i32 } else { 0 }
 }
 
 fn present(fb: &Fb, win: usize) {
@@ -166,7 +236,7 @@ fn present(fb: &Fb, win: usize) {
     if i < total {
         write_u32(shm + i * 4, fb.px[i as i32]);
     }
-    let _d = disp_damage(win, 0, 0, 1024, 768);
+    let _d = disp_damage(win, 0, 0, 2048, 800);
 }
 
 // Damage-rect present: copy only the rect into shm and report
@@ -176,7 +246,7 @@ fn present_rect(fb: &Fb, win: usize, x: usize, y: usize, w: usize, h: usize) {
     let shm = disp_shm_va();
     let mut yy: usize = 0;
     while yy < h {
-        let row = (y + yy) * 1024 + x;
+        let row = (y + yy) * (fb.w as usize) + x;
         let mut xx: usize = 0;
         if x % 2 == 0 {
             while xx + 1 < w {
@@ -245,8 +315,8 @@ fn present_regions(a: usize, fb: &Fb, win: usize) {
         present_rect(
             fb,
             win,
-            fg(a, F_DIRTY_X),
-            fg(a, F_DIRTY_Y),
+            (fg(a, F_DIRTY_X) as i32 + shell_ox()) as usize,
+            (fg(a, F_DIRTY_Y) as i32 + shell_oy()) as usize,
             fg(a, F_DIRTY_W),
             fg(a, F_DIRTY_H),
         );
@@ -254,19 +324,17 @@ fn present_regions(a: usize, fb: &Fb, win: usize) {
         return;
     }
     if fg(a, F_SCREEN) == 0 {
-        present_rect(fb, win, 320, 204, 384, 344);
+        present_rect(fb, win, (320 + shell_ox()) as usize, (204 + shell_oy()) as usize, 384, 344);
         return;
     }
     if fg(a, F_SCREEN) == 2 {
-        present_rect(fb, win, 262, 84, 500, 600);
+        present_rect(fb, win, (262 + shell_ox()) as usize, (84 + shell_oy()) as usize, 500, 600);
         return;
     }
-    // Window area always (erases a just-closed app too).
-    present_rect(fb, win, fg(a, F_WIN_X), fg(a, F_WIN_Y), 784, 560);
-    if fg(a, F_MODAL) == 1 {
-        present_rect(fb, win, 312, 260, 400, 208);
-    }
-    present_rect(fb, win, 0, 664, 1024, 104);
+    // Whole canvas: multiple windows + pinned icons can
+    // change anywhere; the dirty-rect path above covers the
+    // per-keystroke case.
+    present_rect(fb, win, 0, 0, 2048, 800);
 }
 
 // ---- text helpers over arena buffers ----
@@ -423,16 +491,61 @@ fn rect_h(r: usize) -> i32 {
     ((r >> 48) & 65535) as i32
 }
 
+fn app_geo(a: usize, app: usize, f: usize) -> usize {
+    fg(a, 80usize + (app - 1) * 6 + f)
+}
+fn app_geo_set(a: usize, app: usize, f: usize, v: usize) {
+    fs(a, 80usize + (app - 1) * 6 + f, v);
+}
 fn win_x(a: usize) -> i32 {
-    fg(a, F_WIN_X) as i32
+    let app = fg(a, F_ACTIVE_APP);
+    if app == 0 { fg(a, F_WIN_X) as i32 } else { app_geo(a, app, 0) as i32 }
 }
 fn win_y(a: usize) -> i32 {
-    fg(a, F_WIN_Y) as i32
+    let app = fg(a, F_ACTIVE_APP);
+    if app == 0 { fg(a, F_WIN_Y) as i32 } else { app_geo(a, app, 1) as i32 }
+}
+fn win_w(a: usize) -> i32 {
+    let app = fg(a, F_ACTIVE_APP);
+    if app == 0 { 784 } else { app_geo(a, app, 2) as i32 }
+}
+fn win_h(a: usize) -> i32 {
+    let app = fg(a, F_ACTIVE_APP);
+    if app == 0 { 560 } else { app_geo(a, app, 3) as i32 }
+}
+fn app_visible(a: usize, app: usize) -> bool {
+    fg(a, F_OPEN_MASK) & (1usize << (app - 1)) != 0
+        && app_geo(a, app, 4) == 0
+}
+fn raise_app(a: usize, app: usize) {
+    let z = fg(a, F_ZSEQ) + 1;
+    fs(a, F_ZSEQ, z);
+    app_geo_set(a, app, 5, z);
+    fs(a, F_ACTIVE_APP, app);
+    fs(a, F_WIN_X, app_geo(a, app, 0));
+    fs(a, F_WIN_Y, app_geo(a, app, 1));
+}
+// Topmost visible app other than `skip` (0 = none).
+fn top_app(a: usize, skip: usize) -> usize {
+    let mut best: usize = 0;
+    let mut best_z: usize = 0;
+    let mut app: usize = 1;
+    while app <= 4 {
+        if app != skip && app_visible(a, app) {
+            let z = app_geo(a, app, 5);
+            if best == 0 || z > best_z {
+                best = app;
+                best_z = z;
+            }
+        }
+        app += 1;
+    }
+    best
 }
 
 fn ctrl_rect(a: usize, id: usize) -> usize {
-    let wx = fg(a, F_WIN_X);
-    let wy = fg(a, F_WIN_Y);
+    let wx = win_x(a) as usize;
+    let wy = win_y(a) as usize;
     if fg(a, F_SCREEN) == 0 {
         if id == C_USERNAME {
             return pack_rect(344, 332, 336, 24);
@@ -519,48 +632,141 @@ fn ctrl_rect(a: usize, id: usize) -> usize {
     if id == C_TASK_SET && fg(a, F_OPEN_MASK) & 4 != 0 {
         return pack_rect(512, 734, 180, 28);
     }
+    if id == C_TASK_MON && fg(a, F_OPEN_MASK) & 8 != 0 {
+        return pack_rect(700, 734, 150, 28);
+    }
     if fg(a, F_LAUNCHER) == 1 {
         if id == C_LAUNCH_FILES {
-            return pack_rect(8, 664, 220, 20);
+            return pack_rect(8, 624, 220, 20);
         }
         if id == C_LAUNCH_TERM {
-            return pack_rect(8, 684, 220, 20);
+            return pack_rect(8, 644, 220, 20);
         }
         if id == C_LAUNCH_SET {
+            return pack_rect(8, 664, 220, 20);
+        }
+        if id == C_LAUNCH_MON {
+            return pack_rect(8, 684, 220, 20);
+        }
+        if id == C_LAUNCH_SIGNOUT {
             return pack_rect(8, 704, 220, 20);
         }
     }
-    let app = fg(a, F_ACTIVE_APP);
+    // Owning app from the control id, so inactive windows
+    // draw/hit with their own geometry (multi-window).
+    let mut app = fg(a, F_ACTIVE_APP);
+    if id == C_TERM_OUT || id == C_TERM_IN {
+        app = 2;
+    } else if id == C_SET_CATS || (id >= C_SET_BTN1 && id <= C_SET_BTN5) {
+        app = 3;
+    } else if id == C_MON_KILL || id == C_MON_LIST {
+        app = 4;
+    } else if (id >= C_FILES_PATH && id <= C_FILES_LIST)
+        || (id >= C_FILES_NEW && id <= C_FILES_PASTE)
+        || (id >= C_EDIT_AREA && id <= C_PROMPT_INPUT)
+    {
+        app = 1;
+    }
     if app == 0 {
         return 0;
     }
+    let wx = app_geo(a, app, 0) as usize;
+    let wy = app_geo(a, app, 1) as usize;
+    let ww = app_geo(a, app, 2);
+    let wh = app_geo(a, app, 3);
     if id == C_CLOSE {
-        return pack_rect(wx + 760, wy + 5, 18, 18);
+        return pack_rect(wx + ww - 24, wy + 5, 18, 18);
+    }
+    if id == C_MIN {
+        return pack_rect(wx + ww - 48, wy + 5, 18, 18);
     }
     if app == 2 {
         if id == C_TERM_OUT {
-            return pack_rect(wx + 16, wy + 44, 752, 460);
+            return pack_rect(wx + 16, wy + 44, ww - 32, wh - 100);
         }
         if id == C_TERM_IN {
-            return pack_rect(wx + 16, wy + 512, 752, 24);
+            return pack_rect(wx + 16, wy + wh - 48, ww - 32, 24);
         }
     }
     if app == 1 {
+        if fg(a, F_FILES_MODE) >= 2 {
+            // Prompt dialog centred in the window.
+            if id == C_PROMPT_INPUT {
+                return pack_rect(wx + ww / 2 - 160, wy + wh / 2 - 20, 320, 24);
+            }
+            if id == C_PROMPT_OK {
+                return pack_rect(wx + ww / 2 - 160, wy + wh / 2 + 16, 150, 32);
+            }
+            if id == C_PROMPT_CANCEL {
+                return pack_rect(wx + ww / 2 + 10, wy + wh / 2 + 16, 150, 32);
+            }
+        }
         if id == C_FILES_PATH {
-            return pack_rect(wx + 96, wy + 36, 536, 24);
+            return pack_rect(wx + 96, wy + 36, ww - 248, 24);
         }
         if id == C_FILES_OPEN {
-            return pack_rect(wx + 648, wy + 36, 120, 24);
+            return pack_rect(wx + ww - 136, wy + 36, 120, 24);
         }
         if id == C_FILES_NAV {
-            return pack_rect(wx + 16, wy + 76, 160, 452);
+            return pack_rect(wx + 16, wy + 76, 160, wh - 108);
         }
         if id == C_FILES_LIST {
-            return pack_rect(wx + 192, wy + 100, 576, 392);
+            return pack_rect(wx + 192, wy + 100, ww - 208, wh - 168);
+        }
+        if id == C_EDIT_AREA {
+            return pack_rect(wx + 16, wy + 76, ww - 32, wh - 144);
+        }
+        // Toolbar along the bottom.
+        let ty = wy + wh - 36;
+        if id == C_FILES_NEW {
+            return pack_rect(wx + 16, ty, 80, 24);
+        }
+        if id == C_FILES_FOLDER {
+            return pack_rect(wx + 104, ty, 80, 24);
+        }
+        if id == C_FILES_RENAME {
+            return pack_rect(wx + 192, ty, 80, 24);
+        }
+        if id == C_FILES_DELETE {
+            return pack_rect(wx + 280, ty, 80, 24);
+        }
+        if id == C_FILES_EDIT {
+            return pack_rect(wx + 368, ty, 80, 24);
+        }
+        if id == C_FILES_COPY {
+            return pack_rect(wx + 456, ty, 80, 24);
+        }
+        if id == C_FILES_PASTE {
+            return pack_rect(wx + 544, ty, 80, 24);
         }
     }
-    if app == 3 && id == C_SET_CATS {
-        return pack_rect(wx + 16, wy + 44, 176, 460);
+    if app == 3 {
+        if id == C_SET_CATS {
+            return pack_rect(wx + 16, wy + 44, 176, wh - 100);
+        }
+        if id == C_SET_BTN1 {
+            return pack_rect(wx + 216, wy + 290, 360, 30);
+        }
+        if id == C_SET_BTN2 {
+            return pack_rect(wx + 216, wy + 328, 360, 30);
+        }
+        if id == C_SET_BTN3 {
+            return pack_rect(wx + 216, wy + 366, 360, 30);
+        }
+        if id == C_SET_BTN4 {
+            return pack_rect(wx + 216, wy + 404, 360, 30);
+        }
+        if id == C_SET_BTN5 {
+            return pack_rect(wx + 216, wy + 442, 360, 30);
+        }
+    }
+    if app == 4 {
+        if id == C_MON_LIST {
+            return pack_rect(wx + 16, wy + 140, ww - 32, wh - 190);
+        }
+        if id == C_MON_KILL {
+            return pack_rect(wx + 16, wy + wh - 40, 150, 28);
+        }
     }
     0
 }
@@ -612,50 +818,127 @@ fn hit_test(a: usize, x: i32, y: i32) -> usize {
         return 0;
     }
     if fg(a, F_LAUNCHER) == 1 {
-        let ids: [usize; 3] = [C_LAUNCH_FILES, C_LAUNCH_TERM, C_LAUNCH_SET];
+        let ids: [usize; 5] = [
+            C_LAUNCH_FILES, C_LAUNCH_TERM, C_LAUNCH_SET,
+            C_LAUNCH_MON, C_LAUNCH_SIGNOUT,
+        ];
         let mut i: usize = 0;
-        while i < 3 {
+        while i < 5 {
             if in_rect(ctrl_rect(a, ids[i]), x, y) {
                 return ids[i];
             }
             i += 1;
         }
     }
-    let app = fg(a, F_ACTIVE_APP);
-    if app != 0 {
-        let mut ids: [usize; 6] = [0, 0, 0, 0, 0, 0];
-        ids[0] = C_CLOSE;
-        if app == 1 {
-            ids[1] = C_FILES_OPEN;
-            ids[2] = C_FILES_PATH;
-            ids[3] = C_FILES_LIST;
-            ids[4] = C_FILES_NAV;
-        } else if app == 2 {
-            ids[1] = C_TERM_IN;
-            ids[2] = C_TERM_OUT;
-        } else {
-            ids[1] = C_SET_CATS;
+    // Taskbar above windows.
+    let tids: [usize; 5] = [
+        C_FERRA, C_TASK_FILES, C_TASK_TERM, C_TASK_SET, C_TASK_MON,
+    ];
+    let mut ti: usize = 0;
+    while ti < 5 {
+        if in_rect(ctrl_rect(a, tids[ti]), x, y) {
+            return tids[ti];
         }
-        let mut i: usize = 0;
-        while i < 6 {
-            if ids[i] != 0 && in_rect(ctrl_rect(a, ids[i]), x, y) {
-                return ids[i];
-            }
-            i += 1;
-        }
-        if x >= win_x(a) && x < win_x(a) + 784 && y >= win_y(a)
-            && y < win_y(a) + 560
-        {
-            return 99;
-        }
+        ti += 1;
     }
-    let ids: [usize; 4] = [C_FERRA, C_TASK_FILES, C_TASK_TERM, C_TASK_SET];
-    let mut i: usize = 0;
-    while i < 4 {
-        if in_rect(ctrl_rect(a, ids[i]), x, y) {
-            return ids[i];
+    // Windows topmost-first (z-sequence descending). Encoded
+    // hits: 100+app close, 110+app minimize, 120+app resize,
+    // 200+app body/title.
+    let mut order: [usize; 4] = [1, 2, 3, 4];
+    let mut oi: usize = 0;
+    while oi < 4 {
+        let mut oj: usize = 0;
+        while oj + 1 < 4usize - oi {
+            if app_geo(a, order[oj], 5) < app_geo(a, order[oj + 1], 5) {
+                let t = order[oj];
+                order[oj] = order[oj + 1];
+                order[oj + 1] = t;
+            }
+            oj += 1;
         }
-        i += 1;
+        oi += 1;
+    }
+    let mut k: usize = 0;
+    while k < 4 {
+        let app = order[k];
+        k += 1;
+        if !app_visible(a, app) {
+            continue;
+        }
+        let wx = app_geo(a, app, 0) as i32;
+        let wy = app_geo(a, app, 1) as i32;
+        let ww = app_geo(a, app, 2) as i32;
+        let wh = app_geo(a, app, 3) as i32;
+        if x < wx || x >= wx + ww || y < wy || y >= wy + wh {
+            continue;
+        }
+        if x >= wx + ww - 24 && x < wx + ww - 6 && y >= wy + 5 && y < wy + 23 {
+            return 100usize + app;
+        }
+        if x >= wx + ww - 48 && x < wx + ww - 30 && y >= wy + 5 && y < wy + 23 {
+            return 110usize + app;
+        }
+        if x >= wx + ww - 16 && y >= wy + wh - 16 {
+            return 120usize + app;
+        }
+        if app == fg(a, F_ACTIVE_APP) {
+            let mut ids: [usize; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            if app == 1 {
+                if fg(a, F_FILES_MODE) >= 2 {
+                    ids[0] = C_PROMPT_OK;
+                    ids[1] = C_PROMPT_CANCEL;
+                    ids[2] = C_PROMPT_INPUT;
+                } else if fg(a, F_FILES_MODE) == 1 {
+                    ids[0] = C_EDIT_AREA;
+                    ids[1] = C_FILES_EDIT;
+                    ids[2] = C_FILES_COPY;
+                    ids[3] = C_FILES_PASTE;
+                } else {
+                    ids[0] = C_FILES_OPEN;
+                    ids[1] = C_FILES_PATH;
+                    ids[2] = C_FILES_NEW;
+                    ids[3] = C_FILES_FOLDER;
+                    ids[4] = C_FILES_RENAME;
+                    ids[5] = C_FILES_DELETE;
+                    ids[6] = C_FILES_EDIT;
+                    ids[7] = C_FILES_COPY;
+                    ids[8] = C_FILES_PASTE;
+                    ids[9] = C_FILES_LIST;
+                    ids[10] = C_FILES_NAV;
+                }
+            } else if app == 2 {
+                ids[0] = C_TERM_IN;
+                ids[1] = C_TERM_OUT;
+            } else if app == 3 {
+                ids[0] = C_SET_BTN1;
+                ids[1] = C_SET_BTN2;
+                ids[2] = C_SET_BTN3;
+                ids[3] = C_SET_BTN4;
+                ids[4] = C_SET_BTN5;
+                ids[5] = C_SET_CATS;
+            } else {
+                ids[0] = C_MON_KILL;
+                ids[1] = C_MON_LIST;
+            }
+            let mut i: usize = 0;
+            while i < 12 {
+                if ids[i] != 0 && in_rect(ctrl_rect(a, ids[i]), x, y) {
+                    return ids[i];
+                }
+                i += 1;
+            }
+        }
+        return 200usize + app;
+    }
+    // Pinned ~/Desktop icons (under windows).
+    let mut pi: usize = 0;
+    while pi < fg(a, F_PIN_COUNT) && pi < 9 {
+        let ix = 16 + ((pi / 9) as i32) * 88;
+        let iy = 16 + ((pi % 9) as i32) * 76;
+        if x >= ix && x < ix + 80 && y >= iy && y < iy + 68 {
+            return 300usize + pi;
+        }
+        pi += 1;
     }
     0
 }
@@ -671,7 +954,7 @@ fn ctrl_disabled(a: usize, id: usize) -> bool {
 }
 
 fn focus_at(a: usize, idx: usize) -> usize {
-    let mut ids: [usize; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut ids: [usize; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut n: usize = 0;
     if fg(a, F_SCREEN) == 2 {
         let step = fg(a, F_SETUP_STEP);
@@ -717,26 +1000,52 @@ fn focus_at(a: usize, idx: usize) -> usize {
             ids[n] = C_LAUNCH_FILES;
             ids[n + 1] = C_LAUNCH_TERM;
             ids[n + 2] = C_LAUNCH_SET;
-            n += 3;
+            ids[n + 3] = C_LAUNCH_MON;
+            ids[n + 4] = C_LAUNCH_SIGNOUT;
+            n += 5;
+            if idx < n {
+                return ids[idx];
+            }
+            return 0;
         }
         let app = fg(a, F_ACTIVE_APP);
         if app == 1 {
-            ids[n] = C_FILES_PATH;
-            ids[n + 1] = C_FILES_OPEN;
-            ids[n + 2] = C_FILES_NAV;
-            ids[n + 3] = C_FILES_LIST;
-            n += 4;
+            if fg(a, F_FILES_MODE) >= 2 {
+                ids[n] = C_PROMPT_INPUT;
+                ids[n + 1] = C_PROMPT_OK;
+                ids[n + 2] = C_PROMPT_CANCEL;
+                n += 3;
+            } else if fg(a, F_FILES_MODE) == 1 {
+                ids[n] = C_EDIT_AREA;
+                n += 1;
+            } else {
+                ids[n] = C_FILES_PATH;
+                ids[n + 1] = C_FILES_OPEN;
+                ids[n + 2] = C_FILES_NAV;
+                ids[n + 3] = C_FILES_LIST;
+                n += 4;
+            }
         } else if app == 2 {
             ids[n] = C_TERM_IN;
             ids[n + 1] = C_TERM_OUT;
             n += 2;
         } else if app == 3 {
             ids[n] = C_SET_CATS;
-            n += 1;
+            ids[n + 1] = C_SET_BTN1;
+            ids[n + 2] = C_SET_BTN2;
+            ids[n + 3] = C_SET_BTN3;
+            ids[n + 4] = C_SET_BTN4;
+            ids[n + 5] = C_SET_BTN5;
+            n += 4;
+        } else if app == 4 {
+            ids[n] = C_MON_LIST;
+            ids[n + 1] = C_MON_KILL;
+            n += 2;
         }
         if app != 0 {
-            ids[n] = C_CLOSE;
-            n += 1;
+            ids[n] = C_MIN;
+            ids[n + 1] = C_CLOSE;
+            n += 2;
         }
     }
     if idx < n {
@@ -908,6 +1217,8 @@ fn sign_in_submit(
     fs(a, F_SCREEN, 1);
     fs(a, F_SIGN_STATUS, 0);
     fs(a, F_FOCUS, C_FERRA);
+    settings_config_load(a);
+    pinned_load(a);
     let line = a + B_LINE;
     let mut loff = buf_put_str(line, 0, "desktop: signed in user=");
     loff = buf_put_buf(line, loff, a + B_USER, buf_len(a + B_USER));
@@ -919,7 +1230,7 @@ fn sign_in_submit(
 
 
 // ---- first-time setup wizard (screen 2) ----
-// GUI front end over user/src/setup-core.fer, the same core
+// GUI front end over user/setup/src/setup-core.fer, the same core
 // the console wizard (/bin/setup) uses: trigger, validation
 // and account/config writes cannot drift between front ends.
 // Three steps in the sign-in panel style: root password,
@@ -1141,7 +1452,8 @@ fn open_app(
 ) {
     fs(a, F_LAUNCHER, 0);
     fs(a, F_OPEN_MASK, fg(a, F_OPEN_MASK) | (1usize << (app - 1)));
-    fs(a, F_ACTIVE_APP, app);
+    app_geo_set(a, app, 4, 0); // un-minimize
+    raise_app(a, app);
     if app == 1 {
         fs(a, F_FOCUS, C_FILES_LIST);
         if fg(a, F_FILES_STATE) == 0 {
@@ -1159,13 +1471,153 @@ fn open_app(
             fs(a, F_TERM_FOLLOW, 1);
             term_start(a);
         }
-    } else {
+    } else if app == 3 {
         fs(a, F_FOCUS, C_SET_CATS);
         settings_load(a);
+    } else {
+        fs(a, F_FOCUS, C_MON_LIST);
+        fs(a, F_MON_MSG, 0);
+        mon_refresh(a);
     }
     print_str("desktop: app opened ");
     print_num(app);
     print_str("\r\n");
+}
+
+fn close_app(a: usize, app: usize) {
+    fs(a, F_OPEN_MASK, fg(a, F_OPEN_MASK) & (15usize - (1usize << (app - 1))));
+    app_geo_set(a, app, 4, 0);
+    if fg(a, F_ACTIVE_APP) == app {
+        let next = top_app(a, app);
+        fs(a, F_ACTIVE_APP, next);
+        if next != 0 {
+            raise_app(a, next);
+        } else {
+            fs(a, F_FOCUS, C_FERRA);
+        }
+    }
+    print_str("desktop: app closed ");
+    print_num(app);
+    print_str("\r\n");
+}
+
+fn minimize_app(a: usize, app: usize) {
+    app_geo_set(a, app, 4, 1);
+    if fg(a, F_ACTIVE_APP) == app {
+        let next = top_app(a, app);
+        fs(a, F_ACTIVE_APP, next);
+        if next != 0 {
+            raise_app(a, next);
+        } else {
+            fs(a, F_FOCUS, C_FERRA);
+        }
+    }
+    print_str("desktop: app minimized ");
+    print_num(app);
+    print_str("\r\n");
+}
+
+// Group 1 sign-out: the shell process dropped to the user's
+// uid at sign-in and cannot regain root, so sign-out ends
+// this session process; the display server respawns a fresh
+// root shell at the sign-in screen (per-user GUI sessions).
+fn sign_out(a: usize) {
+    print_str("desktop: sign out user=");
+    print_buf(a + B_USER, buf_len(a + B_USER));
+    print_str("\r\n");
+    if fg(a, F_TERM_TASK) != 0 {
+        let _k = sys_call(SYS_KILL, fg(a, F_TERM_TASK), 0, 0);
+    }
+    exit(0);
+}
+
+// Group 1 pinned icons: entries of ~/Desktop (created by
+// setup on the Desktop edition). Loaded at sign-in.
+fn pinned_load(a: usize) {
+    fs(a, F_PIN_COUNT, 0);
+    fs(a, F_PIN_SEL, 999);
+    let dir = a + B_LINE + 256;
+    let mut off = buf_put_buf(dir, 0, a + B_HOME, buf_len(a + B_HOME));
+    off = buf_put_str(dir, off, "/Desktop");
+    let mut r = sys_call(SYS_LIST, dir, a + B_LIST_RAW, 8192);
+    let mut tries: usize = 0;
+    while r == -11 && tries < 50 {
+        sleep_ms(20);
+        r = sys_call(SYS_LIST, dir, a + B_LIST_RAW, 8192);
+        tries += 1;
+    }
+    if r <= 0 {
+        print_str("desktop: no pinned icons\r\n");
+        return;
+    }
+    poke(a + B_LIST_RAW, r as usize, 0u8);
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < r as usize && count < 24 {
+        let start = i;
+        while i < r as usize && peek(a + B_LIST_RAW, i) != 10u8 {
+            i += 1;
+        }
+        let len = i - start;
+        i += 1;
+        if len == 0 {
+            continue;
+        }
+        let name = a + B_PIN + count * 80;
+        let mut k: usize = 0;
+        while k < len && k < 63 {
+            poke(name, k, peek(a + B_LIST_RAW, start + k));
+            k += 1;
+        }
+        k = inter_utf8_trim(name, k);
+        poke(name, k, 0u8);
+        let line = a + B_LINE;
+        let mut loff = buf_put_buf(line, 0, dir, buf_len(dir));
+        poke(line, loff, 47u8);
+        loff += 1;
+        poke(line, loff, 0u8);
+        loff = buf_put_buf(line, loff, name, buf_len(name));
+        let sr = sys_call(SYS_STAT, line, a + B_TEMP, 0);
+        let typ = if sr == 0 {
+            read_u64(a + B_TEMP + 32) as usize
+        } else {
+            1
+        };
+        write_u64(a + B_PIN + count * 80 + 64, typ as u64);
+        count += 1;
+    }
+    fs(a, F_PIN_COUNT, count);
+    print_str("desktop: pinned icons count=");
+    print_num(count);
+    print_str("\r\n");
+}
+
+fn pinned_open(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    win: usize,
+    idx: usize,
+) {
+    let name = a + B_PIN + idx * 80;
+    let typ = read_u64(a + B_PIN + idx * 80 + 64) as usize;
+    let path = a + B_LINE + 256;
+    let mut off = buf_put_buf(path, 0, a + B_HOME, buf_len(a + B_HOME));
+    off = buf_put_str(path, off, "/Desktop/");
+    off = buf_put_buf(path, off, name, buf_len(name));
+    open_app(a, &mut *fb, font, theme, win, 1);
+    if typ == 2 {
+        files_load(a, &mut *fb, font, theme, win, path);
+    } else {
+        // Open the file in the text editor; Files shows its
+        // parent folder behind the editor.
+        let dir = a + B_LINE;
+        let mut doff = buf_put_buf(dir, 0, a + B_HOME, buf_len(a + B_HOME));
+        doff = buf_put_str(dir, doff, "/Desktop");
+        files_load(a, &mut *fb, font, theme, win, dir);
+        files_edit_open(a, path);
+    }
 }
 
 // ---- drawing ----
@@ -1215,6 +1667,47 @@ fn draw_button(
         y + (h - th) / 2,
         label,
         fg_col,
+    );
+}
+
+fn draw_button_buf(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    id: usize,
+    label_buf: usize,
+) {
+    let r = ctrl_rect(a, id);
+    if r == 0 {
+        return;
+    }
+    let x = rect_x(r);
+    let y = rect_y(r);
+    let w = rect_w(r);
+    let h = rect_h(r);
+    let bg = if fg(a, F_PRESSED) == id {
+        theme.button_bg_pressed
+    } else {
+        theme.button_bg
+    };
+    fb_fill_rect(&mut *fb, x, y, w, h, bg);
+    fb_rect(&mut *fb, x, y, w, h, theme.button_border);
+    if fg(a, F_HOVER) == id {
+        fb_rect(&mut *fb, x + 1, y + 1, w - 2, h - 2, theme.title_fg_unfocused);
+    }
+    if fg(a, F_FOCUS) == id {
+        fb_rect(&mut *fb, x + 2, y + 2, w - 4, h - 4, rgb(255, 255, 255));
+    }
+    draw_buf(
+        &mut *fb,
+        font,
+        x + 12,
+        y + h / 2 + 4,
+        label_buf,
+        w - 24,
+        theme.button_fg,
+        1,
     );
 }
 
@@ -1440,21 +1933,36 @@ fn load_assets(a: usize) {
 // Background: wallpaper clipped to the current clip rect, else
 // flat navy (spec fallback).
 fn draw_background(a: usize, fb: &mut Fb, theme: &Theme) {
+    // Whole canvas (both displays) navy first; wallpaper
+    // covers the primary layout area.
+    let sox = fb.ox;
+    let soy = fb.oy;
+    fb.ox = 0;
+    fb.oy = 0;
+    fb_fill_rect(&mut *fb, 0, 0, 2048, 800, theme.desktop_bg);
+    fb.ox = sox;
+    fb.oy = soy;
     if fg(a, F_SCREEN) == 2 && fg(a, F_SETUP_WALL) == 1 {
-        fb_fill_rect(&mut *fb, 0, 0, 1024, 768, theme.desktop_bg);
         return;
     }
     if fg(a, F_WALL_OK) == 0 {
-        fb_fill_rect(&mut *fb, 0, 0, 1024, 768, theme.desktop_bg);
         return;
     }
+    // Clip rect is canvas coords; wallpaper source is the
+    // 1024x768 layout area at the shell origin.
     let mut y = fb.cy;
     while y < fb.cy + fb.ch {
-        let mut x = fb.cx;
-        while x < fb.cx + fb.cw {
-            let px = read_u64(a + B_WALL + ((y * 1024 + x) as usize) * 4);
-            fb.px[y * fb.w + x] = (px & 16777215u64) as u32;
-            x += 1;
+        let ly = y - fb.oy;
+        if ly >= 0 && ly < 768 {
+            let mut x = fb.cx;
+            while x < fb.cx + fb.cw {
+                let lx = x - fb.ox;
+                if lx >= 0 && lx < 1024 {
+                    let px = read_u64(a + B_WALL + ((ly * 1024 + lx) as usize) * 4);
+                    fb.px[y * fb.w + x] = (px & 16777215u64) as u32;
+                }
+                x += 1;
+            }
         }
         y += 1;
     }
@@ -1471,8 +1979,8 @@ fn draw_icon(a: usize, fb: &mut Fb, slot: usize, dx: i32, dy: i32) {
         while xx < 16 {
             let p = read_u64(base + ((yy * 16 + xx) as usize) * 4) as u32;
             let alpha = ((p >> 24) & 255u32) as i32;
-            let tx = dx + xx;
-            let ty = dy + yy;
+            let tx = dx + xx + fb.ox;
+            let ty = dy + yy + fb.oy;
             if alpha == 255 {
                 fb_set(&mut *fb, tx, ty, p & 16777215u32);
             } else if alpha > 0 && tx >= fb.cx && tx < fb.cx + fb.cw
@@ -1540,6 +2048,16 @@ fn draw_signin(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
         inter_text_sz(&mut *fb, font, 344, 428, "Signing in...", theme.text_fg, 1);
     }
     draw_button(a, &mut *fb, font, theme, C_SIGNIN, "SIGN IN", 1);
+    inter_text_sz(&mut *fb, font, 344, 496, ime_label(a), theme.title_fg_unfocused, 1);
+    inter_text_sz(
+        &mut *fb,
+        font,
+        420,
+        496,
+        "F9: Vietnamese input",
+        theme.title_fg_unfocused,
+        1,
+    );
 }
 
 
@@ -1618,54 +2136,77 @@ fn draw_window_frame(
     fb: &mut Fb,
     font: &InterFonts,
     theme: &Theme,
+    app: usize,
     title_buf: usize,
     title: &str,
 ) {
-    let x = win_x(a);
-    let y = win_y(a);
-    fb_fill_rect(&mut *fb, x, y, 784, 560, theme.window_bg);
-    fb_fill_rect(&mut *fb, x, y, 784, 28, theme.title_bg);
-    fb_rect(&mut *fb, x, y, 784, 560, theme.accent);
-    fb_rect(&mut *fb, x + 1, y + 1, 782, 558, theme.accent);
-    let app = fg(a, F_ACTIVE_APP);
+    let x = app_geo(a, app, 0) as i32;
+    let y = app_geo(a, app, 1) as i32;
+    let w = app_geo(a, app, 2) as i32;
+    let h = app_geo(a, app, 3) as i32;
+    let active = fg(a, F_ACTIVE_APP) == app;
+    fb_fill_rect(&mut *fb, x, y, w, h, theme.window_bg);
+    fb_fill_rect(
+        &mut *fb,
+        x,
+        y,
+        w,
+        28,
+        if active { theme.title_bg } else { theme.title_bg_unfocused },
+    );
+    fb_rect(&mut *fb, x, y, w, h, theme.accent);
+    fb_rect(&mut *fb, x + 1, y + 1, w - 2, h - 2, theme.accent);
     if app == 1 {
         draw_icon(a, &mut *fb, IC_FILES, x + 8, y + 6);
     } else if app == 2 {
         draw_icon(a, &mut *fb, IC_TERM, x + 8, y + 6);
     } else if app == 3 {
         draw_icon(a, &mut *fb, IC_SET, x + 8, y + 6);
-    }
-    if title_buf != 0 {
-        draw_buf(&mut *fb, font, x + 32, y + 10, title_buf, 700, theme.title_fg, 3);
     } else {
-        inter_text_sz(&mut *fb, font, x + 32, y + 10, title, theme.title_fg, 1);
+        draw_icon(a, &mut *fb, IC_EXEC, x + 8, y + 6);
     }
-    // Close box.
-    let r = ctrl_rect(a, C_CLOSE);
-    fb_fill_rect(&mut *fb, rect_x(r), rect_y(r), 18, 18, theme.button_bg_pressed);
-    fb_rect(&mut *fb, rect_x(r), rect_y(r), 18, 18, theme.button_border);
-    if fg(a, F_HOVER) == C_CLOSE {
-        fb_rect(
+    let tcol = if active { theme.title_fg } else { theme.title_fg_unfocused };
+    if title_buf != 0 {
+        draw_buf(&mut *fb, font, x + 32, y + 10, title_buf, w - 120, tcol, 3);
+    } else {
+        inter_text_sz(&mut *fb, font, x + 32, y + 10, title, tcol, 1);
+    }
+    // Minimize + close boxes.
+    let mx = x + w - 48;
+    fb_fill_rect(&mut *fb, mx, y + 5, 18, 18, theme.button_bg);
+    fb_rect(&mut *fb, mx, y + 5, 18, 18, theme.button_border);
+    inter_text_sz(&mut *fb, font, mx + 6, y + 10, "-", theme.button_fg, 1);
+    let cx = x + w - 24;
+    fb_fill_rect(&mut *fb, cx, y + 5, 18, 18, theme.button_bg_pressed);
+    fb_rect(&mut *fb, cx, y + 5, 18, 18, theme.button_border);
+    if active && fg(a, F_HOVER) == C_CLOSE {
+        fb_rect(&mut *fb, cx + 1, y + 6, 16, 16, theme.title_fg_unfocused);
+    }
+    if active && fg(a, F_FOCUS) == C_CLOSE {
+        fb_rect(&mut *fb, cx + 2, y + 7, 14, 14, rgb(255, 255, 255));
+    }
+    inter_text_sz(&mut *fb, font, cx + 5, y + 10, "x", theme.button_fg, 1);
+    // Resize grip, bottom-right corner.
+    let mut g: i32 = 0;
+    while g < 3 {
+        fb_fill_rect(
             &mut *fb,
-            rect_x(r) + 1,
-            rect_y(r) + 1,
-            16,
-            16,
+            x + w - 6 - g * 4,
+            y + h - 4,
+            3,
+            2,
             theme.title_fg_unfocused,
         );
+        fb_fill_rect(
+            &mut *fb,
+            x + w - 4,
+            y + h - 6 - g * 4,
+            2,
+            3,
+            theme.title_fg_unfocused,
+        );
+        g += 1;
     }
-    if fg(a, F_FOCUS) == C_CLOSE {
-        fb_rect(&mut *fb, rect_x(r) + 2, rect_y(r) + 2, 14, 14, rgb(255, 255, 255));
-    }
-    inter_text_sz(
-        &mut *fb,
-        font,
-        rect_x(r) + 5,
-        rect_y(r) + 5,
-        "x",
-        theme.button_fg,
-        1,
-    );
 }
 
 fn draw_scrollbar(
@@ -1713,7 +2254,11 @@ fn draw_modal(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
         font,
         368,
         312,
-        "Cannot open this folder",
+        if fg(a, F_MODAL_MSG) == 1 {
+            "File too large to edit (8 KB max)"
+        } else {
+            "Cannot open this folder"
+        },
         theme.text_fg,
         1,
     );
@@ -1729,24 +2274,91 @@ fn draw_modal(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
     draw_button(a, &mut *fb, font, theme, C_MODAL_OK, "OK", 1);
 }
 
+fn ime_label(a: usize) -> &str {
+    if fg(a, F_IME) == 1 {
+        "VI Telex"
+    } else if fg(a, F_IME) == 2 {
+        "VI VNI"
+    } else {
+        "EN"
+    }
+}
+
 fn draw_desktop(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
     draw_background(a, &mut *fb, theme);
-    let app = fg(a, F_ACTIVE_APP);
-    if app == 1 {
-        draw_files(a, &mut *fb, font, theme);
-    } else if app == 2 {
-        draw_terminal(a, &mut *fb, font, theme);
-    } else if app == 3 {
-        draw_settings(a, &mut *fb, font, theme);
+    // Pinned ~/Desktop icons.
+    let mut pi: usize = 0;
+    while pi < fg(a, F_PIN_COUNT) && pi < 9 {
+        let ix = 16 + ((pi / 9) as i32) * 88;
+        let iy = 16 + ((pi % 9) as i32) * 76;
+        if fg(a, F_PIN_SEL) == pi {
+            fb_fill_rect(&mut *fb, ix, iy, 80, 68, theme.list_highlight);
+            fb_rect(&mut *fb, ix, iy, 80, 68, theme.accent);
+        }
+        let typ = read_u64(a + B_PIN + pi * 80 + 64) as usize;
+        draw_icon(
+            a,
+            &mut *fb,
+            if typ == 2 { IC_FOLDER } else { IC_TEXT },
+            ix + 32,
+            iy + 8,
+        );
+        draw_buf(
+            &mut *fb,
+            font,
+            ix + 4,
+            iy + 36,
+            a + B_PIN + pi * 80,
+            72,
+            rgb(255, 255, 255),
+            1,
+        );
+        pi += 1;
+    }
+    // App windows bottom-to-top by z-sequence; several can be
+    // visible at once, minimized ones are skipped.
+    let mut order: [usize; 4] = [1, 2, 3, 4];
+    let mut oi: usize = 0;
+    while oi < 4 {
+        let mut oj: usize = 0;
+        while oj + 1 < 4usize - oi {
+            if app_geo(a, order[oj], 5) > app_geo(a, order[oj + 1], 5) {
+                let t = order[oj];
+                order[oj] = order[oj + 1];
+                order[oj + 1] = t;
+            }
+            oj += 1;
+        }
+        oi += 1;
+    }
+    let mut k: usize = 0;
+    while k < 4 {
+        let app = order[k];
+        k += 1;
+        if !app_visible(a, app) {
+            continue;
+        }
+        if app == 1 {
+            draw_files(a, &mut *fb, font, theme);
+        } else if app == 2 {
+            draw_terminal(a, &mut *fb, font, theme);
+        } else if app == 3 {
+            draw_settings(a, &mut *fb, font, theme);
+        } else {
+            draw_monitor(a, &mut *fb, font, theme);
+        }
     }
     // Launcher menu above the taskbar.
     if fg(a, F_LAUNCHER) == 1 {
-        fb_fill_rect(&mut *fb, 8, 664, 220, 60, theme.menu_bg);
-        fb_rect(&mut *fb, 8, 664, 220, 60, theme.input_border);
-        let ids: [usize; 3] = [C_LAUNCH_FILES, C_LAUNCH_TERM, C_LAUNCH_SET];
+        fb_fill_rect(&mut *fb, 8, 624, 220, 100, theme.menu_bg);
+        fb_rect(&mut *fb, 8, 624, 220, 100, theme.input_border);
+        let ids: [usize; 5] = [
+            C_LAUNCH_FILES, C_LAUNCH_TERM, C_LAUNCH_SET,
+            C_LAUNCH_MON, C_LAUNCH_SIGNOUT,
+        ];
         let mut i: usize = 0;
-        while i < 3 {
-            let ry = 664 + (i as i32) * 20;
+        while i < 5 {
+            let ry = 624 + (i as i32) * 20;
             if fg(a, F_HOVER) == ids[i] || fg(a, F_FOCUS) == ids[i] {
                 fb_fill_rect(&mut *fb, 9, ry, 218, 20, theme.list_highlight);
             }
@@ -1759,9 +2371,15 @@ fn draw_desktop(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
             } else if i == 1 {
                 draw_icon(a, &mut *fb, IC_TERM, 16, ry + 2);
                 inter_text_sz(&mut *fb, font, 40, ry + 6, "Terminal", theme.menu_fg, 1);
-            } else {
+            } else if i == 2 {
                 draw_icon(a, &mut *fb, IC_SET, 16, ry + 2);
                 inter_text_sz(&mut *fb, font, 40, ry + 6, "Settings", theme.menu_fg, 1);
+            } else if i == 3 {
+                draw_icon(a, &mut *fb, IC_EXEC, 16, ry + 2);
+                inter_text_sz(&mut *fb, font, 40, ry + 6, "System Monitor", theme.menu_fg, 1);
+            } else {
+                draw_icon(a, &mut *fb, IC_USER, 16, ry + 2);
+                inter_text_sz(&mut *fb, font, 40, ry + 6, "Sign out", theme.menu_fg, 1);
             }
             i += 1;
         }
@@ -1782,7 +2400,20 @@ fn draw_desktop(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
         draw_button(a, &mut *fb, font, theme, C_TASK_SET, "Settings", 1);
         draw_icon(a, &mut *fb, IC_SET, 520, 740);
     }
-    // Signed-in user + clock at the right.
+    if fg(a, F_OPEN_MASK) & 8 != 0 {
+        draw_button(a, &mut *fb, font, theme, C_TASK_MON, "Monitor", 1);
+        draw_icon(a, &mut *fb, IC_EXEC, 708, 740);
+    }
+    // Input-method indicator + signed-in user + clock.
+    inter_text_sz(
+        &mut *fb,
+        font,
+        864,
+        744,
+        ime_label(a),
+        theme.taskbar_fg,
+        1,
+    );
     let line = a + B_LINE;
     let mut off = buf_put_buf(line, 0, a + B_USER, buf_len(a + B_USER));
     off = buf_put_str(line, off, "   ");
@@ -1797,10 +2428,16 @@ fn draw_desktop(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
     poke(line, off, 0u8);
     off = put_2digit(line, off, t % 60);
     let tw = inter_buf_width(font, INTER_BODY, line, 512);
+    let mut ux = 1024 - 16 - tw;
+    if ux < 864 {
+        ux = 864;
+    }
+    // User/clock may overlap the IME label on narrow names;
+    // draw clock at the far right, user left of it.
     draw_buf(
         &mut *fb,
         font,
-        1024 - 16 - tw,
+        ux,
         744,
         line,
         tw,
@@ -1845,6 +2482,100 @@ fn close_modal(a: usize) {
     }
 }
 
+fn taskbar_app(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    win: usize,
+    app: usize,
+) {
+    if fg(a, F_ACTIVE_APP) == app && app_visible(a, app) {
+        minimize_app(a, app);
+    } else {
+        open_app(a, &mut *fb, font, theme, win, app);
+    }
+}
+
+// Group 1 text clipboard (desktop-internal). Copy takes the
+// focused input / editor content / selected file name;
+// paste inserts into the focused input or editor.
+fn clip_set(a: usize, src: usize, len: usize) {
+    let mut i: usize = 0;
+    while i < len && i < 1000 {
+        poke(a + B_CLIP, i, peek(src, i));
+        i += 1;
+    }
+    poke(a + B_CLIP, i, 0u8);
+    print_str("desktop: clipboard copy len=");
+    print_num(i);
+    print_str("\r\n");
+}
+
+fn clip_copy_focus(a: usize) {
+    let focus = fg(a, F_FOCUS);
+    if focus == C_FILES_PATH || focus == C_FILES_LIST
+        || focus == C_FILES_COPY
+    {
+        if fg(a, F_FILES_MODE) == 1 {
+            clip_set(a, a + B_LIST_RAW, fg(a, F_EDIT_LEN));
+        } else if fg(a, F_FILES_COUNT) > 0 {
+            let sel = fg(a, F_FILES_SEL);
+            clip_set(
+                a,
+                entry_name(a, sel),
+                buf_len(entry_name(a, sel)),
+            );
+        } else {
+            clip_set(a, a + B_FILES_PATH, buf_len(a + B_FILES_PATH));
+        }
+    } else if focus == C_USERNAME {
+        clip_set(a, a + B_USERNAME, buf_len(a + B_USERNAME));
+    } else if focus == C_TERM_IN || focus == C_TERM_OUT {
+        // Copy the current terminal line.
+        clip_set(a, a + B_TERM_CUR, buf_len(a + B_TERM_CUR));
+    } else if focus == C_EDIT_AREA {
+        clip_set(a, a + B_LIST_RAW, fg(a, F_EDIT_LEN));
+    }
+}
+
+fn clip_paste_into(a: usize, p: usize, max: usize) {
+    let len = buf_len(p);
+    let clen = buf_len(a + B_CLIP);
+    let mut i: usize = 0;
+    while i < clen && len + i + 1 < max {
+        poke(p, len + i, peek(a + B_CLIP, i));
+        i += 1;
+    }
+    poke(p, len + i, 0u8);
+}
+
+fn clip_paste_focus(a: usize) {
+    let focus = fg(a, F_FOCUS);
+    if fg(a, F_FILES_MODE) == 1
+        && (focus == C_EDIT_AREA || focus == C_FILES_PASTE)
+    {
+        let len = fg(a, F_EDIT_LEN);
+        let clen = buf_len(a + B_CLIP);
+        let mut i: usize = 0;
+        while i < clen && len + i < 8000 {
+            poke(a + B_LIST_RAW, len + i, peek(a + B_CLIP, i));
+            i += 1;
+        }
+        fs(a, F_EDIT_LEN, len + i);
+        poke(a + B_LIST_RAW, len + i, 0u8);
+        fs(a, F_EDIT_DIRTY, 1);
+    } else if focus == C_FILES_PATH || focus == C_FILES_PASTE {
+        clip_paste_into(a, a + B_FILES_PATH, 200);
+    } else if focus == C_USERNAME {
+        clip_paste_into(a, a + B_USERNAME, 64);
+    } else if focus == C_PROMPT_INPUT {
+        clip_paste_into(a, a + B_PROMPT, 120);
+    } else if focus == C_TERM_IN || focus == C_TERM_OUT {
+        term_send_bytes(a, a + B_CLIP, buf_len(a + B_CLIP));
+    }
+}
+
 fn activate(
     a: usize,
     fb: &mut Fb,
@@ -1882,15 +2613,59 @@ fn activate(
         open_app(a, &mut *fb, font, theme, win, 2);
     } else if id == C_LAUNCH_SET {
         open_app(a, &mut *fb, font, theme, win, 3);
+    } else if id == C_LAUNCH_MON {
+        open_app(a, &mut *fb, font, theme, win, 4);
+    } else if id == C_LAUNCH_SIGNOUT {
+        sign_out(a);
     } else if id == C_TASK_FILES {
-        open_app(a, &mut *fb, font, theme, win, 1);
+        taskbar_app(a, &mut *fb, font, theme, win, 1);
     } else if id == C_TASK_TERM {
-        open_app(a, &mut *fb, font, theme, win, 2);
+        taskbar_app(a, &mut *fb, font, theme, win, 2);
     } else if id == C_TASK_SET {
-        open_app(a, &mut *fb, font, theme, win, 3);
+        taskbar_app(a, &mut *fb, font, theme, win, 3);
+    } else if id == C_TASK_MON {
+        taskbar_app(a, &mut *fb, font, theme, win, 4);
     } else if id == C_CLOSE {
-        fs(a, F_ACTIVE_APP, 0);
-        fs(a, F_FOCUS, C_FERRA);
+        close_app(a, fg(a, F_ACTIVE_APP));
+    } else if id == C_MIN {
+        minimize_app(a, fg(a, F_ACTIVE_APP));
+    } else if id == C_FILES_NEW {
+        files_prompt(a, 2);
+    } else if id == C_FILES_FOLDER {
+        files_prompt(a, 3);
+    } else if id == C_FILES_RENAME {
+        files_prompt(a, 4);
+    } else if id == C_FILES_DELETE {
+        files_prompt(a, 5);
+    } else if id == C_FILES_EDIT {
+        if fg(a, F_FILES_MODE) == 1 {
+            files_edit_save(a);
+            fs(a, F_FILES_MODE, 0);
+            fs(a, F_FOCUS, C_FILES_LIST);
+        } else {
+            files_edit_selected(a);
+        }
+    } else if id == C_FILES_COPY {
+        clip_copy_focus(a);
+    } else if id == C_FILES_PASTE {
+        clip_paste_focus(a);
+    } else if id == C_PROMPT_OK {
+        files_prompt_ok(a, &mut *fb, font, theme, win);
+    } else if id == C_PROMPT_CANCEL {
+        fs(a, F_FILES_MODE, 0);
+        fs(a, F_FOCUS, C_FILES_LIST);
+    } else if id == C_SET_BTN1 {
+        settings_button(a, 1);
+    } else if id == C_SET_BTN2 {
+        settings_button(a, 2);
+    } else if id == C_SET_BTN3 {
+        settings_button(a, 3);
+    } else if id == C_SET_BTN4 {
+        settings_button(a, 4);
+    } else if id == C_SET_BTN5 {
+        settings_button(a, 5);
+    } else if id == C_MON_KILL {
+        mon_kill_selected(a);
     } else if id == C_FILES_OPEN {
         files_open_path(a, &mut *fb, font, theme, win);
     } else if id == C_MODAL_OK || id == C_MODAL_CLOSE {
@@ -1922,36 +2697,68 @@ fn on_click(
         && hit != C_LAUNCH_FILES
         && hit != C_LAUNCH_TERM
         && hit != C_LAUNCH_SET
+        && hit != C_LAUNCH_MON
+        && hit != C_LAUNCH_SIGNOUT
         && hit != C_FERRA
     {
         fs(a, F_LAUNCHER, 0);
     }
-    if hit == 99 {
-        // App window: title drag or body focus.
-        if y < win_y(a) + 28 {
-            fs(a, F_DRAG, 1);
-            fs(a, F_DRAG_DX, (x - win_x(a)) as usize);
-            fs(a, F_DRAG_DY, (y - win_y(a)) as usize);
-        }
-        let app = fg(a, F_ACTIVE_APP);
-        if app == 1 {
-            fs(a, F_FOCUS, C_FILES_LIST);
-        } else if app == 2 {
-            fs(a, F_FOCUS, C_TERM_IN);
-        } else if app == 3 {
-            fs(a, F_FOCUS, C_SET_CATS);
+    // Encoded window hits.
+    if hit >= 100 && hit < 300 {
+        let app = hit % 10;
+        if hit >= 200 {
+            raise_app(a, app);
+            let wy = app_geo(a, app, 1) as i32;
+            if y < wy + 28 {
+                fs(a, F_DRAG, 1);
+                fs(a, F_DRAG_APP, app);
+                fs(a, F_DRAG_DX, (x - (app_geo(a, app, 0) as i32)) as usize);
+                fs(a, F_DRAG_DY, (y - wy) as usize);
+            }
+            if app == 1 {
+                fs(a, F_FOCUS, C_FILES_LIST);
+            } else if app == 2 {
+                fs(a, F_FOCUS, C_TERM_IN);
+            } else if app == 3 {
+                fs(a, F_FOCUS, C_SET_CATS);
+            } else {
+                fs(a, F_FOCUS, C_MON_LIST);
+            }
+        } else if hit >= 120 {
+            raise_app(a, app);
+            fs(a, F_DRAG, 4); // resize
+            fs(a, F_DRAG_APP, app);
+        } else if hit >= 110 {
+            minimize_app(a, app);
+        } else {
+            close_app(a, app);
         }
         return;
     }
+    if hit >= 300 {
+        let idx = hit - 300;
+        let now = ticks();
+        if fg(a, F_PIN_SEL) == idx && fg(a, F_CLICK_ID) == hit
+            && now - fg(a, F_CLICK_TICK) < 60
+        {
+            fs(a, F_CLICK_ID, 0);
+            pinned_open(a, &mut *fb, font, theme, win, idx);
+            return;
+        }
+        fs(a, F_PIN_SEL, idx);
+        fs(a, F_CLICK_ID, hit);
+        fs(a, F_CLICK_TICK, now);
+        return;
+    }
     if hit == 0 {
+        fs(a, F_PIN_SEL, 999);
         return;
     }
     fs(a, F_FOCUS, hit);
     fs(a, F_PRESSED, hit);
-    // Row selection inside list-like controls.
     if hit == C_FILES_LIST {
         let r = ctrl_rect(a, hit);
-        if x >= rect_x(r) + 568 {
+        if x >= rect_x(r) + rect_w(r) - 8 {
             fs(a, F_DRAG, 3);
             on_drag(a, x, y);
             return;
@@ -1991,9 +2798,19 @@ fn on_click(
         }
         return;
     }
+    if hit == C_MON_LIST {
+        let r = ctrl_rect(a, hit);
+        let row = ((y - rect_y(r)) / 18) as usize;
+        // Row -> pid via the order table draw_monitor built.
+        let order = a + B_MON_ORDER;
+        if row < fg(a, F_MON_ROWS) {
+            fs(a, F_MON_SEL, (read_u64(order + row * 8) as usize) + 1);
+        }
+        return;
+    }
     if hit == C_TERM_OUT {
         let r = ctrl_rect(a, hit);
-        if x >= rect_x(r) + 744 {
+        if x >= rect_x(r) + rect_w(r) - 8 {
             fs(a, F_DRAG, 2);
             on_drag(a, x, y);
         }
@@ -2005,6 +2822,7 @@ fn on_click(
         || hit == C_SU_USERPASS || hit == C_SU_USERCONF
         || hit == C_SU_HOSTNAME || hit == C_SU_IP
         || hit == C_SU_MASK || hit == C_SU_GW || hit == C_SU_DNS
+        || hit == C_PROMPT_INPUT || hit == C_EDIT_AREA
     {
         return; // focus only
     }
@@ -2014,56 +2832,86 @@ fn on_click(
 fn on_drag(a: usize, x: i32, y: i32) {
     let drag = fg(a, F_DRAG);
     if drag == 1 {
-        mark_dirty(a, fg(a, F_WIN_X), fg(a, F_WIN_Y), 784, 560);
+        let app = fg(a, F_DRAG_APP);
+        let ww = app_geo(a, app, 2) as i32;
+        let wh = app_geo(a, app, 3) as i32;
         let mut nx = x - (fg(a, F_DRAG_DX) as i32);
         let mut ny = y - (fg(a, F_DRAG_DY) as i32);
         if nx < 0 {
             nx = 0;
         }
-        if nx > 240 {
-            nx = 240;
+        let max_x = 2048 - shell_ox() - 100;
+        if nx > max_x {
+            nx = max_x;
         }
         if ny < 0 {
             ny = 0;
         }
-        if ny > 168 {
-            ny = 168;
+        if ny > 728 - wh {
+            ny = 728 - wh;
         }
+        app_geo_set(a, app, 0, nx as usize);
+        app_geo_set(a, app, 1, ny as usize);
         fs(a, F_WIN_X, nx as usize);
         fs(a, F_WIN_Y, ny as usize);
-        mark_dirty(a, nx as usize, ny as usize, 784, 560);
+        fs(a, F_FORCE, 1);
+    } else if drag == 4 {
+        // Resize from the bottom-right grip.
+        let app = fg(a, F_DRAG_APP);
+        let wx = app_geo(a, app, 0) as i32;
+        let wy = app_geo(a, app, 1) as i32;
+        let mut nw = x - wx + 8;
+        let mut nh = y - wy + 8;
+        if nw < 520 {
+            nw = 520;
+        }
+        if nw > 2048 - shell_ox() - wx {
+            nw = 2048 - shell_ox() - wx;
+        }
+        if nh < 360 {
+            nh = 360;
+        }
+        if nh > 728 - wy {
+            nh = 728 - wy;
+        }
+        app_geo_set(a, app, 2, nw as usize);
+        app_geo_set(a, app, 3, nh as usize);
+        fs(a, F_FORCE, 1);
     } else if drag == 2 {
         let r = ctrl_rect(a, C_TERM_OUT);
+        let visible = ((rect_h(r) - 16) / 16) as usize;
         let total = fg(a, F_TERM_LINES) + 1;
-        if total > 28 {
+        if total > visible {
             let rel = y - rect_y(r);
             let mut off = 0usize;
             if rel > 0 {
-                off = ((rel as usize) * (total - 28)) / 460;
+                off = ((rel as usize) * (total - visible))
+                    / (rect_h(r) as usize);
             }
-            if off > total - 28 {
-                off = total - 28;
+            if off > total - visible {
+                off = total - visible;
             }
             fs(a, F_TERM_SCROLL, off);
-            fs(a, F_TERM_FOLLOW, if off >= total - 28 { 1 } else { 0 });
+            fs(a, F_TERM_FOLLOW, if off >= total - visible { 1 } else { 0 });
         }
     } else if drag == 3 {
         let r = ctrl_rect(a, C_FILES_LIST);
+        let visible = (rect_h(r) / 18) as usize;
         let count = fg(a, F_FILES_COUNT);
-        if count > 21 {
+        if count > visible {
             let rel = y - rect_y(r);
             let mut off = 0usize;
             if rel > 0 {
-                off = ((rel as usize) * (count - 21)) / 392;
+                off = ((rel as usize) * (count - visible))
+                    / (rect_h(r) as usize);
             }
-            if off > count - 21 {
-                off = count - 21;
+            if off > count - visible {
+                off = count - visible;
             }
             fs(a, F_FILES_SCROLL, off);
         }
     }
 }
-
 
 fn on_key(
     a: usize,
@@ -2073,25 +2921,29 @@ fn on_key(
     win: usize,
     key: usize,
 ) {
-    // Damage tracking: sign-in keys repaint the panel; desktop
-    // text/Tab keys repaint the focused control; navigation
-    // keys repaint the app window.
+    // Damage tracking.
     if fg(a, F_SCREEN) == 0 {
         mark_dirty(a, 320, 204, 384, 344);
     } else if fg(a, F_SCREEN) == 2 {
         mark_dirty(a, 262, 84, 500, 600);
-    } else if key == KEY_UP || key == KEY_DOWN || key == KEY_PAGE_UP
-        || key == KEY_PAGE_DOWN || key == 10 || key == 13
-    {
-        if fg(a, F_ACTIVE_APP) != 0 {
-            mark_dirty(a, fg(a, F_WIN_X), fg(a, F_WIN_Y), 784, 560);
-        }
-        if fg(a, F_MODAL) == 1 {
-            mark_dirty(a, 312, 260, 400, 208);
-        }
-        mark_dirty(a, 0, 664, 1024, 104);
     } else {
-        mark_dirty_ctrl(a, fg(a, F_FOCUS));
+        fs(a, F_FORCE, 1);
+    }
+    // Group 1 input-method toggles (global).
+    if key == KEY_F9 || key == KEY_CTRL_SPACE {
+        let next = (fg(a, F_IME) + 1) % 3;
+        fs(a, F_IME, next);
+        print_str("desktop: ime=");
+        print_num(next);
+        print_str("\r\n");
+        return;
+    }
+    if key == KEY_F10 {
+        fs(a, F_IME, if fg(a, F_IME) == 2 { 1 } else { 2 });
+        print_str("desktop: ime=");
+        print_num(fg(a, F_IME));
+        print_str("\r\n");
+        return;
     }
     if fg(a, F_MODAL) == 1 {
         if key == 27 || key == 10 || key == 13 {
@@ -2100,14 +2952,34 @@ fn on_key(
         }
         return;
     }
-    if key == 9 {
+    let focus = fg(a, F_FOCUS);
+    // Clipboard: Ctrl-C copy (Terminal: interrupt), Ctrl-V
+    // paste, Ctrl-X cut in text inputs.
+    if key == 3 && focus != C_TERM_IN && focus != C_TERM_OUT {
+        clip_copy_focus(a);
+        return;
+    }
+    if key == 22 {
+        clip_paste_focus(a);
+        return;
+    }
+    if key == 24 {
+        clip_copy_focus(a);
+        if focus == C_FILES_PATH {
+            zero_buf(a + B_FILES_PATH, 256);
+        } else if focus == C_USERNAME {
+            zero_buf(a + B_USERNAME, 128);
+        }
+        return;
+    }
+    if key == 9 && focus != C_TERM_IN && focus != C_TERM_OUT
+        && focus != C_EDIT_AREA
+    {
         focus_move(a, 1);
-        mark_dirty_ctrl(a, fg(a, F_FOCUS));
         return;
     }
     if key == KEY_SHIFT_TAB {
         focus_move(a, -1);
-        mark_dirty_ctrl(a, fg(a, F_FOCUS));
         return;
     }
     if key == 27 {
@@ -2115,13 +2987,86 @@ fn on_key(
         if fg(a, F_SCREEN) == 2 {
             setup_back(a);
         }
+        if fg(a, F_FILES_MODE) >= 2 {
+            fs(a, F_FILES_MODE, 0);
+            fs(a, F_FOCUS, C_FILES_LIST);
+        } else if fg(a, F_FILES_MODE) == 1 {
+            files_edit_save(a);
+            fs(a, F_FILES_MODE, 0);
+            fs(a, F_FOCUS, C_FILES_LIST);
+        }
         if fg(a, F_LAUNCHER) == 1 {
             fs(a, F_LAUNCHER, 0);
             fs(a, F_FOCUS, C_FERRA);
         }
         return;
     }
-    let focus = fg(a, F_FOCUS);
+    // Terminal: raw keystrokes to the PTY (echo + line
+    // discipline in the kernel, Ctrl-C/Z signal the fg job).
+    if (focus == C_TERM_IN || focus == C_TERM_OUT)
+        && fg(a, F_SCREEN) == 1
+    {
+        if key == KEY_PAGE_UP {
+            term_scroll_by(a, -20);
+            return;
+        }
+        if key == KEY_PAGE_DOWN {
+            term_scroll_by(a, 20);
+            return;
+        }
+        if key >= 128 {
+            return; // arrows/function keys not sent
+        }
+        if fg(a, F_IME) != 0 && key >= 32 && key < 127 {
+            // Compose in the staging buffer across keys
+            // (F_TERM_INPUT_LEN tracks the current word).
+            let seed_len = fg(a, F_TERM_INPUT_LEN);
+            poke(a + B_TERM_INPUT, seed_len, 0u8);
+            let before = buf_len(a + B_TERM_INPUT);
+            let _c = ime_key(a, a + B_TERM_INPUT, 200, key);
+            let after = buf_len(a + B_TERM_INPUT);
+            if after > before {
+                term_send_bytes(
+                    a,
+                    a + B_TERM_INPUT + before,
+                    after - before,
+                );
+            } else if after < before {
+                // Tone/modifier rewrote the last char: erase it
+                // on the PTY line and send the replacement.
+                let bs = a + B_LINE;
+                poke(bs, 0, 8u8);
+                term_send_bytes(a, bs, 1);
+                let back = inter_utf8_prev_len(a + B_TERM_INPUT, after);
+                term_send_bytes(
+                    a,
+                    a + B_TERM_INPUT + after - back,
+                    back,
+                );
+            }
+            fs(a, F_TERM_INPUT_LEN, after);
+            if key == 32 {
+                fs(a, F_TERM_INPUT_LEN, 0);
+                zero_buf(a + B_TERM_INPUT, 256);
+            }
+            return;
+        }
+        fs(a, F_TERM_INPUT_LEN, 0);
+        zero_buf(a + B_TERM_INPUT, 256);
+        let bs = a + B_LINE;
+        poke(bs, 0, key as u8);
+        term_send_bytes(a, bs, 1);
+        return;
+    }
+    // Editor keys.
+    if focus == C_EDIT_AREA && fg(a, F_FILES_MODE) == 1 {
+        if key == 19 {
+            files_edit_save(a); // Ctrl-S
+            return;
+        }
+        files_edit_key(a, key);
+        return;
+    }
     if key == KEY_UP || key == KEY_DOWN {
         let delta: i32 = if key == KEY_UP { -1 } else { 1 };
         if focus == C_FILES_LIST && fg(a, F_FILES_COUNT) > 0 {
@@ -2153,20 +3098,41 @@ fn on_key(
             }
             fs(a, F_SET_CAT, cat as usize);
             settings_load(a);
-        } else if focus == C_LAUNCH_FILES || focus == C_LAUNCH_TERM
-            || focus == C_LAUNCH_SET
-        {
+        } else if focus >= C_LAUNCH_FILES && focus <= C_LAUNCH_SIGNOUT {
             focus_move(a, delta);
-        } else if focus == C_TERM_OUT || focus == C_TERM_IN {
-            term_scroll_by(a, delta);
+        } else if focus == C_MON_LIST {
+            let order = a + B_MON_ORDER;
+            let rows = fg(a, F_MON_ROWS);
+            if rows > 0 {
+                let mut cur: i32 = 0;
+                let mut i: usize = 0;
+                while i < rows {
+                    if (read_u64(order + i * 8) as usize) + 1
+                        == fg(a, F_MON_SEL)
+                    {
+                        cur = i as i32;
+                    }
+                    i += 1;
+                }
+                cur += delta;
+                if cur < 0 {
+                    cur = 0;
+                }
+                if cur >= rows as i32 {
+                    cur = (rows as i32) - 1;
+                }
+                fs(
+                    a,
+                    F_MON_SEL,
+                    (read_u64(order + (cur as usize) * 8) as usize) + 1,
+                );
+            }
         }
         return;
     }
     if key == KEY_PAGE_UP || key == KEY_PAGE_DOWN {
         let delta: i32 = if key == KEY_PAGE_UP { -20 } else { 20 };
-        if focus == C_TERM_OUT || focus == C_TERM_IN {
-            term_scroll_by(a, delta);
-        } else if focus == C_FILES_LIST && fg(a, F_FILES_COUNT) > 0 {
+        if focus == C_FILES_LIST && fg(a, F_FILES_COUNT) > 0 {
             let mut sel = fg(a, F_FILES_SEL) as i32 + delta;
             if sel < 0 {
                 sel = 0;
@@ -2177,6 +3143,10 @@ fn on_key(
             fs(a, F_FILES_SEL, sel as usize);
             files_ensure_sel_visible(a);
         }
+        return;
+    }
+    if key == KEY_DELETE && focus == C_FILES_LIST {
+        files_prompt(a, 5);
         return;
     }
     if key == 10 || key == 13 {
@@ -2192,8 +3162,6 @@ fn on_key(
             fs(a, F_FOCUS, C_PASSWORD);
         } else if focus == C_PASSWORD {
             sign_in_submit(a, &mut *fb, font, theme, win);
-        } else if focus == C_TERM_IN {
-            term_send_line(a);
         } else if focus == C_FILES_PATH {
             files_open_path(a, &mut *fb, font, theme, win);
         } else if focus == C_FILES_LIST {
@@ -2204,24 +3172,26 @@ fn on_key(
             files_load(a, &mut *fb, font, theme, win, dir);
         } else if focus == C_SET_CATS {
             settings_load(a);
+        } else if focus == C_PROMPT_INPUT {
+            files_prompt_ok(a, &mut *fb, font, theme, win);
         } else {
             activate(a, &mut *fb, font, theme, win, focus);
         }
         return;
     }
-    // Text editing in the focused input.
+    // Text editing in the focused input (IME for non-password).
     if focus == C_SU_ROOTPASS {
         let _c = edit_key(a + B_SU_ROOTPASS, 64, key);
     } else if focus == C_SU_ROOTCONF {
         let _c = edit_key(a + B_SU_ROOTCONF, 64, key);
     } else if focus == C_SU_USERNAME {
-        let _c = edit_key(a + B_USERNAME, 64, key);
+        let _c = ime_key(a, a + B_USERNAME, 64, key);
     } else if focus == C_SU_USERPASS {
         let _c = edit_key(a + B_SU_USERPASS, 64, key);
     } else if focus == C_SU_USERCONF {
         let _c = edit_key(a + B_SU_USERCONF, 64, key);
     } else if focus == C_SU_HOSTNAME {
-        let _c = edit_key(a + B_SU_HOSTNAME, 64, key);
+        let _c = ime_key(a, a + B_SU_HOSTNAME, 64, key);
     } else if focus == C_SU_IP {
         let _c = edit_key(a + B_SU_IP, 32, key);
     } else if focus == C_SU_MASK {
@@ -2231,16 +3201,13 @@ fn on_key(
     } else if focus == C_SU_DNS {
         let _c = edit_key(a + B_SU_DNS, 32, key);
     } else if focus == C_USERNAME {
-        let _c = edit_key(a + B_USERNAME, 64, key);
+        let _c = ime_key(a, a + B_USERNAME, 64, key);
     } else if focus == C_PASSWORD {
         let _c = edit_key(a + B_PASSWORD, 64, key);
     } else if focus == C_FILES_PATH {
-        let _c = edit_key(a + B_FILES_PATH, 200, key);
-    } else if focus == C_TERM_IN || focus == C_TERM_OUT {
-        if key >= 32 && key < 127 || key == 8 {
-            fs(a, F_FOCUS, C_TERM_IN);
-            let _c = edit_key(a + B_TERM_INPUT, 200, key);
-        }
+        let _c = ime_key(a, a + B_FILES_PATH, 200, key);
+    } else if focus == C_PROMPT_INPUT {
+        let _c = ime_key(a, a + B_PROMPT, 120, key);
     }
 }
 
@@ -2266,17 +3233,54 @@ fn main() {
     let a: usize = unsafe { (&raw const arena_vec[0]) as usize };
     fs(a, F_WIN_X, 120);
     fs(a, F_WIN_Y, 80);
+    // Default window geometry per app (cascade).
+    app_geo_set(a, 1, 0, 120);
+    app_geo_set(a, 1, 1, 80);
+    app_geo_set(a, 2, 0, 150);
+    app_geo_set(a, 2, 1, 104);
+    app_geo_set(a, 3, 0, 180);
+    app_geo_set(a, 3, 1, 128);
+    app_geo_set(a, 4, 0, 210);
+    app_geo_set(a, 4, 1, 152);
+    let mut gi: usize = 1;
+    while gi <= 4 {
+        app_geo_set(a, gi, 2, 784);
+        app_geo_set(a, gi, 3, 560);
+        app_geo_set(a, gi, 4, 0);
+        app_geo_set(a, gi, 5, gi);
+        gi += 1;
+    }
+    fs(a, F_ZSEQ, 4);
+    fs(a, F_PIN_SEL, 999);
     fs(a, F_FOCUS, C_USERNAME);
     fs(a, F_TERM_FOLLOW, 1);
     let _h = buf_put_str(a + B_HOME, 0, "/");
     let _d = buf_put_str(a + B_FILES_DIR, 0, "/");
     let _p = buf_put_str(a + B_FILES_PATH, 0, "/");
 
-    if disp_connect(1024, 768) != 0 {
+    fs(a, F_UI_SCALE, 100);
+    if disp_connect(2048, 800) != 0 {
         print_str("desktop: cannot connect to display server\r\n");
         exit(1);
     }
-    let win_i = disp_create_window(0, 0, 1024, 768, "FerOS Desktop");
+    // Canvas spans the virtual desktop (both displays); the
+    // 1024x768 layout anchors centred on the primary display.
+    print_str("desktop: screen ");
+    print_num(disp_screen_w());
+    print_str("x");
+    print_num(disp_screen_h());
+    print_str(" displays=");
+    print_num(disp_count());
+    print_str(" primary=");
+    print_num(disp_prim_w());
+    print_str("x");
+    print_num(disp_prim_h());
+    print_str(" native=");
+    print_num(disp_pref_w());
+    print_str("x");
+    print_num(disp_pref_h());
+    print_str("\r\n");
+    let win_i = disp_create_window(0, 0, 2048, 800, "FerOS Desktop");
     if win_i < 0 {
         print_str("desktop: create window failed\r\n");
         exit(1);
@@ -2299,7 +3303,9 @@ fn main() {
     }
     let theme = theme_default();
     let font = inter_fonts(a + B_INTER);
-    let mut fb = fb_new(1024, 768);
+    let mut fb = fb_new(2048, 800);
+    fb.ox = shell_ox();
+    fb.oy = shell_oy();
     draw_all(a, &mut fb, &font, &theme);
     present(&fb, win);
     print_str("desktop: first frame presented hash=");
@@ -2335,8 +3341,8 @@ fn main() {
             batch += 1;
             if op == 8 {
                 // Mouse: u32 win, i16 x, i16 y, u8 buttons, u8 kind.
-                let x = get_i16(msg, 5) as i32;
-                let y = get_i16(msg, 7) as i32;
+                let x = get_i16(msg, 5) as i32 - shell_ox();
+                let y = get_i16(msg, 7) as i32 - shell_oy();
                 let kind = peek(msg, 10) as usize;
                 if kind == 1 {
                     on_click(a, &mut fb, &font, &theme, win, x, y);
@@ -2352,7 +3358,7 @@ fn main() {
                     redraw = true;
                 } else if kind == 3 {
                     let hit = hit_test(a, x, y);
-                    let hover = if hit == 99 { 0usize } else { hit };
+                    let hover = if hit >= 100 { 0usize } else { hit };
                     if hover != fg(a, F_HOVER) {
                         mark_dirty_ctrl(a, fg(a, F_HOVER));
                         fs(a, F_HOVER, hover);
@@ -2366,15 +3372,41 @@ fn main() {
                 let key = get_u32(msg, 5);
                 on_key(a, &mut fb, &font, &theme, win, key);
                 redraw = true;
+            } else if op == 13 {
+                // ModeChanged: display-info payload; re-anchor
+                // the layout on the primary display.
+                disp_parse_info(msg, 1);
+                fb.ox = shell_ox();
+                fb.oy = shell_oy();
+                print_str("desktop: mode changed ");
+                print_num(disp_prim_w());
+                print_str("x");
+                print_num(disp_prim_h());
+                print_str(" virtual=");
+                print_num(disp_screen_w());
+                print_str("x");
+                print_num(disp_screen_h());
+                print_str(" layout=");
+                print_num(disp_layout());
+                print_str("\r\n");
+                fs(a, F_FORCE, 1);
+                redraw = true;
             } else if op == 10 {
                 print_str("desktop: close requested, exiting\r\n");
                 exit(0);
             }
         }
         if fg(a, F_SCREEN) == 1 && term_poll(a) {
-            if fg(a, F_ACTIVE_APP) == 2 {
-                mark_dirty_ctrl(a, C_TERM_OUT);
+            if app_visible(a, 2) {
+                fs(a, F_FORCE, 1);
             }
+            redraw = true;
+        }
+        if fg(a, F_SCREEN) == 1 && app_visible(a, 4)
+            && ticks() - fg(a, F_MON_TICK) >= 100
+        {
+            mon_refresh(a);
+            fs(a, F_FORCE, 1);
             redraw = true;
         }
         if fg(a, F_SCREEN) == 2 && fg(a, F_SETUP_BUSY) == 0 {

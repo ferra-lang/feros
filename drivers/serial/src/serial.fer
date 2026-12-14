@@ -1,0 +1,44 @@
+// ---- F4: serial driver (COM1, 16550 UART) ----
+// init: enable the received-data interrupt (IER bit 0) and set
+// MCR to OUT2 + DTR + RTS (0x0B). OUT2 gates interrupt delivery
+// to the PIC on a 16550 — without it IRQ4 never fires. Returns
+// false when no UART is present: an unconnected UART (QEMU
+// -serial none) reads LSR as 0xFF, and enabling interrupts on
+// it would flood the handler with phantom bytes (F3 D9).
+// read: serial_pop (the ring). write: serial_write_byte (the
+// F1 polled transmit path — transmit interrupts are not needed:
+// the THR-empty poll is one register read). interrupt: drain
+// the receiver holding register into the ring.
+fn serial_init(drv: usize) -> bool {
+    if inb(COM1_LSR) == 255u8 {
+        return false;
+    }
+    outb(COM1_IER, 1u8);
+    outb(COM1_MCR, 11u8);
+    // Drain any byte that arrived before the interrupt was
+    // enabled, so early input is not lost.
+    let mut n = 0;
+    while n < 16 {
+        let lsr = inb(COM1_LSR);
+        if lsr == 255u8 || lsr & 1u8 == 0u8 {
+            break;
+        }
+        serial_push(drv, inb(COM1_DATA));
+        n += 1;
+    }
+    true
+}
+
+fn serial_interrupt(drv: usize) {
+    let mut lsr = inb(COM1_LSR);
+    if lsr == 255u8 {
+        return;
+    }
+    let mut n = 0;
+    while lsr & 1u8 != 0u8 && n < 64 {
+        serial_push(drv, inb(COM1_DATA));
+        n += 1;
+        lsr = inb(COM1_LSR);
+    }
+}
+

@@ -1,0 +1,862 @@
+// F5: copy the NUL-terminated user path at `ptr` into the
+// kernel path buffer (vfs + VFS_PATH_OFF). The path is validated
+// page by page as it is scanned (a page that is not a user page
+// fails, so a path running off the end of user memory is
+// caught). Returns the path length, or -1 (too long, or a bad
+// user pointer).
+fn kern_copy_path(sched: usize, ptr: usize) -> i64 {
+    kern_copy_path_from(sched, st_get(sched, ST_CURRENT), ptr)
+}
+
+// Group 1: copy a user path into the second kernel path
+// buffer (rename's target).
+fn kern_copy_path2(sched: usize, ptr: usize) -> i64 {
+    let vfs = st_get(sched, ST_VFS);
+    if vfs == 0 {
+        return -1;
+    }
+    let kbuf = vfs + VFS_PATH2_OFF;
+    let pml4 = task_pml4(sched, st_get(sched, ST_CURRENT));
+    let mut len: usize = 0;
+    while len < VFS_PATH_MAX {
+        let phys = va_to_phys_user(pml4, ptr + len);
+        if phys == 0 {
+            return -1;
+        }
+        let b = read_u8_at(phys);
+        write_u8_at(kbuf + len, b);
+        if b == 0u8 {
+            return len as i64;
+        }
+        len += 1;
+    }
+    let neg: i64 = -1;
+    neg
+}
+
+// Group 1: rename syscall. Args: rdi = old path, rsi = new.
+fn kern_rename(sched: usize, old_ptr: usize, new_ptr: usize) -> i64 {
+    let vfs = st_get(sched, ST_VFS);
+    if vfs == 0 {
+        return ERR_BADF;
+    }
+    if !vfs_lock_try_syscall(vfs) {
+        return ERR_EAGAIN;
+    }
+    let olen = kern_copy_path(sched, old_ptr);
+    let nlen = kern_copy_path2(sched, new_ptr);
+    if olen < 0 || nlen < 0 {
+        vfs_lock_release(vfs);
+        return ERR_EFAULT;
+    }
+    vfs_set_caller_task(sched, vfs, st_get(sched, ST_CURRENT));
+    let r = vfs_rename(
+        vfs,
+        vfs + VFS_PATH_OFF,
+        olen as usize,
+        vfs + VFS_PATH2_OFF,
+        nlen as usize,
+    );
+    vfs_lock_release(vfs);
+    r
+}
+
+// Copy a path from task `id`'s address space (main serving a
+// deferred exec runs on the kernel tables, where the caller's
+// VA would resolve to the wrong page — translate per byte).
+fn kern_copy_path_from(sched: usize, id: usize, ptr: usize) -> i64 {
+    let vfs = st_get(sched, ST_VFS);
+    if vfs == 0 {
+        return -1;
+    }
+    let kbuf = vfs + VFS_PATH_OFF;
+    let pml4 = task_pml4(sched, id);
+    let mut len: usize = 0;
+    while len < VFS_PATH_MAX {
+        let phys = va_to_phys_user(pml4, ptr + len);
+        if phys == 0 {
+            return -1;
+        }
+        let b = read_u8_at(phys);
+        write_u8_at(kbuf + len, b);
+        if b == 0u8 {
+            return len as i64;
+        }
+        len += 1;
+    }
+    let neg: i64 = -1;
+    neg
+}
+
+// F5: open syscall. Args: rdi = user path, rsi = flags,
+// rdx = mode (accepted, ignored — simple owner read+write
+// permissions, FEROS.md §8.1). Returns an fd (>= 3), or a
+// negative errno.
+fn kern_open(sched: usize, ptr: usize, flags: usize, mode: usize) -> i64 {
+    let vfs = st_get(sched, ST_VFS);
+    if vfs == 0 {
+        return ERR_BADF;
+    }
+    if !vfs_lock_try_syscall(vfs) {
+        return ERR_EAGAIN;
+    }
+    let len = kern_copy_path(sched, ptr);
+    if len < 0 {
+        vfs_lock_release(vfs);
+        return ERR_EFAULT;
+    }
+    vfs_set_caller_task(sched, vfs, st_get(sched, ST_CURRENT));
+    let r = vfs_open_mode(vfs, vfs + VFS_PATH_OFF, len as usize, flags, mode);
+    vfs_lock_release(vfs);
+    r
+}
+
+// Phase C: shared body for chmod/chown/unlink/stat syscalls:
+// copy the path, set the caller, run the VFS operation.
+fn kern_path_op(sched: usize, ptr: usize, op: usize, a1: usize, a2: usize) -> i64 {
+    let vfs = st_get(sched, ST_VFS);
+    if vfs == 0 {
+        return ERR_BADF;
+    }
+    if op == 4 && !user_ptr_ok(sched, a1, 40) {
+        return ERR_EFAULT;
+    }
+    if !vfs_lock_try_syscall(vfs) {
+        return ERR_EAGAIN;
+    }
+    let len = kern_copy_path(sched, ptr);
+    if len < 0 {
+        vfs_lock_release(vfs);
+        return ERR_EFAULT;
+    }
+    vfs_set_caller_task(sched, vfs, st_get(sched, ST_CURRENT));
+    let r = if op == 1 {
+        vfs_chmod_chown(vfs, vfs + VFS_PATH_OFF, len as usize, a1, 65536, 0)
+    } else if op == 2 {
+        vfs_chmod_chown(vfs, vfs + VFS_PATH_OFF, len as usize, 65536, a1, a2)
+    } else if op == 3 {
+        vfs_unlink(vfs, vfs + VFS_PATH_OFF, len as usize)
+    } else {
+        vfs_stat(vfs, vfs + VFS_PATH_OFF, len as usize, a1)
+    };
+    vfs_lock_release(vfs);
+    r
+}
+
+// F5: close syscall. Args: rdi = fd. Returns 0, or -9.
+fn kern_close(sched: usize, fd: usize) -> i64 {
+    let vfs = st_get(sched, ST_VFS);
+    if vfs == 0 {
+        return ERR_BADF;
+    }
+    if !vfs_lock_try_syscall(vfs) {
+        return ERR_EAGAIN;
+    }
+    vfs_set_caller_task(sched, vfs, st_get(sched, ST_CURRENT));
+    let r = vfs_close_fd(vfs, fd);
+    vfs_lock_release(vfs);
+    r
+}
+
+// Group 2: seek syscall. Args: rdi = fd, rsi = offset.
+fn kern_seek(sched: usize, fd: usize, off: usize) -> i64 {
+    let vfs = st_get(sched, ST_VFS);
+    if vfs == 0 {
+        return ERR_BADF;
+    }
+    if !vfs_lock_try_syscall(vfs) {
+        return ERR_EAGAIN;
+    }
+    vfs_set_caller_task(sched, vfs, st_get(sched, ST_CURRENT));
+    let r = vfs_seek_fd(vfs, fd, off);
+    vfs_lock_release(vfs);
+    r
+}
+
+// F5: mkdir syscall. Args: rdi = user path. Returns 0, or a
+// negative errno.
+fn kern_mkdir(sched: usize, ptr: usize) -> i64 {
+    let vfs = st_get(sched, ST_VFS);
+    if vfs == 0 {
+        return ERR_BADF;
+    }
+    if !vfs_lock_try_syscall(vfs) {
+        return ERR_EAGAIN;
+    }
+    let len = kern_copy_path(sched, ptr);
+    if len < 0 {
+        vfs_lock_release(vfs);
+        return ERR_EFAULT;
+    }
+    vfs_set_caller_task(sched, vfs, st_get(sched, ST_CURRENT));
+    let r = vfs_mkdir(vfs, vfs + VFS_PATH_OFF, len as usize);
+    vfs_lock_release(vfs);
+    r
+}
+
+// F5: list syscall. Args: rdi = user path, rsi = user buffer,
+// rdx = buffer length. Returns bytes written, or a negative
+// errno.
+fn kern_list(sched: usize, ptr: usize, buf: usize, buf_len: usize) -> i64 {
+    let vfs = st_get(sched, ST_VFS);
+    if vfs == 0 {
+        return ERR_BADF;
+    }
+    if !user_ptr_ok(sched, buf, buf_len) {
+        return ERR_EFAULT;
+    }
+    if !vfs_lock_try_syscall(vfs) {
+        return ERR_EAGAIN;
+    }
+    let len = kern_copy_path(sched, ptr);
+    if len < 0 {
+        vfs_lock_release(vfs);
+        return ERR_EFAULT;
+    }
+    vfs_set_caller_task(sched, vfs, st_get(sched, ST_CURRENT));
+    let r = vfs_list(vfs, vfs + VFS_PATH_OFF, len as usize, buf, buf_len);
+    vfs_lock_release(vfs);
+    r
+}
+
+// ---- F6: exec / wait (the shell's program-running syscalls) ----
+
+// Copy a NUL-terminated user string at `src` to the kernel
+// buffer `dst` (at most `max` bytes including the NUL), validating
+// each page as it is scanned like kern_copy_path. Returns the
+// string length (excluding the NUL), or -1 on a bad pointer or a
+// missing NUL within `max` bytes.
+fn copy_user_cstr(sched: usize, src: usize, dst: usize, max: usize) -> i64 {
+    copy_user_cstr_from(sched, st_get(sched, ST_CURRENT), src, dst, max)
+}
+
+// Copy a NUL-terminated string from task `id`'s address space
+// (translated per byte; main runs on the kernel tables).
+fn copy_user_cstr_from(
+    sched: usize,
+    id: usize,
+    src: usize,
+    dst: usize,
+    max: usize,
+) -> i64 {
+    let pml4 = task_pml4(sched, id);
+    let mut len: usize = 0;
+    while len < max {
+        let phys = va_to_phys_user(pml4, src + len);
+        if phys == 0 {
+            let neg: i64 = -1;
+            return neg;
+        }
+        let b = read_u8_at(phys);
+        write_u8_at(dst + len, b);
+        if b == 0u8 {
+            return len as i64;
+        }
+        len += 1;
+    }
+    let neg: i64 = -1;
+    neg
+}
+
+// Phase C: copy the caller's argv strings into a kernel scratch
+// page as packed NUL-terminated strings (elf_load_ex copies them
+// into the child's private argv page). Returns the scratch page,
+// or 0 on a bad pointer. The scratch page is allocated once.
+fn exec_copy_argv(
+    sched: usize,
+    pmm: &mut Pmm,
+    caller: usize,
+    argv_ptr: usize,
+    argc: usize,
+) -> usize {
+    if argc > EXEC_MAX_ARGC {
+        return 0;
+    }
+    let mut scratch = st_get(sched, ST_EXEC_SCRATCH);
+    if scratch == 0 {
+        scratch = pmm.alloc_pages(1);
+        if scratch == 0 {
+            return 0;
+        }
+        zero_page(scratch);
+        st_set(sched, ST_EXEC_SCRATCH, scratch);
+    }
+    let pml4 = task_pml4(sched, caller);
+    let mut off: usize = 0;
+    let mut i: usize = 0;
+    while i < argc {
+        let slot_phys = va_to_phys_user(pml4, argv_ptr + i * 8);
+        if slot_phys == 0 {
+            return 0;
+        }
+        let uptr = read_u64_at(slot_phys) as usize;
+        if off + 65 > 4096 {
+            return 0;
+        }
+        let n = copy_user_cstr_from(sched, caller, uptr, scratch + off, 64);
+        if n < 0 {
+            return 0;
+        }
+        off += (n as usize) + 1;
+        i += 1;
+    }
+    scratch
+}
+
+// Legacy name kept for scripts/check.sh / F6 docs: the argv page is now
+// per-process (elf_load_ex), this only validates the copy path.
+fn exec_setup_argv(sched: usize, pmm: &mut Pmm, pt: &PageTables, argv_ptr: usize, argc: usize) -> bool {
+    let _pt = pt;
+    exec_copy_argv(sched, &mut *pmm, st_get(sched, ST_CURRENT), argv_ptr, argc) != 0
+}
+
+// Serve one pending exec request (main's context). The child
+// inherits the caller's uid/gid (or the exec_as target, root
+// only — checked in the dispatcher), gets its own address space
+// and argv page, and becomes the console process when the caller
+// owned the console (serve_wait hands it back).
+fn serve_exec(sched: usize, vfs: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    let req = st_get(sched, ST_EXEC_REQ);
+    if req == 0 {
+        return false;
+    }
+    let caller = st_get(sched, ST_EXEC_CALLER);
+    let path_ptr = st_get(sched, ST_EXEC_PATH);
+    let argv_ptr = st_get(sched, ST_EXEC_ARGV);
+    let argc = st_get(sched, ST_EXEC_ARGC);
+    let uid = if req == 2 {
+        st_get(sched, ST_EXEC_UID)
+    } else {
+        ta_get(sched, TA_UID, caller)
+    };
+    let gid = if req == 2 {
+        st_get(sched, ST_EXEC_GID)
+    } else {
+        ta_get(sched, TA_GID, caller)
+    };
+    while !vfs_lock_acquire_main(vfs) {
+        halt_once();
+    }
+    let mut result: i64 = ERR_NOEXEC;
+    let plen = kern_copy_path_from(sched, caller, path_ptr);
+    if plen < 0 {
+        result = ERR_EFAULT;
+    } else if !vfs_resolve(vfs, vfs + VFS_PATH_OFF, plen as usize) {
+        result = ERR_NOENT;
+    } else if st_get(vfs, VFS_MOUNTS + st_get(vfs, VFS_RES_MOUNT) * VFS_MOUNT_STRIDE + VFS_MOUNT_KIND) == 2 {
+        result = ERR_NOEXEC;
+    } else {
+        let fs = st_get(vfs, VFS_MOUNTS + st_get(vfs, VFS_RES_MOUNT) * VFS_MOUNT_STRIDE + VFS_MOUNT_FS);
+        let rel = st_get(vfs, VFS_RES_REL);
+        let rel_len = st_get(vfs, VFS_RES_RELLEN);
+        vfs_set_caller(vfs, uid, gid, 0);
+        let ino = vfs_walk(vfs, fs, rel, rel_len);
+        if ino < 0 {
+            result = st_get(vfs, VFS_ERR) as i64;
+        } else if st_get(vfs, VFS_RES_ISDIR) == 1 {
+            result = ERR_NOEXEC;
+        } else if !fs_perm_ok(fs, ino as usize, uid, gid, 1) {
+            result = ERR_ACCES;
+        } else {
+            let scratch = exec_copy_argv(sched, &mut *pmm, caller, argv_ptr, argc);
+            if scratch == 0 && argc > 0 {
+                result = ERR_EFAULT;
+            } else {
+                let child = elf_load_ex(
+                    vfs,
+                    sched,
+                    &mut *pmm,
+                    pt,
+                    vfs + VFS_PATH_OFF,
+                    plen as usize,
+                    uid,
+                    gid,
+                    // Inherit the caller's log redirect so cron
+                    // job output lands in the cron log.
+                    ta_get(sched, TA_LOGFD, caller),
+                    scratch,
+                    argc,
+                    0,
+                );
+                if child == 0 {
+                    result = ERR_NOEXEC;
+                } else {
+                    // Desktop UI: inherit the stdio pipe redirect
+                    // so terminal commands talk to the Terminal.
+                    ta_set(sched, TA_STDIO, child, ta_get(sched, TA_STDIO, caller));
+                    ta_set(sched, TA_PTY, child, ta_get(sched, TA_PTY, caller));
+                    ta_set(sched, TA_PARENT, child, caller);
+                    result = child as i64;
+                    if st_get(sched, ST_CONSOLE_PROC) == ta_get(sched, TA_PROC, caller)
+                        && ta_get(sched, TA_LOGFD, caller) == 0
+                    {
+                        st_set(sched, ST_CONSOLE_PROC, child);
+                    }
+                }
+            }
+        }
+        vfs_set_caller(vfs, 0, 0, 0);
+    }
+    vfs_lock_release(vfs);
+    // Phase E: a caller killed while its exec was pending stays
+    // finished (the child, if created, is an orphan the
+    // auto-reaper collects).
+    if st_get(sched, task_word(caller, TASK_STATE)) != TASK_FINISHED {
+        let csp = st_get(sched, task_word(caller, TASK_SP));
+        write_u64_at(csp + 112, result as u64);
+        st_set(sched, task_word(caller, TASK_STATE), TASK_READY);
+    }
+    st_set(sched, ST_EXEC_REQ, 0);
+    true
+}
+
+// Serve one pending wait request (main's context).
+fn serve_wait(sched: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    // Per-task wait slots (Phase C): login waits for the shell
+    // while the shell waits for a command and cron waits for a
+    // job, so a single global wait slot is not enough.
+    let mut caller: usize = 0;
+    while caller < MAX_TASKS {
+        let w = ta_get(sched, TA_WAIT, caller);
+        if w != 0 {
+            let child = w - 1;
+            if st_get(sched, task_word(child, TASK_STATE)) == TASK_STOPPED {
+                // Group 1 job control: report the stop (1020)
+                // without reaping; fg waits again after CONT.
+                if st_get(sched, task_word(caller, TASK_STATE)) != TASK_FINISHED {
+                    let csp = st_get(sched, task_word(caller, TASK_SP));
+                    write_u64_at(csp + 112, 1020u64);
+                    st_set(sched, task_word(caller, TASK_STATE), TASK_READY);
+                }
+                ta_set(sched, TA_WAIT, caller, 0);
+                return true;
+            }
+            if st_get(sched, task_word(child, TASK_STATE)) == TASK_FINISHED {
+                let code = st_get(sched, task_word(child, TASK_EXIT));
+                if st_get(sched, task_word(caller, TASK_STATE)) != TASK_FINISHED {
+                    let csp = st_get(sched, task_word(caller, TASK_SP));
+                    write_u64_at(csp + 112, code as u64);
+                    st_set(sched, task_word(caller, TASK_STATE), TASK_READY);
+                }
+                ta_set(sched, TA_WAIT, caller, 0);
+                if st_get(sched, ST_CONSOLE_PROC) == child {
+                    st_set(sched, ST_CONSOLE_PROC, ta_get(sched, TA_PROC, caller));
+                }
+                reap_user_task(sched, &mut *pmm, pt, child);
+                reap_loaded_pages(sched, &mut *pmm, pt, child);
+                return true;
+            }
+        }
+        caller += 1;
+    }
+    false
+}
+
+// Serve one pending thread-spawn request (main's context): the
+// new thread shares the caller's address space, identity, log
+// redirect and process id. Returns the new task id, or 0.
+fn serve_spawn(sched: usize, pmm: &mut Pmm, pt: &PageTables) -> usize {
+    if st_get(sched, ST_SPAWN_REQ) != 1 {
+        return 0;
+    }
+    let entry = st_get(sched, ST_SPAWN_ENTRY);
+    let caller = st_get(sched, ST_SPAWN_CALLER);
+    let _a = pt_set_user_code(pt, entry);
+    let cpml4 = ta_get(sched, TA_PML4, caller);
+    if cpml4 != 0 {
+        let _b = pt_set_user_code_in(cpml4, entry);
+    }
+    let nid = sched_spawn_user_ex(
+        sched,
+        &mut *pmm,
+        pt,
+        entry,
+        cpml4,
+        ta_get(sched, TA_UID, caller),
+        ta_get(sched, TA_GID, caller),
+        ta_get(sched, TA_PROC, caller),
+        ta_get(sched, TA_LOGFD, caller),
+        0,
+    );
+    if nid != 0 {
+        ta_set(sched, TA_STDIO, nid, ta_get(sched, TA_STDIO, caller));
+        ta_set(sched, TA_PTY, nid, ta_get(sched, TA_PTY, caller));
+        ta_set(sched, TA_PARENT, nid, caller);
+        task_copy_cmd(sched, nid, caller);
+        sched_publish(sched, nid);
+    }
+    st_set(sched, ST_SPAWN_RESULT, nid);
+    let csp = st_get(sched, task_word(caller, TASK_SP));
+    write_u64_at(csp + 112, nid as u64);
+    st_set(sched, task_word(caller, TASK_STATE), TASK_READY);
+    st_set(sched, ST_SPAWN_REQ, 0);
+    nid
+}
+
+// F8/Phase C: reap finished user tasks in main's service loop so
+// daemons and handler threads do not leak task slots, stacks, fds
+// or address spaces. Skipped: task 0, the shell/session leader,
+// supervised services (the supervisor reaps those itself after
+// recording the exit), and any task with a wait pending on it.
+// Grace period: 50 ticks for threads, 500 for process owners —
+// a parent that exec'd a child issues its wait immediately after
+// exec returns, but preemption under load must not let the
+// auto-reaper free the child first.
+fn task_waited_on(sched: usize, id: usize) -> bool {
+    let mut t: usize = 0;
+    while t < MAX_TASKS {
+        if ta_get(sched, TA_WAIT, t) == id + 1 {
+            return true;
+        }
+        t += 1;
+    }
+    false
+}
+
+fn reap_finished_tasks(sched: usize, pmm: &mut Pmm, pt: &PageTables, shell_id: usize) -> usize {
+    let ticks = st_get(sched, ST_TICKS);
+    let mut reaped: usize = 0;
+    let mut i: usize = 1;
+    while i < MAX_TASKS {
+        if i != shell_id
+            && ta_get(sched, TA_SVC, i) == 0
+            && st_get(sched, task_word(i, TASK_STATE)) == TASK_FINISHED
+            && !task_waited_on(sched, i)
+        {
+            let wake = st_get(sched, task_word(i, TASK_WAKE));
+            let grace: usize = if ta_get(sched, TA_LOADLIST, i) != 0 {
+                500
+            } else {
+                50
+            };
+            if ticks >= wake && ticks - wake >= grace {
+                let _f1 = reap_user_task(sched, &mut *pmm, pt, i);
+                let _f2 = reap_loaded_pages(sched, &mut *pmm, pt, i);
+                reaped += 1;
+            }
+        }
+        i += 1;
+    }
+    reaped
+}
+
+fn do_syscall(saved_sp: usize, sched: usize) -> usize {
+    let nr = read_u64_at(saved_sp + 112) as usize;
+    let a0 = read_u64_at(saved_sp + 64) as usize;
+    let a1 = read_u64_at(saved_sp + 72) as usize;
+    let a2 = read_u64_at(saved_sp + 96) as usize;
+    let cur = st_get(sched, ST_CURRENT);
+    let mut next_sp = saved_sp;
+    if nr == SYS_EXIT {
+        // Terminate the calling task. Its exit code is kept in
+        // the task slot so the kernel (main) can reap it. The
+        // finish tick is recorded in TASK_WAKE (free once a task
+        // is finished): the F8 auto-reaper only reaps a task
+        // 50 ticks after it finished, so a shell that has not
+        // issued its wait yet still finds its child.
+        st_set(sched, task_word(cur, TASK_STATE), TASK_FINISHED);
+        st_set(sched, task_word(cur, TASK_EXIT), a0);
+        st_set(sched, task_word(cur, TASK_WAKE), st_get(sched, ST_TICKS));
+        next_sp = schedule(sched, saved_sp);
+    } else if nr == SYS_WRITE {
+        let r = kern_write(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_READ {
+        let r = kern_read(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_SPAWN {
+        // Spawn is deferred to main (see F3.md D5): the handler
+        // never allocates, so it records the request and blocks
+        // the caller; main performs the allocation, writes the
+        // new task id into the caller's saved rax slot, and
+        // marks the caller ready again.
+        if a0 == 0 || !page_is_user(task_pml4(sched, cur), a0) {
+            write_u64_at(saved_sp + 112, ERR_EFAULT as u64);
+        } else if st_get(sched, ST_SPAWN_REQ) != 0 {
+            write_u64_at(saved_sp + 112, ERR_EAGAIN as u64);
+        } else {
+            st_set(sched, ST_SPAWN_REQ, 1);
+            st_set(sched, ST_SPAWN_ENTRY, a0);
+            st_set(sched, ST_SPAWN_CALLER, cur);
+            st_set(sched, task_word(cur, TASK_STATE), TASK_BLOCKED);
+            next_sp = schedule(sched, saved_sp);
+        }
+    } else if nr == SYS_YIELD {
+        write_u64_at(saved_sp + 112, 0u64);
+        next_sp = schedule(sched, saved_sp);
+    } else if nr == SYS_SLEEP {
+        let wake = st_get(sched, ST_TICKS) + a0 / 10;
+        st_set(sched, task_word(cur, TASK_WAKE), wake);
+        st_set(sched, task_word(cur, TASK_STATE), TASK_SLEEPING);
+        write_u64_at(saved_sp + 112, 0u64);
+        next_sp = schedule(sched, saved_sp);
+    } else if nr == SYS_DISK_READ {
+        let r = kern_disk_read(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_DISK_WRITE {
+        let r = kern_disk_write(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_OPEN {
+        let r = kern_open(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_CLOSE {
+        let r = kern_close(sched, a0);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_MKDIR {
+        let r = kern_mkdir(sched, a0);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_LIST {
+        let r = kern_list(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_EXEC {
+        // Exec is deferred to main like spawn (F3.md D5): the
+        // handler never allocates or touches the filesystem, so
+        // it records the request and blocks the caller; main
+        // copies the path and argv, loads the ELF, writes the
+        // new task id into the caller's saved rax slot, and
+        // marks the caller ready again. A second exec while one
+        // request is pending returns -11 (EAGAIN); more than
+        // EXEC_MAX_ARGC arguments returns -22 (EINVAL).
+        if a2 > EXEC_MAX_ARGC {
+            write_u64_at(saved_sp + 112, ERR_EINVAL as u64);
+        } else if st_get(sched, ST_EXEC_REQ) != 0 {
+            write_u64_at(saved_sp + 112, ERR_EAGAIN as u64);
+        } else {
+            st_set(sched, ST_EXEC_REQ, 1);
+            st_set(sched, ST_EXEC_PATH, a0);
+            st_set(sched, ST_EXEC_ARGV, a1);
+            st_set(sched, ST_EXEC_ARGC, a2);
+            st_set(sched, ST_EXEC_CALLER, cur);
+            st_set(sched, task_word(cur, TASK_STATE), TASK_BLOCKED);
+            next_sp = schedule(sched, saved_sp);
+        }
+    } else if nr == SYS_WAIT {
+        // Wait is deferred to main like exec: the handler records
+        // the request and blocks the caller; main waits until the
+        // child is FINISHED, writes its exit code into the
+        // caller's saved rax slot, reaps the child, and marks the
+        // caller ready again. A bad task id returns -22 (EINVAL)
+        // at once; a second wait while one is pending -11.
+        if a0 >= st_get(sched, ST_COUNT) || a0 == cur {
+            write_u64_at(saved_sp + 112, ERR_EINVAL as u64);
+        } else {
+            ta_set(sched, TA_WAIT, cur, a0 + 1);
+            st_set(sched, task_word(cur, TASK_STATE), TASK_BLOCKED);
+            next_sp = schedule(sched, saved_sp);
+        }
+    } else if nr == SYS_SOCKET {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_socket(drv, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_CONNECT {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_connect(drv, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_SEND {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_send(drv, sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_RECV {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_recv(drv, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_LISTEN {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_listen(drv, a0, a1);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_ACCEPT {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_accept(drv, a0);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_SOCK_CLOSE {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_sock_close(drv, a0);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_BIND {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_bind(drv, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_NETCFG {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_netcfg(drv, sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_GETRANDOM {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_getrandom(drv, sched, a0, a1);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_BAN {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_ban(drv, sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_CONNECT6 {
+        let drv = st_get(sched, ST_DRV);
+        let r = kern_connect6(drv, sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_TICKS {
+        // F8: the kernel timer tick count (100 Hz) for user
+        // programs that need elapsed time (httpd request logs).
+        write_u64_at(saved_sp + 112, st_get(sched, ST_TICKS) as u64);
+    } else if nr == SYS_EXEC_AS {
+        // Phase C: exec_as(path, argv, argc | uid << 8 | gid << 24).
+        // Root only (init/cron drop privileges for services/jobs).
+        if cur_uid(sched) != 0 {
+            write_u64_at(saved_sp + 112, ERR_PERM as u64);
+        } else if (a2 & 255) > EXEC_MAX_ARGC {
+            write_u64_at(saved_sp + 112, ERR_EINVAL as u64);
+        } else if st_get(sched, ST_EXEC_REQ) != 0 {
+            write_u64_at(saved_sp + 112, ERR_EAGAIN as u64);
+        } else {
+            st_set(sched, ST_EXEC_REQ, 2);
+            st_set(sched, ST_EXEC_PATH, a0);
+            st_set(sched, ST_EXEC_ARGV, a1);
+            st_set(sched, ST_EXEC_ARGC, a2 & 255);
+            st_set(sched, ST_EXEC_UID, (a2 >> 8) & 65535);
+            st_set(sched, ST_EXEC_GID, (a2 >> 24) & 65535);
+            st_set(sched, ST_EXEC_CALLER, cur);
+            st_set(sched, task_word(cur, TASK_STATE), TASK_BLOCKED);
+            next_sp = schedule(sched, saved_sp);
+        }
+    } else if nr == SYS_GETUID {
+        let v = ta_get(sched, TA_UID, cur) | (ta_get(sched, TA_GID, cur) << 32);
+        write_u64_at(saved_sp + 112, v as u64);
+    } else if nr == SYS_SETUID {
+        // Root may set any uid/gid. A non-root caller may only
+        // become the uid+gid it just authenticated as (SYS_AUTH
+        // sets TA_AUTH; login is the intended user). No general
+        // setuid binaries exist.
+        let auth = ta_get(sched, TA_AUTH, cur);
+        if setuid_allowed(cur_uid(sched), auth, a0, a1) {
+            ta_set(sched, TA_UID, cur, a0 & 65535);
+            ta_set(sched, TA_GID, cur, a1 & 65535);
+            ta_set(sched, TA_AUTH, cur, 0);
+            write_u64_at(saved_sp + 112, 0u64);
+        } else {
+            write_u64_at(saved_sp + 112, ERR_PERM as u64);
+        }
+    } else if nr == SYS_CHMOD {
+        let r = kern_path_op(sched, a0, 1, a1, 0);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_CHOWN {
+        let r = kern_path_op(sched, a0, 2, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_UNLINK {
+        let r = kern_path_op(sched, a0, 3, 0, 0);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_STAT {
+        let r = kern_path_op(sched, a0, 4, a1, 0);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_TIME {
+        // Epoch seconds: CMOS RTC at boot + tick elapsed. Before
+        // the RTC is read (or when absent) this is seconds since
+        // boot, which cron treats as its clock either way.
+        let base = st_get(sched, ST_RTC_EPOCH);
+        let t0 = st_get(sched, ST_RTC_TICK);
+        let now = st_get(sched, ST_TICKS);
+        let elapsed = if now >= t0 { (now - t0) / 100 } else { 0 };
+        write_u64_at(saved_sp + 112, (base + elapsed) as u64);
+    } else if nr == SYS_HALT {
+        if cur_uid(sched) != 0 {
+            write_u64_at(saved_sp + 112, ERR_PERM as u64);
+        } else {
+            // Group 4: a0 selects halt (0), ACPI poweroff (1)
+            // or ACPI reboot (2); main performs it after the
+            // shell loop stops.
+            st_set(sched, ST_HALT_MODE, if a0 <= 2 { a0 } else { 0 });
+            st_set(sched, ST_HALT_REQ, 1);
+            write_u64_at(saved_sp + 112, 0u64);
+        }
+    } else if nr == SYS_AUTH || nr == SYS_SETPASS || nr == SYS_FW_RELOAD {
+        // Deferred to main: these read/write account and firewall
+        // files (FS work never happens in the handler).
+        if nr == SYS_FW_RELOAD && cur_uid(sched) != 0 {
+            write_u64_at(saved_sp + 112, ERR_PERM as u64);
+        } else if st_get(sched, ST_DEFER_REQ) != 0 {
+            write_u64_at(saved_sp + 112, ERR_EAGAIN as u64);
+        } else {
+            st_set(sched, ST_DEFER_REQ, 1);
+            st_set(
+                sched,
+                ST_DEFER_KIND,
+                if nr == SYS_AUTH {
+                    1
+                } else if nr == SYS_SETPASS {
+                    2
+                } else {
+                    3
+                },
+            );
+            st_set(sched, ST_DEFER_CALLER, cur);
+            st_set(sched, ST_DEFER_A0, a0);
+            st_set(sched, ST_DEFER_A1, a1);
+            st_set(sched, task_word(cur, TASK_STATE), TASK_BLOCKED);
+            next_sp = schedule(sched, saved_sp);
+        }
+    } else if nr == SYS_PIPE {
+        let r = kern_pipe(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_STDIO_PIPE {
+        let r = kern_stdio_pipe(sched, a0, a1);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_KILL {
+        let r = kern_kill(sched, a0, a1);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_SHM && (a0 == 0 || a0 == 5) {
+        // Create (op 0, size in a1) and destroy (op 5, id in a1)
+        // allocate/free pages: deferred to main like auth/exec.
+        if st_get(sched, ST_DEFER_REQ) != 0 {
+            write_u64_at(saved_sp + 112, ERR_EAGAIN as u64);
+        } else {
+            st_set(sched, ST_DEFER_REQ, 1);
+            st_set(sched, ST_DEFER_KIND, if a0 == 0 { 4 } else { 5 });
+            st_set(sched, ST_DEFER_CALLER, cur);
+            st_set(sched, ST_DEFER_A0, a1);
+            st_set(sched, ST_DEFER_A1, 0);
+            st_set(sched, task_word(cur, TASK_STATE), TASK_BLOCKED);
+            next_sp = schedule(sched, saved_sp);
+        }
+    } else if nr == SYS_SHM {
+        let r = kern_shm(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_INPUT {
+        let r = kern_input(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_PTY {
+        let r = kern_pty(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_SEEK {
+        let r = kern_seek(sched, a0, a1);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_RENAME {
+        let r = kern_rename(sched, a0, a1);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_SERVICE && a0 == 0 {
+        let r = kern_service_list(sched, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_SERVICE {
+        // Control ops are deferred to main (supervisor state +
+        // .svc file writes); root only.
+        if cur_uid(sched) != 0 {
+            write_u64_at(saved_sp + 112, ERR_PERM as u64);
+        } else if st_get(sched, ST_DEFER_REQ) != 0 {
+            write_u64_at(saved_sp + 112, ERR_EAGAIN as u64);
+        } else {
+            st_set(sched, ST_DEFER_REQ, 1);
+            st_set(sched, ST_DEFER_KIND, 6);
+            st_set(sched, ST_DEFER_CALLER, cur);
+            st_set(sched, ST_DEFER_A0, a0);
+            st_set(sched, ST_DEFER_A1, a1);
+            st_set(sched, task_word(cur, TASK_STATE), TASK_BLOCKED);
+            next_sp = schedule(sched, saved_sp);
+        }
+    } else if nr == SYS_STATS {
+        let r = kern_stats(sched, a0, a1);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_GPU {
+        let r = kern_gpu(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else {
+        write_u64_at(saved_sp + 112, ERR_ENOSYS as u64);
+    }
+    next_sp
+}
+

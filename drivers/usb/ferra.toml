@@ -1,0 +1,13 @@
+# FerOS package: USB xHCI host + HID driver (Group 4).
+# Directory package in the FerOS monorepo — see
+# docs/FEROS.md §17.1 and tools/packages.py. Dependencies
+# are semantic and checked by tools/edition.py; Ferra
+# freestanding cannot link package libraries yet.
+[package]
+name = "usb"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+kernel = { path = "../../kernel" }
+common = { path = "../common" }

@@ -1,0 +1,936 @@
+// ---- F5: VFS (path dispatch, file descriptors) ----
+
+// Are the `len` bytes at `a` and `b` equal?
+fn bytes_equal(a: usize, b: usize, len: usize) -> bool {
+    let mut i: usize = 0;
+    while i < len {
+        if read_u8_at(a + i) != read_u8_at(b + i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Length of mount `mount`'s path (NUL-terminated, at most 48).
+fn vfs_mount_path_len(vfs: usize, mount: usize) -> usize {
+    let m = vfs + (VFS_MOUNTS + mount * VFS_MOUNT_STRIDE) * 8 + VFS_MOUNT_PATH * 8;
+    let mut i: usize = 0;
+    while i < 48 {
+        if read_u8_at(m + i) == 0u8 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+// Register a mount: `kind` 0 = disk FerFS, 1 = ramdisk FerFS,
+// 2 = devfs; `fs_ptr` is the FS state page (0 for devfs).
+fn vfs_mount(vfs: usize, kind: usize, fs_ptr: usize, path: &str) -> bool {
+    let n = st_get(vfs, VFS_MOUNT_COUNT);
+    if n >= VFS_MAX_MOUNTS {
+        return false;
+    }
+    let base = VFS_MOUNTS + n * VFS_MOUNT_STRIDE;
+    st_set(vfs, base + VFS_MOUNT_KIND, kind);
+    st_set(vfs, base + VFS_MOUNT_FS, fs_ptr);
+    let m = vfs + base * 8;
+    let mut i: usize = 0;
+    while i < path.len() as usize {
+        write_u8_at(m + VFS_MOUNT_PATH * 8 + i, path[i] as u8);
+        i += 1;
+    }
+    st_set(vfs, VFS_MOUNT_COUNT, n + 1);
+    true
+}
+
+// Find the mount with the longest matching prefix for the kernel
+// path at `kpath` (`klen` bytes). Sets VFS_RES_MOUNT and the
+// relative path (VFS_RES_REL / VFS_RES_RELLEN: the part after the
+// mount prefix, without a leading '/'). The root mount "/" matches
+// everything, so this only fails when nothing is mounted at all.
+fn vfs_resolve(vfs: usize, kpath: usize, klen: usize) -> bool {
+    let mut best: usize = 999;
+    let mut best_len: usize = 0;
+    let mut i: usize = 0;
+    while i < st_get(vfs, VFS_MOUNT_COUNT) {
+        let m = vfs + (VFS_MOUNTS + i * VFS_MOUNT_STRIDE) * 8;
+        let mpath = m + VFS_MOUNT_PATH * 8;
+        let mlen = vfs_mount_path_len(vfs, i);
+        let mut ok = false;
+        if klen == mlen {
+            if bytes_equal(kpath, mpath, klen) {
+                ok = true;
+            }
+        } else if klen > mlen {
+            if bytes_equal(kpath, mpath, mlen) {
+                if mlen == 1 {
+                    ok = true;
+                } else if read_u8_at(kpath + mlen) == 47u8 {
+                    ok = true;
+                }
+            }
+        }
+        if ok && mlen > best_len {
+            best = i;
+            best_len = mlen;
+        }
+        i += 1;
+    }
+    if best == 999 {
+        st_set(vfs, VFS_ERR, ERR_NOENT as usize);
+        return false;
+    }
+    st_set(vfs, VFS_RES_MOUNT, best);
+    if klen == best_len {
+        st_set(vfs, VFS_RES_REL, kpath);
+        st_set(vfs, VFS_RES_RELLEN, 0);
+    } else if best_len == 1 {
+        st_set(vfs, VFS_RES_REL, kpath + 1);
+        st_set(vfs, VFS_RES_RELLEN, klen - 1);
+    } else {
+        st_set(vfs, VFS_RES_REL, kpath + best_len + 1);
+        st_set(vfs, VFS_RES_RELLEN, klen - best_len - 1);
+    }
+    st_set(vfs, VFS_ERR, 0);
+    true
+}
+
+// The next path component of `rel` at `pos`: skips '/' separators
+// and "." components; copies the component into VFS_COMP (length
+// in VFS_COMP_LEN) and returns the position after it. Returns
+// rel_len with COMP_LEN 0 when no component remains, and
+// rel_len+1 on error (a component over 48 bytes, or ".." —
+// neither is supported in F5).
+fn vfs_next_comp(vfs: usize, rel: usize, rel_len: usize, pos: usize) -> usize {
+    let mut p = pos;
+    loop {
+        while p < rel_len && read_u8_at(rel + p) == 47u8 {
+            p += 1;
+        }
+        if p >= rel_len {
+            st_set(vfs, VFS_COMP_LEN, 0);
+            return rel_len;
+        }
+        let start = p;
+        while p < rel_len && read_u8_at(rel + p) != 47u8 {
+            p += 1;
+        }
+        let clen = p - start;
+        if clen > FS_NAME_MAX {
+            return rel_len + 1;
+        }
+        if clen == 2 && read_u8_at(rel + start) == 46u8 && read_u8_at(rel + start + 1) == 46u8 {
+            return rel_len + 1;
+        }
+        if clen == 1 && read_u8_at(rel + start) == 46u8 {
+            continue;
+        }
+        let mut i: usize = 0;
+        while i < clen {
+            write_u8_at(vfs + VFS_COMP_OFF + i, read_u8_at(rel + start + i));
+            i += 1;
+        }
+        write_u8_at(vfs + VFS_COMP_OFF + clen, 0u8);
+        st_set(vfs, VFS_COMP_LEN, clen);
+        return p;
+    }
+}
+
+// Is inode `ino` of filesystem `fs` a directory?
+fn fs_is_dir(fs: usize, ino: usize) -> bool {
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, ino, ibp) {
+        return false;
+    }
+    read_u8_at(ibp + INO_TYPE) as usize == FS_TYPE_DIR
+}
+
+// Walk the relative path `rel` from the root inode of `fs`.
+// Returns the inode, or -1 (VFS_ERR set). Sets VFS_RES_ISDIR.
+fn vfs_walk(vfs: usize, fs: usize, rel: usize, rel_len: usize) -> i64 {
+    let mut cur: i64 = 0;
+    let mut pos: usize = 0;
+    loop {
+        let np = vfs_next_comp(vfs, rel, rel_len, pos);
+        if np == rel_len + 1 {
+            st_set(vfs, VFS_ERR, ERR_NOENT as usize);
+            return -1;
+        }
+        if np == rel_len && st_get(vfs, VFS_COMP_LEN) == 0 {
+            break;
+        }
+        if !fs_is_dir(fs, cur as usize) {
+            st_set(vfs, VFS_ERR, ERR_NOTDIR as usize);
+            return -1;
+        }
+        // Phase C: searching a directory needs its execute bit
+        // for the current caller (root bypasses in fs_perm_ok).
+        if !fs_perm_ok(
+            fs,
+            cur as usize,
+            st_get(vfs, VFS_CUR_UID),
+            st_get(vfs, VFS_CUR_GID),
+            1,
+        ) {
+            st_set(vfs, VFS_ERR, ERR_ACCES as usize);
+            return -1;
+        }
+        let comp = vfs + VFS_COMP_OFF;
+        let clen = st_get(vfs, VFS_COMP_LEN);
+        let child = fs_dir_lookup(fs, cur as usize, comp, clen);
+        if child < 0 {
+            st_set(vfs, VFS_ERR, ERR_NOENT as usize);
+            return -1;
+        }
+        cur = child;
+        pos = np;
+    }
+    if fs_is_dir(fs, cur as usize) {
+        st_set(vfs, VFS_RES_ISDIR, 1);
+    } else {
+        st_set(vfs, VFS_RES_ISDIR, 0);
+    }
+    st_set(vfs, VFS_ERR, 0);
+    cur
+}
+
+// Split `rel` into its parent prefix and its last component:
+// trailing slashes are stripped first. Returns the parent length
+// (the last component is in VFS_COMP, length in VFS_COMP_LEN),
+// or rel_len+1 on error (empty path, or a bad last component).
+fn vfs_split_last(vfs: usize, rel: usize, rel_len: usize) -> usize {
+    let mut rl = rel_len;
+    while rl > 0 && read_u8_at(rel + rl - 1) == 47u8 {
+        rl -= 1;
+    }
+    if rl == 0 {
+        return rel_len + 1;
+    }
+    let mut i = rl;
+    while i > 0 {
+        if read_u8_at(rel + i - 1) == 47u8 {
+            break;
+        }
+        i -= 1;
+    }
+    let last_len = rl - i;
+    if last_len == 0 || last_len > FS_NAME_MAX {
+        return rel_len + 1;
+    }
+    if last_len == 2 && read_u8_at(rel + i) == 46u8 && read_u8_at(rel + i + 1) == 46u8 {
+        return rel_len + 1;
+    }
+    if last_len == 1 && read_u8_at(rel + i) == 46u8 {
+        return rel_len + 1;
+    }
+    let mut j: usize = 0;
+    while j < last_len {
+        write_u8_at(vfs + VFS_COMP_OFF + j, read_u8_at(rel + i + j));
+        j += 1;
+    }
+    write_u8_at(vfs + VFS_COMP_OFF + last_len, 0u8);
+    st_set(vfs, VFS_COMP_LEN, last_len);
+    if i == 0 {
+        0
+    } else {
+        i - 1
+    }
+}
+
+// Allocate a file descriptor for (mount, handle, mode).
+// Returns the fd (>= 3), or -1 when the table is full.
+fn vfs_fd_alloc(vfs: usize, mount: usize, handle: usize, mode: usize) -> i64 {
+    let mut i: usize = 0;
+    while i < VFS_MAX_FDS {
+        let e = VFS_FDS + i * VFS_FD_STRIDE;
+        if st_get(vfs, e + VFS_FD_USED) == 0 {
+            st_set(vfs, e + VFS_FD_USED, 1);
+            st_set(vfs, e + VFS_FD_MOUNT, mount);
+            st_set(vfs, e + VFS_FD_HANDLE, handle);
+            st_set(vfs, e + VFS_FD_OFF, 0);
+            st_set(vfs, e + VFS_FD_MODE, mode);
+            st_set(vfs, e + VFS_FD_OWNER, st_get(vfs, VFS_CUR_PROC));
+            return (VFS_FD_BASE + i) as i64;
+        }
+        i += 1;
+    }
+    let neg: i64 = -1;
+    neg
+}
+
+fn vfs_open(vfs: usize, kpath: usize, klen: usize, flags: usize) -> i64 {
+    vfs_open_mode(vfs, kpath, klen, flags, 0)
+}
+
+// Open the file at the kernel path `kpath` (`klen` bytes);
+// `mode` is the creation mode when OPEN_CREAT creates the file
+// (0 = 0644). Phase C permission checks use the VFS_CUR_* caller:
+// parent directory write+execute to create, read/write bits for
+// the requested access. Returns an fd (>= 3), or a negative errno.
+fn vfs_open_mode(
+    vfs: usize,
+    kpath: usize,
+    klen: usize,
+    flags: usize,
+    mode: usize,
+) -> i64 {
+    st_set(vfs, VFS_ERR, 0);
+    if !vfs_resolve(vfs, kpath, klen) {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    let mount = st_get(vfs, VFS_RES_MOUNT);
+    let mkind = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_KIND);
+    let rel = st_get(vfs, VFS_RES_REL);
+    let rel_len = st_get(vfs, VFS_RES_RELLEN);
+    if mkind == 2 {
+        return vfs_dev_open(vfs, mount, rel, rel_len, flags);
+    }
+    if rel_len == 0 {
+        return ERR_ISDIR;
+    }
+    let fs = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_FS);
+    let parent_len = vfs_split_last(vfs, rel, rel_len);
+    if parent_len == rel_len + 1 {
+        return ERR_NOENT;
+    }
+    let parent_ino = vfs_walk(vfs, fs, rel, parent_len);
+    if parent_ino < 0 {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    if !fs_is_dir(fs, parent_ino as usize) {
+        return ERR_NOTDIR;
+    }
+    // vfs_walk reuses VFS_COMP for its own components, so the
+    // last component saved by vfs_split_last is gone: extract
+    // it again before using it.
+    let _pl = vfs_split_last(vfs, rel, rel_len);
+    let comp = vfs + VFS_COMP_OFF;
+    let clen = st_get(vfs, VFS_COMP_LEN);
+    let cuid = st_get(vfs, VFS_CUR_UID);
+    let cgid = st_get(vfs, VFS_CUR_GID);
+    let mut ino = fs_dir_lookup(fs, parent_ino as usize, comp, clen);
+    if ino < 0 {
+        if flags & OPEN_CREAT == 0 {
+            return ERR_NOENT;
+        }
+        if !fs_perm_ok(fs, parent_ino as usize, cuid, cgid, 3) {
+            return ERR_ACCES;
+        }
+        ino = fs_create(
+            fs,
+            parent_ino as usize,
+            comp,
+            clen,
+            FS_TYPE_FILE,
+            cuid,
+            cgid,
+            mode,
+        );
+        if ino < 0 {
+            return ERR_NOSPC;
+        }
+    } else {
+        if fs_is_dir(fs, ino as usize) {
+            return ERR_ISDIR;
+        }
+        let want: usize = if flags & 3 == 0 {
+            4
+        } else if flags & 3 == 1 {
+            2
+        } else {
+            6
+        };
+        if !fs_perm_ok(fs, ino as usize, cuid, cgid, want) {
+            return ERR_ACCES;
+        }
+        if flags & OPEN_TRUNC != 0 {
+            if !fs_perm_ok(fs, ino as usize, cuid, cgid, 2) {
+                return ERR_ACCES;
+            }
+            if !fs_truncate(fs, ino as usize) {
+                return ERR_EIO;
+            }
+        }
+    }
+    let fd = vfs_fd_alloc(vfs, mount, ino as usize, flags);
+    if fd < 0 {
+        return ERR_MFILE;
+    }
+    if flags & OPEN_APPEND != 0 {
+        // Service logs: start writing at the current end.
+        let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+        let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+        if fs_inode_read(fs, ino as usize, ibp) {
+            let e = VFS_FDS + (fd as usize - VFS_FD_BASE) * VFS_FD_STRIDE;
+            st_set(vfs, e + VFS_FD_OFF, read_u64_at(ibp + INO_SIZE) as usize);
+        }
+    }
+    fd
+}
+
+// Read from fd `fd` into `buf` (a validated user buffer).
+// Returns bytes read (0 at EOF), or a negative errno.
+fn vfs_read_fd(vfs: usize, fd: usize, buf: usize, len: usize) -> i64 {
+    if fd < VFS_FD_BASE || fd >= VFS_FD_BASE + VFS_MAX_FDS {
+        return ERR_BADF;
+    }
+    let i = fd - VFS_FD_BASE;
+    let e = VFS_FDS + i * VFS_FD_STRIDE;
+    if st_get(vfs, e + VFS_FD_USED) == 0 {
+        return ERR_BADF;
+    }
+    if st_get(vfs, VFS_CUR_PROC) != 0
+        && st_get(vfs, e + VFS_FD_OWNER) != st_get(vfs, VFS_CUR_PROC)
+    {
+        return ERR_BADF;
+    }
+    if st_get(vfs, e + VFS_FD_MODE) & 3 == 1 {
+        return ERR_BADF;
+    }
+    let mount = st_get(vfs, e + VFS_FD_MOUNT);
+    let mkind = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_KIND);
+    if mkind == 2 {
+        return vfs_dev_read(vfs, i, buf, len);
+    }
+    let fs = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_FS);
+    let ino = st_get(vfs, e + VFS_FD_HANDLE);
+    let off = st_get(vfs, e + VFS_FD_OFF);
+    let n = fs_read(fs, ino, off, buf, len);
+    if n < 0 {
+        return ERR_EIO;
+    }
+    st_set(vfs, e + VFS_FD_OFF, off + n as usize);
+    n
+}
+
+// Write to fd `fd` from `buf` (a validated user buffer).
+// Returns bytes written, or a negative errno.
+fn vfs_write_fd(vfs: usize, fd: usize, buf: usize, len: usize) -> i64 {
+    if fd < VFS_FD_BASE || fd >= VFS_FD_BASE + VFS_MAX_FDS {
+        return ERR_BADF;
+    }
+    let i = fd - VFS_FD_BASE;
+    let e = VFS_FDS + i * VFS_FD_STRIDE;
+    if st_get(vfs, e + VFS_FD_USED) == 0 {
+        return ERR_BADF;
+    }
+    if st_get(vfs, VFS_CUR_PROC) != 0
+        && st_get(vfs, e + VFS_FD_OWNER) != st_get(vfs, VFS_CUR_PROC)
+    {
+        return ERR_BADF;
+    }
+    if st_get(vfs, e + VFS_FD_MODE) & 3 == 0 {
+        return ERR_BADF;
+    }
+    let mount = st_get(vfs, e + VFS_FD_MOUNT);
+    let mkind = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_KIND);
+    if mkind == 2 {
+        return vfs_dev_write(vfs, i, buf, len);
+    }
+    let fs = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_FS);
+    let ino = st_get(vfs, e + VFS_FD_HANDLE);
+    let off = st_get(vfs, e + VFS_FD_OFF);
+    let n = fs_write(fs, ino, off, buf, len);
+    if n < 0 {
+        return ERR_NOSPC;
+    }
+    st_set(vfs, e + VFS_FD_OFF, off + n as usize);
+    n
+}
+
+// Group 2 (SFTP): set fd `fd` absolute offset. Returns the
+// new offset, or a negative errno. Offsets past EOF are
+// allowed (read returns 0; write extends via fs_write).
+fn vfs_seek_fd(vfs: usize, fd: usize, off: usize) -> i64 {
+    if fd < VFS_FD_BASE || fd >= VFS_FD_BASE + VFS_MAX_FDS {
+        return ERR_BADF;
+    }
+    let i = fd - VFS_FD_BASE;
+    let e = VFS_FDS + i * VFS_FD_STRIDE;
+    if st_get(vfs, e + VFS_FD_USED) == 0 {
+        return ERR_BADF;
+    }
+    if st_get(vfs, VFS_CUR_PROC) != 0
+        && st_get(vfs, e + VFS_FD_OWNER) != st_get(vfs, VFS_CUR_PROC)
+    {
+        return ERR_BADF;
+    }
+    st_set(vfs, e + VFS_FD_OFF, off);
+    off as i64
+}
+
+// Close fd `fd`. Returns 0, or a negative errno.
+fn vfs_close_fd(vfs: usize, fd: usize) -> i64 {
+    if fd < VFS_FD_BASE || fd >= VFS_FD_BASE + VFS_MAX_FDS {
+        return ERR_BADF;
+    }
+    let i = fd - VFS_FD_BASE;
+    let e = VFS_FDS + i * VFS_FD_STRIDE;
+    if st_get(vfs, e + VFS_FD_USED) == 0 {
+        return ERR_BADF;
+    }
+    if st_get(vfs, VFS_CUR_PROC) != 0
+        && st_get(vfs, e + VFS_FD_OWNER) != st_get(vfs, VFS_CUR_PROC)
+    {
+        return ERR_BADF;
+    }
+    st_set(vfs, e + VFS_FD_USED, 0);
+    0
+}
+
+// Phase C: close every fd owned by process `proc_id` (process
+// exit; otherwise a restarted daemon leaks the fd table).
+fn vfs_close_proc_fds(vfs: usize, proc_id: usize) {
+    let mut i: usize = 0;
+    while i < VFS_MAX_FDS {
+        let e = VFS_FDS + i * VFS_FD_STRIDE;
+        if st_get(vfs, e + VFS_FD_USED) != 0
+            && st_get(vfs, e + VFS_FD_OWNER) == proc_id
+        {
+            st_set(vfs, e + VFS_FD_USED, 0);
+        }
+        i += 1;
+    }
+}
+
+// Create the directory at the kernel path `kpath`.
+// Returns 0, or a negative errno.
+fn vfs_mkdir(vfs: usize, kpath: usize, klen: usize) -> i64 {
+    st_set(vfs, VFS_ERR, 0);
+    if !vfs_resolve(vfs, kpath, klen) {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    let mount = st_get(vfs, VFS_RES_MOUNT);
+    let mkind = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_KIND);
+    if mkind == 2 {
+        return ERR_EINVAL;
+    }
+    let rel = st_get(vfs, VFS_RES_REL);
+    let rel_len = st_get(vfs, VFS_RES_RELLEN);
+    if rel_len == 0 {
+        return ERR_EXIST;
+    }
+    let fs = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_FS);
+    let parent_len = vfs_split_last(vfs, rel, rel_len);
+    if parent_len == rel_len + 1 {
+        return ERR_NOENT;
+    }
+    let parent_ino = vfs_walk(vfs, fs, rel, parent_len);
+    if parent_ino < 0 {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    if !fs_is_dir(fs, parent_ino as usize) {
+        return ERR_NOTDIR;
+    }
+    // vfs_walk reuses VFS_COMP for its own components, so the
+    // last component saved by vfs_split_last is gone: extract
+    // it again before using it.
+    let _pl = vfs_split_last(vfs, rel, rel_len);
+    let comp = vfs + VFS_COMP_OFF;
+    let clen = st_get(vfs, VFS_COMP_LEN);
+    if fs_dir_lookup(fs, parent_ino as usize, comp, clen) >= 0 {
+        return ERR_EXIST;
+    }
+    if !fs_perm_ok(
+        fs,
+        parent_ino as usize,
+        st_get(vfs, VFS_CUR_UID),
+        st_get(vfs, VFS_CUR_GID),
+        3,
+    ) {
+        return ERR_ACCES;
+    }
+    if fs_create(
+        fs,
+        parent_ino as usize,
+        comp,
+        clen,
+        FS_TYPE_DIR,
+        st_get(vfs, VFS_CUR_UID),
+        st_get(vfs, VFS_CUR_GID),
+        0,
+    ) < 0
+    {
+        return ERR_NOSPC;
+    }
+    0
+}
+
+// List the directory at the kernel path `kpath` into `buf`:
+// one "name\n" line per entry. Returns bytes written, or a
+// negative errno.
+fn vfs_list(vfs: usize, kpath: usize, klen: usize, buf: usize, buf_len: usize) -> i64 {
+    st_set(vfs, VFS_ERR, 0);
+    if !vfs_resolve(vfs, kpath, klen) {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    let mount = st_get(vfs, VFS_RES_MOUNT);
+    let mkind = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_KIND);
+    let rel = st_get(vfs, VFS_RES_REL);
+    let rel_len = st_get(vfs, VFS_RES_RELLEN);
+    if mkind == 2 {
+        return vfs_dev_list(vfs, rel, rel_len, buf, buf_len);
+    }
+    let fs = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_FS);
+    let ino = vfs_walk(vfs, fs, rel, rel_len);
+    if ino < 0 {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    if !fs_is_dir(fs, ino as usize) {
+        return ERR_NOTDIR;
+    }
+    if !fs_perm_ok(
+        fs,
+        ino as usize,
+        st_get(vfs, VFS_CUR_UID),
+        st_get(vfs, VFS_CUR_GID),
+        5,
+    ) {
+        return ERR_ACCES;
+    }
+    let n = fs_dir_list(fs, ino as usize, buf, buf_len);
+    if n < 0 {
+        return ERR_EIO;
+    }
+    n
+}
+
+
+// Phase C: resolve a kernel path to (mount kind, fs, inode) for
+// the metadata operations below. Returns the inode, or a negative
+// errno; mount/fs are returned through the VFS_RES_* words
+// (VFS_RES_MOUNT) and a caller word buffer is overkill — callers
+// re-read the mount table. Sets VFS_RES_ISDIR like vfs_walk.
+fn vfs_resolve_inode(vfs: usize, kpath: usize, klen: usize) -> i64 {
+    if !vfs_resolve(vfs, kpath, klen) {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    let mount = st_get(vfs, VFS_RES_MOUNT);
+    let mkind = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_KIND);
+    if mkind == 2 {
+        return ERR_EINVAL;
+    }
+    let fs = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_FS);
+    let rel = st_get(vfs, VFS_RES_REL);
+    let rel_len = st_get(vfs, VFS_RES_RELLEN);
+    let ino = vfs_walk(vfs, fs, rel, rel_len);
+    if ino < 0 {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    ino
+}
+
+fn vfs_fs_of_mount(vfs: usize) -> usize {
+    let mount = st_get(vfs, VFS_RES_MOUNT);
+    st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_FS)
+}
+
+// Phase C: stat: write uid, gid, mode, size, type (1 file,
+// 2 dir) as five u64 words at `buf`. Search permission on the
+// path is required (vfs_walk), read permission is not (like
+// Unix stat).
+fn vfs_stat(vfs: usize, kpath: usize, klen: usize, buf: usize) -> i64 {
+    let ino = vfs_resolve_inode(vfs, kpath, klen);
+    if ino < 0 {
+        return ino;
+    }
+    let fs = vfs_fs_of_mount(vfs);
+    let meta = fs_inode_meta(fs, ino as usize);
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, ino as usize, ibp) {
+        return ERR_EIO;
+    }
+    write_u64_at(buf, (meta & 65535) as u64);
+    write_u64_at(buf + 8, ((meta >> 16) & 65535) as u64);
+    write_u64_at(buf + 16, ((meta >> 32) & 4095) as u64);
+    write_u64_at(buf + 24, read_u64_at(ibp + INO_SIZE));
+    write_u64_at(buf + 32, read_u8_at(ibp + INO_TYPE) as u64);
+    0
+}
+
+// Phase C: chmod (owner or root) / chown (root only). Exactly one
+// of mode/uid is applied per call: chmod passes uid = 65536,
+// chown passes mode = 65536.
+fn vfs_chmod_chown(
+    vfs: usize,
+    kpath: usize,
+    klen: usize,
+    mode: usize,
+    uid: usize,
+    gid: usize,
+) -> i64 {
+    let ino = vfs_resolve_inode(vfs, kpath, klen);
+    if ino < 0 {
+        return ino;
+    }
+    let fs = vfs_fs_of_mount(vfs);
+    let meta = fs_inode_meta(fs, ino as usize);
+    let owner = meta & 65535;
+    let group = (meta >> 16) & 65535;
+    let cur_mode = (meta >> 32) & 4095;
+    let cuid = st_get(vfs, VFS_CUR_UID);
+    if uid != 65536 {
+        if cuid != 0 {
+            return ERR_PERM;
+        }
+        if fs_set_meta(fs, ino as usize, uid, gid, cur_mode) {
+            return 0;
+        }
+        return ERR_EIO;
+    }
+    if cuid != 0 && cuid != owner {
+        return ERR_PERM;
+    }
+    if fs_set_meta(fs, ino as usize, owner, group, mode) {
+        return 0;
+    }
+    ERR_EIO
+}
+
+// Phase C: unlink a file (or an empty directory). Needs
+// write+execute on the parent directory; refuses while any fd
+// has the inode open (no link counts in FerFS, so an open-file
+// unlink would corrupt the fd's view). Frees the data blocks,
+// the indirect blocks, the inode and the directory entry.
+fn vfs_unlink(vfs: usize, kpath: usize, klen: usize) -> i64 {
+    if !vfs_resolve(vfs, kpath, klen) {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    let mount = st_get(vfs, VFS_RES_MOUNT);
+    let mkind = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_KIND);
+    if mkind == 2 {
+        return ERR_EINVAL;
+    }
+    let fs = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_FS);
+    let rel = st_get(vfs, VFS_RES_REL);
+    let rel_len = st_get(vfs, VFS_RES_RELLEN);
+    if rel_len == 0 {
+        return ERR_EINVAL;
+    }
+    let parent_len = vfs_split_last(vfs, rel, rel_len);
+    if parent_len == rel_len + 1 {
+        return ERR_NOENT;
+    }
+    let parent_ino = vfs_walk(vfs, fs, rel, parent_len);
+    if parent_ino < 0 {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    let _pl = vfs_split_last(vfs, rel, rel_len);
+    let comp = vfs + VFS_COMP_OFF;
+    let clen = st_get(vfs, VFS_COMP_LEN);
+    let ino = fs_dir_lookup(fs, parent_ino as usize, comp, clen);
+    if ino < 0 {
+        return ERR_NOENT;
+    }
+    if !fs_perm_ok(
+        fs,
+        parent_ino as usize,
+        st_get(vfs, VFS_CUR_UID),
+        st_get(vfs, VFS_CUR_GID),
+        3,
+    ) {
+        return ERR_ACCES;
+    }
+    // Group 1: sticky directory (/tmp 01777) — only the file
+    // owner, the directory owner, or root may delete an entry.
+    if !vfs_sticky_ok(vfs, fs, parent_ino as usize, ino as usize) {
+        return ERR_ACCES;
+    }
+    // Refuse while open.
+    let mut fi: usize = 0;
+    while fi < VFS_MAX_FDS {
+        let e = VFS_FDS + fi * VFS_FD_STRIDE;
+        if st_get(vfs, e + VFS_FD_USED) != 0
+            && st_get(vfs, e + VFS_FD_MOUNT) == mount
+            && st_get(vfs, e + VFS_FD_HANDLE) == ino as usize
+        {
+            return ERR_BUSY;
+        }
+        fi += 1;
+    }
+    let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
+    if !fs_inode_read(fs, ino as usize, ibp) {
+        return ERR_EIO;
+    }
+    let is_dir = read_u8_at(ibp + INO_TYPE) as usize == FS_TYPE_DIR;
+    if is_dir {
+        // Only an empty directory may be removed.
+        let mut lbuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+        let lbp: usize = unsafe { (&raw const lbuf[7]) as usize };
+        let n = fs_dir_list(fs, ino as usize, lbp, 64);
+        if n > 0 {
+            return ERR_BUSY;
+        }
+    }
+    // Free blocks (fs_truncate frees data + indirect), then the
+    // inode, then the directory entry.
+    if !fs_truncate(fs, ino as usize) {
+        return ERR_EIO;
+    }
+    let mut zbuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let zbp: usize = unsafe { (&raw const zbuf[7]) as usize };
+    if !fs_inode_write(fs, ino as usize, zbp) {
+        return ERR_EIO;
+    }
+    // Clear the dirent (inode field 0 = free slot).
+    let mut pbuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let pbp: usize = unsafe { (&raw const pbuf[7]) as usize };
+    if !fs_inode_read(fs, parent_ino as usize, pbp) {
+        return ERR_EIO;
+    }
+    let size = read_u64_at(pbp + INO_SIZE) as usize;
+    let sc = st_get(fs, FSK_SCRATCH_A);
+    let mut off: usize = 0;
+    while off < size {
+        let sec = fs_block_of_buf(fs, pbp, off / FS_SECTOR);
+        if sec == 0 {
+            return ERR_EIO;
+        }
+        if !fs_read_sector(fs, sec, sc) {
+            return ERR_EIO;
+        }
+        let mut e: usize = 0;
+        while e < FS_SECTOR / FS_DIRENT_SIZE {
+            let d = sc + e * FS_DIRENT_SIZE;
+            if read_u32_at(d + DE_INO) as usize == ino as usize
+                && name_matches(d + DE_NAME, comp, clen)
+            {
+                write_u32_at(d + DE_INO, 0u32);
+                if !fs_write_sector(fs, sec, sc) {
+                    return ERR_EIO;
+                }
+                return 0;
+            }
+            e += 1;
+        }
+        off += FS_SECTOR;
+    }
+    ERR_NOENT
+}
+
+
+// Group 1: sticky-bit deletion/rename rule. In a directory
+// with the sticky bit (01000, e.g. /tmp 01777) a non-root
+// caller may remove/rename only entries it owns (or when it
+// owns the directory itself).
+fn vfs_sticky_ok(vfs: usize, fs: usize, parent: usize, child: usize) -> bool {
+    let pmeta = fs_inode_meta(fs, parent);
+    let pmode = (pmeta >> 32) & 4095;
+    if pmode & 512 == 0 {
+        return true;
+    }
+    let uid = st_get(vfs, VFS_CUR_UID);
+    if uid == 0 || uid == (pmeta & 65535) {
+        return true;
+    }
+    let cmeta = fs_inode_meta(fs, child);
+    uid == (cmeta & 65535)
+}
+
+// Group 1: rename(old, new) within one mount. The target must
+// not exist (no atomic replace in v1); both parents need
+// write+execute; sticky rules apply on both sides; a
+// directory may not be moved into itself. Open files keep
+// working (the inode does not move, only its name).
+fn vfs_rename(vfs: usize, oldp: usize, oldlen: usize, newp: usize, newlen: usize) -> i64 {
+    // Resolve + walk the old path.
+    if !vfs_resolve(vfs, oldp, oldlen) {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    let mount = st_get(vfs, VFS_RES_MOUNT);
+    if st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_KIND) == 2 {
+        return ERR_EINVAL;
+    }
+    let fs = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_FS);
+    let orel = st_get(vfs, VFS_RES_REL);
+    let orellen = st_get(vfs, VFS_RES_RELLEN);
+    if orellen == 0 {
+        return ERR_EINVAL; // cannot rename a mount root
+    }
+    let oparent_len = vfs_split_last(vfs, orel, orellen);
+    if oparent_len == orellen + 1 {
+        return ERR_EINVAL;
+    }
+    // Save the old last component.
+    let mut obuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let obp: usize = unsafe { (&raw const obuf[7]) as usize };
+    let olen = st_get(vfs, VFS_COMP_LEN);
+    let mut i: usize = 0;
+    while i < olen {
+        write_u8_at(obp + i, read_u8_at(vfs + VFS_COMP_OFF + i));
+        i += 1;
+    }
+    let oparent = vfs_walk(vfs, fs, orel, oparent_len);
+    if oparent < 0 {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    let uid = st_get(vfs, VFS_CUR_UID);
+    let gid = st_get(vfs, VFS_CUR_GID);
+    if !fs_perm_ok(fs, oparent as usize, uid, gid, 3) {
+        return ERR_ACCES;
+    }
+    let child = fs_dir_lookup(fs, oparent as usize, obp, olen);
+    if child < 0 {
+        return ERR_NOENT;
+    }
+    if !vfs_sticky_ok(vfs, fs, oparent as usize, child as usize) {
+        return ERR_ACCES;
+    }
+    // Resolve + walk the new path's parent.
+    if !vfs_resolve(vfs, newp, newlen) {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    if st_get(vfs, VFS_RES_MOUNT) != mount {
+        return ERR_EINVAL; // cross-mount rename unsupported
+    }
+    let nrel = st_get(vfs, VFS_RES_REL);
+    let nrellen = st_get(vfs, VFS_RES_RELLEN);
+    if nrellen == 0 {
+        return ERR_EINVAL;
+    }
+    // Directory into itself: new rel must not start with
+    // old rel + '/'.
+    if fs_is_dir(fs, child as usize) && nrellen > orellen {
+        if bytes_equal(orel, nrel, orellen) && read_u8_at(nrel + orellen) == 47u8 {
+            return ERR_EINVAL;
+        }
+    }
+    let nparent_len = vfs_split_last(vfs, nrel, nrellen);
+    if nparent_len == nrellen + 1 {
+        return ERR_EINVAL;
+    }
+    let mut nbuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let nbp: usize = unsafe { (&raw const nbuf[7]) as usize };
+    let nlen = st_get(vfs, VFS_COMP_LEN);
+    i = 0;
+    while i < nlen {
+        write_u8_at(nbp + i, read_u8_at(vfs + VFS_COMP_OFF + i));
+        i += 1;
+    }
+    let nparent = vfs_walk(vfs, fs, nrel, nparent_len);
+    if nparent < 0 {
+        return st_get(vfs, VFS_ERR) as i64;
+    }
+    if !fs_perm_ok(fs, nparent as usize, uid, gid, 3) {
+        return ERR_ACCES;
+    }
+    if fs_dir_lookup(fs, nparent as usize, nbp, nlen) >= 0 {
+        return ERR_EXIST;
+    }
+    // Add the new name first, then remove the old one, so a
+    // failure never loses the file.
+    let kind = if fs_is_dir(fs, child as usize) { FS_TYPE_DIR } else { FS_TYPE_FILE };
+    if !fs_dir_add(fs, nparent as usize, nbp, nlen, child as usize, kind) {
+        return ERR_EIO;
+    }
+    if !fs_dir_remove(fs, oparent as usize, obp, olen) {
+        let _ = fs_dir_remove(fs, nparent as usize, nbp, nlen);
+        return ERR_EIO;
+    }
+    0
+}

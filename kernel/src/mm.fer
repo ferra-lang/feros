@@ -1,0 +1,1052 @@
+// ---- Physical page allocator (FEROS.md §4.1) ----
+// Bitmap: one bit per 4 KiB page over [0, mapped_top), where mapped_top
+// is the top of usable RAM capped at MAX_MAP (16 GiB since Phase A;
+// the F1 cap was 1 GiB). Bit set = free, clear = used. Allocation is
+// next-fit (a hint
+// remembers where the last allocation ended, so repeated small allocs
+// do not rescan the whole bitmap). free_pages() validates the whole
+// range first, so a double free is detected and rejected without
+// freeing anything; every rejection bumps double_free_errors.
+
+struct Pmm {
+    bitmap: Vec<u8>,
+    total_pages: usize,
+    free_count: usize,
+    mapped_top: usize,
+    hint: usize,
+    double_free_errors: usize,
+    ok: bool,
+    boot_slot: usize,
+}
+
+impl Pmm {
+    fn bit_is_free(&self, p: usize) -> bool {
+        let byte = self.bitmap[p >> 3];
+        byte & (1u8 << (p & 7)) != 0u8
+    }
+
+    fn set_bit(&mut self, p: usize) {
+        let byte = self.bitmap[p >> 3];
+        self.bitmap[p >> 3] = byte | (1u8 << (p & 7));
+    }
+
+    fn clear_bit(&mut self, p: usize) {
+        let byte = self.bitmap[p >> 3];
+        self.bitmap[p >> 3] = byte & !(1u8 << (p & 7));
+    }
+
+    // Mark [start, end) as used (free_count drops only for pages that
+    // were free). Used both at init (reserving low memory, the kernel
+    // image, the bump heap) and internally.
+    fn mark_used_range(&mut self, start: usize, end: usize) {
+        let mut p = start >> 12;
+        let mut last = (end + 4095) >> 12;
+        if last > self.total_pages {
+            last = self.total_pages;
+        }
+        while p < last {
+            if self.bit_is_free(p) {
+                self.clear_bit(p);
+                self.free_count -= 1;
+            }
+            p += 1;
+        }
+    }
+
+    // Mark [start, end) as free (free_count rises only for pages that
+    // were used). Used at init for the usable-RAM regions.
+    fn mark_free_range(&mut self, start: usize, end: usize) {
+        let mut p = (start + 4095) >> 12;
+        let mut last = end >> 12;
+        if last > self.total_pages {
+            last = self.total_pages;
+        }
+        while p < last {
+            if !self.bit_is_free(p) {
+                self.set_bit(p);
+                self.free_count += 1;
+            }
+            p += 1;
+        }
+    }
+
+    // Linear scan for a run of n free pages inside [from, to).
+    // Returns the run's first page, or total_pages when there is none.
+    fn find_run(&self, from: usize, to: usize, n: usize) -> usize {
+        let mut p = from;
+        let mut run_start = from;
+        let mut run_len: usize = 0;
+        while p < to {
+            if self.bit_is_free(p) {
+                if run_len == 0 {
+                    run_start = p;
+                }
+                run_len += 1;
+                if run_len == n {
+                    return run_start;
+                }
+            } else {
+                run_len = 0;
+            }
+            p += 1;
+        }
+        self.total_pages
+    }
+
+    fn alloc_pages(&mut self, n: usize) -> usize {
+        if n == 0 || n > self.free_count {
+            return 0;
+        }
+        // Next-fit: scan from the hint to the end, then wrap to the start.
+        let mut start = self.find_run(self.hint, self.total_pages, n);
+        if start == self.total_pages {
+            start = self.find_run(0, self.hint, n);
+        }
+        if start == self.total_pages {
+            return 0;
+        }
+        let mut p = start;
+        while p < start + n {
+            self.clear_bit(p);
+            p += 1;
+        }
+        self.free_count -= n;
+        // A handed-out frame must be identity-mapped in the
+        // kernel tables: stack guard pages are unmapped while
+        // in use, and a frame recycled before its guard mapping
+        // was restored would fault the kernel on first write.
+        let sched0 = sched_addr();
+        let kpml4 = if sched0 != 0 {
+            st_get(sched0, ST_PT_PML4)
+        } else {
+            0
+        };
+        if kpml4 != 0 && kpml4 & 4095 == 0 && kpml4 < 1073741824 {
+            let mut q = start;
+            while q < start + n {
+                let addr = q << 12;
+                if addr < 1073741824
+                    && pt_walk_pml4(kpml4, addr) & 1u64 == 0u64
+                {
+                    let _m = pt_map_in(
+                        kpml4, addr, addr, PTE_PRESENT_WRITE);
+                }
+                q += 1;
+            }
+        }
+        self.hint = start + n;
+        if self.hint >= self.total_pages {
+            self.hint = 0;
+        }
+        start << 12
+    }
+
+    fn free_pages(&mut self, addr: usize, n: usize) -> bool {
+        if n == 0 {
+            return false;
+        }
+        if addr & 4095 != 0 {
+            return false;
+        }
+        let start = addr >> 12;
+        if start + n > self.total_pages {
+            return false;
+        }
+        // Validate first: every page must currently be used. A page
+        // that is already free means a double free (or a wild pointer);
+        // reject the whole call and count it.
+        let mut p = start;
+        while p < start + n {
+            if self.bit_is_free(p) {
+                self.double_free_errors += 1;
+                return false;
+            }
+            p += 1;
+        }
+        p = start;
+        while p < start + n {
+            self.set_bit(p);
+            p += 1;
+        }
+        self.free_count += n;
+        true
+    }
+}
+
+// Phase A: count free pages at or above `addr` (the boot ram
+// report uses it for the above-1-GiB figure).
+impl Pmm {
+    fn count_free_from(&self, addr: usize) -> usize {
+        let mut n: usize = 0;
+        let mut p = addr >> 12;
+        while p < self.total_pages {
+            if self.bit_is_free(p) {
+                n += 1;
+            }
+            p += 1;
+        }
+        n
+    }
+}
+
+fn pmm_init() -> Pmm {
+    let mut pmm = Pmm {
+        bitmap: Vec::new(),
+        total_pages: 0,
+        free_count: 0,
+        mapped_top: 0,
+        hint: 0,
+        double_free_errors: 0,
+        ok: false,
+        boot_slot: 0,
+    };
+    let boot = parse_boot_mem();
+    pmm.boot_slot = boot.slot as usize;
+    if boot.ok {
+        // Top of usable RAM, capped at the F1 identity-map limit.
+        let mut ram_top: u64 = 0;
+        let mut i: usize = 0;
+        while i < boot.bases.len() as usize {
+            let end = boot.bases[i] + boot.lens[i];
+            if end > ram_top {
+                ram_top = end;
+            }
+            i += 1;
+        }
+        if ram_top != 0 {
+            let mut mapped_top = ram_top as usize;
+            if mapped_top > MAX_MAP {
+                mapped_top = MAX_MAP;
+            }
+            pmm.mapped_top = mapped_top;
+            pmm.total_pages = mapped_top >> 12;
+            // Bitmap: all pages start used (bit clear); usable regions free them.
+            // (Built in a local: pushing into the struct field directly
+            // miscompiles in Ferra 3.1.0, see parse_boot_mem.)
+            let bitmap_bytes = (pmm.total_pages + 7) >> 3;
+            let mut bitmap: Vec<u8> = Vec::new();
+            let mut b: usize = 0;
+            while b < bitmap_bytes {
+                bitmap.push(0u8);
+                b += 1;
+            }
+            pmm.bitmap = bitmap;
+            i = 0;
+            while i < boot.bases.len() as usize {
+                pmm.mark_free_range(
+                    boot.bases[i] as usize,
+                    (boot.bases[i] + boot.lens[i]) as usize,
+                );
+                i += 1;
+            }
+            // Reserve what the kernel already owns and must never hand out:
+            // low memory (BIOS data, VGA, the stub page tables at 0x10000) and
+            // the kernel image + stack + Ferra bump heap [0x100000, heap_end).
+            pmm.mark_used_range(0, LOWMEM_END);
+            pmm.mark_used_range(KERNEL_BASE, symbol_heap_end());
+            // F5: the user-program load region [USER_LOAD_BASE,
+            // USER_LOAD_BASE + USER_LOAD_SIZE). The ELF loader remaps
+            // those virtual addresses to fresh pages; a PMM allocation
+            // landing on the physical pages underneath would lose the
+            // kernel's identity mapping of a live page (a task stack,
+            // a driver buffer) the moment the loader remaps it.
+            pmm.mark_used_range(USER_LOAD_BASE, USER_LOAD_BASE + USER_LOAD_SIZE);
+            // F6: the argv page [USER_ARGV_ADDR, +4096). The exec
+            // service remaps that virtual address to a fresh page
+            // (same reason as the load region above).
+            pmm.mark_used_range(USER_ARGV_ADDR, USER_ARGV_ADDR + 4096);
+            // F8: the httpd shared region [USER_HTTPD_SHARED_ADDR,
+            // +8 pages). Main maps those virtual addresses to the
+            // same physical pages at httpd startup (same reason
+            // as the load region above).
+            pmm.mark_used_range(
+                USER_HTTPD_SHARED_ADDR,
+                USER_HTTPD_SHARED_ADDR + USER_HTTPD_SHARED_PAGES * 4096,
+            );
+            // Phase E: framebuffer + shm VA windows (same reason).
+            pmm.mark_used_range(
+                USER_FB_ADDR,
+                USER_FB2_ADDR + USER_FB_SIZE,
+            );
+            pmm.ok = true;
+        }
+    }
+    pmm
+}
+
+// ---- Page tables (FEROS.md §4.2) ----
+// x86-64 4-level paging. The stub's 2 MiB identity map is
+// replaced at boot by tables built here: the whole mapped range
+// [0, mapped_top) identity-mapped (4 KiB pages below 1 GiB,
+// 2 MiB large pages above it since Phase A — see pt_init), so
+// switching CR3 is safe while the
+// kernel runs. map/unmap allocate intermediate tables from the PMM on
+// demand and invalidate the TLB entry with invlpg (FEROS.md §4.2: a
+// stale TLB entry is a correctness bug). Unmap clears only the leaf
+// PTE; intermediate table pages stay allocated (F1 simplification).
+
+struct PageTables {
+    pml4: usize,
+}
+
+fn pt_init(pmm: &mut Pmm, mapped_top: usize) -> PageTables {
+    // Phase A hybrid identity map (was: 4 KiB pages for the
+    // first 1 GiB only, because MAX_MAP capped RAM there):
+    //   [0, 1 GiB)          4 KiB pages, exactly as F1 built
+    //                       them — every region that is ever
+    //                       remapped, guard-paged, or made
+    //                       user-accessible lives here (user
+    //                       load region, argv page, httpd
+    //                       shared region, task stacks).
+    //   [1 GiB, mapped_top) 2 MiB large pages (present +
+    //                       writable + PS), one PD per GiB.
+    //                       Nothing above 1 GiB is ever
+    //                       remapped or user-mapped, so 4 KiB
+    //                       granularity there would only cost
+    //                       512 PT pages per GiB. pt_walk and
+    //                       page_is_user already handle the
+    //                       large-page PDE; pt_leaf_slot
+    //                       returns 0 for it, so pt_unmap
+    //                       refuses large pages.
+    // Table pages are allocated from the PMM while the boot
+    // stub's 1 GiB map is still active, so every table page
+    // must land below 1 GiB; allocation is next-fit from low
+    // memory and needs at most ~530 pages (512 PTs + one PD
+    // per GiB + PML4/PDPT at the 16 GiB cap), but the bound
+    // is checked, not assumed: a table page at or above
+    // 1 GiB fails pt_init instead of faulting on the write.
+    let gib: usize = 1073741824;
+    // Reset the next-fit hint: the F1 alloc-all test leaves it
+    // near the top of RAM, and table pages must come from low
+    // memory (see above). The hint is only a scan cache, so
+    // resetting it is always safe.
+    pmm.hint = 0;
+    let pml4 = pmm.alloc_pages(1);
+    let pdpt = pmm.alloc_pages(1);
+    if pml4 == 0 || pdpt == 0 || pml4 >= gib || pdpt >= gib {
+        return PageTables { pml4: 0 };
+    }
+    zero_page(pml4);
+    zero_page(pdpt);
+    write_u64_at(pml4, (pdpt | PTE_PRESENT_WRITE) as u64);
+    let mut ngib = (mapped_top + gib - 1) >> 30;
+    if ngib == 0 {
+        ngib = 1;
+    }
+    let mut g: usize = 0;
+    while g < ngib {
+        let pd = pmm.alloc_pages(1);
+        if pd == 0 || pd >= gib {
+            return PageTables { pml4: 0 };
+        }
+        zero_page(pd);
+        write_u64_at(pdpt + g * 8, (pd | PTE_PRESENT_WRITE) as u64);
+        if g == 0 {
+            // 4 KiB pages for the first GiB (or up to
+            // mapped_top when RAM is smaller): one PT page
+            // per 2 MiB, rounded up so the tail of a partial
+            // 2 MiB block is mapped too.
+            let mut top0 = mapped_top;
+            if top0 > gib {
+                top0 = gib;
+            }
+            let npts = (top0 + 2097151) >> 21;
+            let mut i: usize = 0;
+            while i < npts {
+                let tab = pmm.alloc_pages(1);
+                if tab == 0 || tab >= gib {
+                    return PageTables { pml4: 0 };
+                }
+                zero_page(tab);
+                write_u64_at(pd + i * 8, (tab | PTE_PRESENT_WRITE) as u64);
+                let mut j: usize = 0;
+                while j < 512 {
+                    let phys = i * 2097152 + j * 4096;
+                    write_u64_at(tab + j * 8, (phys | PTE_PRESENT_WRITE) as u64);
+                    j += 1;
+                }
+                i += 1;
+            }
+        } else {
+            // 2 MiB large pages for this GiB, up to mapped_top
+            // (the last entry may cover past the RAM top into
+            // the PCI hole / nothing; the PMM never allocates
+            // non-usable pages, so it is never touched).
+            let mut i: usize = 0;
+            while i < 512 {
+                let phys = g * gib + i * 2097152;
+                if phys < mapped_top {
+                    // present + writable + page-size (0x83)
+                    write_u64_at(pd + i * 8, (phys | 131) as u64);
+                }
+                i += 1;
+            }
+        }
+        g += 1;
+    }
+    PageTables { pml4: pml4 }
+}
+
+fn pt_switch(pt: &PageTables) {
+    // Loading CR3 flushes the TLB (non-global entries), so no separate
+    // invalidation is needed for the switch itself.
+    // SAFETY: ring-0 control-register access; value is a kernel page-table/fault address.
+    unsafe {
+        asm!("mov cr3, {0}", in("rax") pt.pml4);
+    }
+}
+
+// Walk the tables for virt; return the leaf PTE value, or 0 when any
+// level is missing. A 2 MiB large page returns its PDE (Phase A
+// builds those above 1 GiB).
+fn pt_walk(pt: &PageTables, virt: usize) -> u64 {
+    if pt.pml4 == 0 {
+        return 0u64;
+    }
+    let pml4e = read_u64_at(pt.pml4 + ((virt >> 39) & 511) * 8);
+    if pml4e & 1u64 == 0u64 {
+        return 0u64;
+    }
+    let pdpt = (pml4e as usize) & PAGE_MASK;
+    let pdpte = read_u64_at(pdpt + ((virt >> 30) & 511) * 8);
+    if pdpte & 1u64 == 0u64 {
+        return 0u64;
+    }
+    let pd = (pdpte as usize) & PAGE_MASK;
+    let pde = read_u64_at(pd + ((virt >> 21) & 511) * 8);
+    if pde & 1u64 == 0u64 {
+        return 0u64;
+    }
+    if pde & 128u64 != 0u64 {
+        return pde;
+    }
+    let tab = (pde as usize) & PAGE_MASK;
+    read_u64_at(tab + ((virt >> 12) & 511) * 8)
+}
+
+// Address of the leaf PTE slot for virt, or 0 when a level is missing.
+fn pt_leaf_slot(pt: &PageTables, virt: usize) -> usize {
+    if pt.pml4 == 0 {
+        return 0;
+    }
+    let pml4e = read_u64_at(pt.pml4 + ((virt >> 39) & 511) * 8);
+    if pml4e & 1u64 == 0u64 {
+        return 0;
+    }
+    let pdpt = (pml4e as usize) & PAGE_MASK;
+    let pdpte = read_u64_at(pdpt + ((virt >> 30) & 511) * 8);
+    if pdpte & 1u64 == 0u64 {
+        return 0;
+    }
+    let pd = (pdpte as usize) & PAGE_MASK;
+    let pde = read_u64_at(pd + ((virt >> 21) & 511) * 8);
+    if pde & 1u64 == 0u64 {
+        return 0;
+    }
+    if pde & 128u64 != 0u64 {
+        return 0;
+    }
+    let tab = (pde as usize) & PAGE_MASK;
+    tab + ((virt >> 12) & 511) * 8
+}
+
+fn pt_invlpg(virt: usize) {
+    // SAFETY: ring-0 invlpg of a kernel-chosen virtual address after a page-table edit.
+    unsafe {
+        asm!("invlpg [{0}]", in("rax") virt);
+    }
+}
+
+fn pt_map(pt: &PageTables, pmm: &mut Pmm, virt: usize, phys: usize, flags: usize) -> bool {
+    if pt.pml4 == 0 {
+        return false;
+    }
+    if virt & 4095 != 0 || phys & 4095 != 0 {
+        return false;
+    }
+    // Walk three levels, allocating a missing intermediate table from
+    // the PMM (zeroed, present + writable).
+    let mut tab = pt.pml4;
+    let mut level: usize = 0;
+    while level < 3 {
+        let shift = 39usize - level * 9;
+        let idx = (virt >> shift) & 511;
+        let slot = tab + idx * 8;
+        let mut e = read_u64_at(slot);
+        if e & 1u64 == 0u64 {
+            let fresh = pmm.alloc_pages(1);
+            if fresh == 0 {
+                return false;
+            }
+            zero_page(fresh);
+            write_u64_at(slot, (fresh | PTE_PRESENT_WRITE | (flags & PTE_USER)) as u64);
+            e = (fresh | PTE_PRESENT_WRITE | (flags & PTE_USER)) as u64;
+        } else if flags & PTE_USER != 0 && e & (PTE_USER as u64) == 0u64 {
+            // F3: a user mapping needs the user bit set at every
+            // level — the CPU ANDs the U bit across the walk, so a
+            // user leaf under a supervisor intermediate still
+            // faults. Set it on the existing intermediate too.
+            write_u64_at(slot, e | (PTE_USER as u64));
+            e = e | (PTE_USER as u64);
+        }
+        tab = (e as usize) & PAGE_MASK;
+        level += 1;
+    }
+    write_u64_at(tab + ((virt >> 12) & 511) * 8, ((phys & PAGE_MASK) | flags | 1) as u64);
+    pt_invlpg(virt);
+    true
+}
+
+fn pt_unmap(pt: &PageTables, virt: usize) -> bool {
+    let slot = pt_leaf_slot(pt, virt);
+    if slot == 0 {
+        return false;
+    }
+    if read_u64_at(slot) & 1u64 == 0u64 {
+        return false;
+    }
+    write_u64_at(slot, 0u64);
+    pt_invlpg(virt);
+    true
+}
+
+// F3: make the page containing `addr` executable from ring 3:
+// set the user bit at every level of the walk (see pt_map) and
+// on the leaf, and clear the leaf's write bit (code is read-only
+// from user space). Returns false when any level is missing.
+fn pt_set_user_code(pt: &PageTables, addr: usize) -> bool {
+    if pt.pml4 == 0 {
+        return false;
+    }
+    let virt = addr & PAGE_MASK;
+    let mut tab = pt.pml4;
+    let mut level: usize = 0;
+    while level < 3 {
+        let shift = 39usize - level * 9;
+        let slot = tab + ((virt >> shift) & 511) * 8;
+        let e = read_u64_at(slot);
+        if e & 1u64 == 0u64 {
+            return false;
+        }
+        if e & (PTE_USER as u64) == 0u64 {
+            write_u64_at(slot, e | (PTE_USER as u64));
+        }
+        tab = (e as usize) & PAGE_MASK;
+        level += 1;
+    }
+    let leaf = tab + ((virt >> 12) & 511) * 8;
+    let pte = read_u64_at(leaf);
+    if pte & 1u64 == 0u64 {
+        return false;
+    }
+    // Present + user, write bit cleared.
+    write_u64_at(leaf, (pte & 18446744073709551613u64) | (PTE_USER as u64));
+    pt_invlpg(virt);
+    true
+}
+
+
+// ---- Phase C: per-process page tables ----
+// An ELF-loaded process gets a cloned address space: a fresh
+// PML4/PDPT/PD copying the kernel's entries (so the identity map,
+// kernel, drivers and heap are present supervisor-only exactly as
+// in the kernel tables), with private copies of the two PT pages
+// covering the user region [USER_LOAD_BASE, USER_HTTPD_SHARED
+// region end): PD index 16 (load region, cleared) and 17 (argv
+// page cleared, httpd shared pages kept — they are genuinely
+// shared). Other PT pages are shared with the kernel tables until
+// a private mapping is needed there (the user stack), at which
+// point pt_ensure_private copies that PT too. Every page the
+// clone owns (tables, image, argv) is recorded in the process's
+// load list (32 pages: word 0 = count, then phys page addresses;
+// Phase D widened it for 16 MiB crypto heaps)
+// so reaping frees exactly what was allocated.
+
+fn loadlist_add(list: usize, phys: usize) -> bool {
+    let n = st_get(list, 0);
+    if n >= 16372 {
+        return false;
+    }
+    st_set(list, n + 1, phys);
+    st_set(list, 0, n + 1);
+    true
+}
+
+fn pt_copy_page(dst: usize, src: usize) {
+    let mut i: usize = 0;
+    while i < 512 {
+        write_u64_at(dst + i * 8, read_u64_at(src + i * 8));
+        i += 1;
+    }
+}
+
+// Clone the kernel tables for a new process. Returns the new
+// PML4 phys address, or 0. Allocated pages go on `list`.
+fn pt_clone(pmm: &mut Pmm, kernel_pml4: usize, list: usize) -> usize {
+    let pml4 = pmm.alloc_pages(1);
+    let pdpt = pmm.alloc_pages(1);
+    let pd = pmm.alloc_pages(1);
+    if pml4 == 0 || pdpt == 0 || pd == 0 {
+        return 0;
+    }
+    if !loadlist_add(list, pml4) || !loadlist_add(list, pdpt) || !loadlist_add(list, pd) {
+        return 0;
+    }
+    pt_copy_page(pml4, kernel_pml4);
+    let kpdpt = (read_u64_at(kernel_pml4) as usize) & PAGE_MASK;
+    pt_copy_page(pdpt, kpdpt);
+    let kpd = (read_u64_at(kpdpt) as usize) & PAGE_MASK;
+    pt_copy_page(pd, kpd);
+    write_u64_at(pml4, (pdpt | PTE_PRESENT_WRITE | PTE_USER) as u64);
+    write_u64_at(pdpt, (pd | PTE_PRESENT_WRITE | PTE_USER) as u64);
+    // Private PTs for PD 16..47 (load region + heaps), PD 48
+    // (argv + httpd shared) and PD 49..60 (Phase E framebuffer
+    // window 0x6200000 + shm arena + second-display FB window
+    // 0x8600000..0x8a00000).
+    let mut idx: usize = 16;
+    while idx <= 67 {
+        let kpte = read_u64_at(kpd + idx * 8);
+        let tab = pmm.alloc_pages(1);
+        if tab == 0 || !loadlist_add(list, tab) {
+            return 0;
+        }
+        if kpte & 1u64 != 0u64 && kpte & 128u64 == 0u64 {
+            pt_copy_page(tab, (kpte as usize) & PAGE_MASK);
+        } else {
+            zero_page(tab);
+        }
+        if idx != 48 {
+            zero_page(tab);
+        } else {
+            // PD 48 covers the argv page (entry 0, private per
+            // process: cleared), the httpd shared pages
+            // (entries 1..8, kept) and the allocatable gap
+            // above them up to the framebuffer window. The gap
+            // entries keep their kernel identity mappings
+            // (supervisor-only): the PMM hands out pages there
+            // once the next-fit hint passes 96 MiB, and kernel
+            // stacks/state landing in the gap must stay mapped
+            // in every clone or the first interrupt on a clone
+            // CR3 faults on its own stack (Group 3 root cause:
+            // intermittent exec crash/triple fault).
+            write_u64_at(tab, 0u64);
+        }
+        write_u64_at(pd + idx * 8, (tab | PTE_PRESENT_WRITE | PTE_USER) as u64);
+        idx += 1;
+    }
+    pml4
+}
+
+// Walk `pml4` for `virt`: leaf PTE value, or 0. (pt_walk for a
+// raw PML4 instead of the kernel PageTables struct.)
+fn pt_walk_pml4(pml4: usize, virt: usize) -> u64 {
+    if pml4 == 0 {
+        return 0u64;
+    }
+    let pml4e = read_u64_at(pml4 + ((virt >> 39) & 511) * 8);
+    if pml4e & 1u64 == 0u64 {
+        return 0u64;
+    }
+    let pdpt = (pml4e as usize) & PAGE_MASK;
+    let pdpte = read_u64_at(pdpt + ((virt >> 30) & 511) * 8);
+    if pdpte & 1u64 == 0u64 {
+        return 0u64;
+    }
+    let pd = (pdpte as usize) & PAGE_MASK;
+    let pde = read_u64_at(pd + ((virt >> 21) & 511) * 8);
+    if pde & 1u64 == 0u64 {
+        return 0u64;
+    }
+    if pde & 128u64 != 0u64 {
+        return pde;
+    }
+    let tab = (pde as usize) & PAGE_MASK;
+    read_u64_at(tab + ((virt >> 12) & 511) * 8)
+}
+
+// Translate a user VA in `pml4` to its physical address, requiring
+// a present user leaf. Returns 0 when unmapped or supervisor-only.
+// Main uses this to read a caller's argv/path while running on the
+// kernel tables (the caller's VA means something else there).
+fn va_to_phys_user(pml4: usize, virt: usize) -> usize {
+    let pte = pt_walk_pml4(pml4, virt);
+    if pte & 1u64 == 0u64 || pte & 4u64 == 0u64 {
+        return 0;
+    }
+    if pte & 128u64 != 0u64 {
+        return (((pte as usize) >> 21) * 2097152) + (virt & 2097151);
+    }
+    return ((pte as usize) & PAGE_MASK) + (virt & 4095);
+}
+
+// Address of the leaf PTE slot for `virt` in `pml4`, or 0.
+fn pt_leaf_slot_pml4(pml4: usize, virt: usize) -> usize {
+    if pml4 == 0 {
+        return 0;
+    }
+    let pml4e = read_u64_at(pml4 + ((virt >> 39) & 511) * 8);
+    if pml4e & 1u64 == 0u64 {
+        return 0;
+    }
+    let pdpt = (pml4e as usize) & PAGE_MASK;
+    let pdpte = read_u64_at(pdpt + ((virt >> 30) & 511) * 8);
+    if pdpte & 1u64 == 0u64 {
+        return 0;
+    }
+    let pd = (pdpte as usize) & PAGE_MASK;
+    let pde = read_u64_at(pd + ((virt >> 21) & 511) * 8);
+    if pde & 1u64 == 0u64 || pde & 128u64 != 0u64 {
+        return 0;
+    }
+    let tab = (pde as usize) & PAGE_MASK;
+    tab + ((virt >> 12) & 511) * 8
+}
+
+// Map virt->phys in a cloned table set. Intermediate tables must
+// already exist (the identity map provides them below 1 GiB; the
+// user region is private-copied by pt_clone / pt_ensure_private).
+// Sets the user bit at every level when flags asks for it.
+fn pt_map_in(pml4: usize, virt: usize, phys: usize, flags: usize) -> bool {
+    if pml4 == 0 || virt & 4095 != 0 || phys & 4095 != 0 {
+        return false;
+    }
+    let mut tab = pml4;
+    let mut level: usize = 0;
+    while level < 3 {
+        let shift = 39usize - level * 9;
+        let slot = tab + ((virt >> shift) & 511) * 8;
+        let e = read_u64_at(slot);
+        if e & 1u64 == 0u64 || (level == 2 && e & 128u64 != 0u64) {
+            return false;
+        }
+        if flags & PTE_USER != 0 && e & (PTE_USER as u64) == 0u64 {
+            write_u64_at(slot, e | (PTE_USER as u64));
+        }
+        tab = (e as usize) & PAGE_MASK;
+        level += 1;
+    }
+    write_u64_at(
+        tab + ((virt >> 12) & 511) * 8,
+        ((phys & PAGE_MASK) | flags | 1) as u64,
+    );
+    pt_invlpg(virt);
+    true
+}
+
+fn pt_unmap_in(pml4: usize, virt: usize) -> bool {
+    let slot = pt_leaf_slot_pml4(pml4, virt);
+    if slot == 0 || read_u64_at(slot) & 1u64 == 0u64 {
+        return false;
+    }
+    write_u64_at(slot, 0u64);
+    pt_invlpg(virt);
+    true
+}
+
+// pt_set_user_code for a cloned table set (spawn entries).
+fn pt_set_user_code_in(pml4: usize, addr: usize) -> bool {
+    let virt = addr & PAGE_MASK;
+    let mut tab = pml4;
+    let mut level: usize = 0;
+    while level < 3 {
+        let shift = 39usize - level * 9;
+        let slot = tab + ((virt >> shift) & 511) * 8;
+        let e = read_u64_at(slot);
+        if e & 1u64 == 0u64 {
+            return false;
+        }
+        if e & (PTE_USER as u64) == 0u64 {
+            write_u64_at(slot, e | (PTE_USER as u64));
+        }
+        tab = (e as usize) & PAGE_MASK;
+        level += 1;
+    }
+    let leaf = tab + ((virt >> 12) & 511) * 8;
+    let pte = read_u64_at(leaf);
+    if pte & 1u64 == 0u64 {
+        return false;
+    }
+    write_u64_at(leaf, (pte & 18446744073709551613u64) | (PTE_USER as u64));
+    pt_invlpg(virt);
+    true
+}
+
+// Make the PT covering `virt` private to this process (copy it
+// from the shared kernel PT) when it is not already, recording
+// the copy on the process load list. Used for user stacks, whose
+// identity VA sits wherever the PMM put them: without this, the
+// user bit would be set in the shared PT and every process could
+// read every other process's stack.
+fn pt_ensure_private(
+    sched: usize,
+    pmm: &mut Pmm,
+    list: usize,
+    pml4: usize,
+    virt: usize,
+) -> bool {
+    let kernel_pml4 = st_get(sched, ST_PT_PML4);
+    if pml4 == 0 || pml4 == kernel_pml4 {
+        return true;
+    }
+    if virt >= 1073741824 {
+        return false;
+    }
+    let pd_idx = (virt >> 21) & 511;
+    let pdpt = (read_u64_at(pml4) as usize) & PAGE_MASK;
+    let pd = (read_u64_at(pdpt) as usize) & PAGE_MASK;
+    let kpdpt = (read_u64_at(kernel_pml4) as usize) & PAGE_MASK;
+    let kpd = (read_u64_at(kpdpt) as usize) & PAGE_MASK;
+    let mine = read_u64_at(pd + pd_idx * 8);
+    let theirs = read_u64_at(kpd + pd_idx * 8);
+    if mine & 1u64 != 0u64
+        && (mine as usize) & PAGE_MASK != (theirs as usize) & PAGE_MASK
+    {
+        return true; // already private
+    }
+    if theirs & 1u64 == 0u64 || theirs & 128u64 != 0u64 {
+        return false;
+    }
+    let tab = pmm.alloc_pages(1);
+    if tab == 0 {
+        return false;
+    }
+    pt_copy_page(tab, (theirs as usize) & PAGE_MASK);
+    if list != 0 && !loadlist_add(list, tab) {
+        return false;
+    }
+    write_u64_at(pd + pd_idx * 8, (tab | PTE_PRESENT_WRITE | PTE_USER) as u64);
+    true
+}
+
+// F3: fold one function address into a [lo, hi] range (used by
+// main to find the address range spanned by the user code).
+fn fold_addr(lo: &mut usize, hi: &mut usize, a: usize) {
+    if a < *lo {
+        *lo = a;
+    }
+    if a > *hi {
+        *hi = a;
+    }
+}
+
+// ---- Kernel heap (FEROS.md §4.3) ----
+// Slab allocator over the page allocator, reusing the Ferra RAM
+// optimisation shape (fixed-size blocks packed several per page).
+// Size classes are powers of two, 8..1024 bytes (shifts 3..10); larger
+// requests are backed directly by whole pages from the PMM. Free is
+// sized (kfree(ptr, size)), like a kernel allocator: no header is
+// stored in the block, so the caller must free with the size it
+// allocated with.
+//
+// Slab page layout (4 KiB):
+//   [0]    class shift (u8, 3..10)   [1]  reserved
+//   [2..4] total blocks (u16)        [4..6] free blocks (u16)
+//   [6..8] reserved                  [8..16] reserved
+//   [16..]  allocation bitmap (1 bit per block, 1 = allocated)
+//   [blocks_start..] blocks; a free block's first 8 bytes hold the
+//   next pointer of the class free list (intrusive list).
+// The bitmap is the source of truth for double-free detection: freeing
+// a block whose bit is already clear is a double free, rejected and
+// counted. A slab page whose blocks are all free is returned to the
+// PMM (its blocks are unlinked from the free list first).
+//
+// Class geometry is a pure function of the shift (computed, not
+// stored). The only per-class mutable state is the free-list head and
+// the page count, kept in two Vec<usize> (Vec of a user struct is not
+// supported by Ferra 3.1.0 codegen, so there is no SlabClass struct).
+
+struct Heap {
+    free_heads: Vec<usize>,
+    class_pages: Vec<usize>,
+    pages: usize,
+    allocs: usize,
+    frees: usize,
+    double_free_errors: usize,
+}
+
+// Bitmap bytes for a slab page of this shift, from the optimistic
+// block count (4096 - 16 header bytes, all blocks free).
+fn slab_bitmap_bytes(shift: usize) -> usize {
+    let total0: usize = (4096usize - 16usize) >> shift;
+    (total0 + 7usize) >> 3
+}
+
+// Offset of the first block within a slab page: header (16) + bitmap,
+// aligned up to 8.
+fn slab_blocks_start(shift: usize) -> usize {
+    (16usize + slab_bitmap_bytes(shift) + 7usize) & 18446744073709551608usize
+}
+
+// Blocks per slab page of this shift.
+fn slab_total_blocks(shift: usize) -> usize {
+    (4096usize - slab_blocks_start(shift)) >> shift
+}
+
+// Smallest class shift whose block size covers `size` (size <= 1024).
+fn heap_shift_for(size: usize) -> usize {
+    let mut shift: usize = 3;
+    while shift <= 10 {
+        if (1usize << shift) >= size {
+            return shift;
+        }
+        shift += 1;
+    }
+    10
+}
+
+fn heap_init() -> Heap {
+    // (Built in locals: pushing into the struct field directly
+    // miscompiles in Ferra 3.1.0, see parse_boot_mem.)
+    let mut free_heads: Vec<usize> = Vec::new();
+    let mut class_pages: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < 8 {
+        free_heads.push(0);
+        class_pages.push(0);
+        i += 1;
+    }
+    Heap {
+        free_heads: free_heads,
+        class_pages: class_pages,
+        pages: 0,
+        allocs: 0,
+        frees: 0,
+        double_free_errors: 0,
+    }
+}
+
+fn heap_alloc(heap: &mut Heap, pmm: &mut Pmm, size: usize) -> usize {
+    if size == 0 {
+        return 0;
+    }
+    if size > HEAP_MAX_SLAB {
+        let pages = (size + 4095) >> 12;
+        let a = pmm.alloc_pages(pages);
+        if a != 0 {
+            heap.pages += pages;
+            heap.allocs += 1;
+        }
+        return a;
+    }
+    let shift = heap_shift_for(size);
+    let ci = shift - 3;
+    let size_class = 1usize << shift;
+    let blocks_start = slab_blocks_start(shift);
+    let total_blocks = slab_total_blocks(shift);
+    let mut free_head = heap.free_heads[ci];
+    if free_head == 0 {
+        // Fresh slab page: header + bitmap, then carve every block
+        // onto the free list.
+        let page = pmm.alloc_pages(1);
+        if page == 0 {
+            return 0;
+        }
+        zero_page(page);
+        write_u8_at(page, shift as u8);
+        write_u16_at(page + 2, total_blocks as u16);
+        write_u16_at(page + 4, total_blocks as u16);
+        let mut b: usize = 0;
+        while b < total_blocks {
+            let block = page + blocks_start + b * size_class;
+            let mut next: usize = 0;
+            if b + 1 < total_blocks {
+                next = block + size_class;
+            }
+            write_usize_at(block, next);
+            b += 1;
+        }
+        free_head = page + blocks_start;
+        heap.class_pages[ci] += 1;
+        heap.pages += 1;
+    }
+    let block = free_head;
+    let next = read_usize_at(block);
+    heap.free_heads[ci] = next;
+    // Mark the block allocated in the page bitmap.
+    let page = block & PAGE_MASK;
+    let block_idx = (block - page - blocks_start) >> shift;
+    let byte_idx = block_idx >> 3;
+    let bit = 1u8 << (block_idx & 7);
+    let cur = read_u8_at(page + 16 + byte_idx);
+    write_u8_at(page + 16 + byte_idx, cur | bit);
+    let free_left = read_u16_at(page + 4) - 1u16;
+    write_u16_at(page + 4, free_left);
+    heap.allocs += 1;
+    block
+}
+
+fn heap_free(heap: &mut Heap, pmm: &mut Pmm, ptr: usize, size: usize) -> bool {
+    if ptr == 0 || size == 0 {
+        return false;
+    }
+    if size > HEAP_MAX_SLAB {
+        let pages = (size + 4095) >> 12;
+        let ok = pmm.free_pages(ptr, pages);
+        if ok {
+            heap.pages -= pages;
+            heap.frees += 1;
+        }
+        return ok;
+    }
+    let shift = heap_shift_for(size);
+    let ci = shift - 3;
+    let size_class = 1usize << shift;
+    let blocks_start = slab_blocks_start(shift);
+    let total_blocks = slab_total_blocks(shift);
+    let page = ptr & PAGE_MASK;
+    // The block must belong to a slab page of this class, be aligned
+    // to the class size, and lie inside the page's block area.
+    if read_u8_at(page) as usize != shift {
+        return false;
+    }
+    let off = ptr - page - blocks_start;
+    if off & (size_class - 1) != 0 {
+        return false;
+    }
+    let block_idx = off >> shift;
+    if block_idx >= total_blocks {
+        return false;
+    }
+    // Bitmap bit clear means the block is already free: double free.
+    let byte_idx = block_idx >> 3;
+    let bit = 1u8 << (block_idx & 7);
+    let cur = read_u8_at(page + 16 + byte_idx);
+    if cur & bit == 0u8 {
+        heap.double_free_errors += 1;
+        return false;
+    }
+    write_u8_at(page + 16 + byte_idx, cur & !bit);
+    let free_now = read_u16_at(page + 4) + 1u16;
+    write_u16_at(page + 4, free_now);
+    write_usize_at(ptr, heap.free_heads[ci]);
+    heap.free_heads[ci] = ptr;
+    heap.frees += 1;
+    let mut freed_ok = true;
+    if free_now as usize == total_blocks {
+        // Every block free: unlink this page's blocks from the free
+        // list, then return the page to the PMM.
+        let mut prev: usize = 0;
+        let mut cur_ptr = heap.free_heads[ci];
+        while cur_ptr != 0 {
+            let next = read_usize_at(cur_ptr);
+            if (cur_ptr & PAGE_MASK) == page {
+                if prev == 0 {
+                    heap.free_heads[ci] = next;
+                } else {
+                    write_usize_at(prev, next);
+                }
+            } else {
+                prev = cur_ptr;
+            }
+            cur_ptr = next;
+        }
+        if pmm.free_pages(page, 1) {
+            heap.class_pages[ci] -= 1;
+            heap.pages -= 1;
+        } else {
+            freed_ok = false;
+        }
+    }
+    freed_ok
+}
+

@@ -27,6 +27,7 @@ SECTIONS {
 
   .text : {
     *(.text.boot)
+    __text_start = .;
     *(.text)
     *(.text.*)
   } :text
@@ -38,6 +39,7 @@ SECTIONS {
   .rodata : {
     *(.rodata)
     *(.rodata.*)
+    __rodata_end = .;
   } :text
 
   .data : {

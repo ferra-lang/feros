@@ -9,7 +9,7 @@
 # and restores the (possibly different) task's context before iretq.
 #
 # Stub layout (the contract the Ferra side relies on, see
-# kernel/main.fer isr_stub_addr):
+# kernel/src/state.fer isr_stub_addr):
 #   * One stub per vector, in vector order: 0..47, then 128, then 129.
 #   * Each stub is exactly 16 bytes apart from the next (`.align 16`
 #     before each stub; every stub body is <= 12 bytes), so
@@ -31,7 +31,7 @@
 #     176 bytes). That is the order the CPU itself pushes the
 #     interrupt frame (SS first, RIP last, so RIP is lowest), and
 #     iretq pops it back in reverse. A fresh task's stack is
-#     fabricated in exactly this layout (kernel/main.fer
+#     fabricated in exactly this layout (kernel/src/tasks.fer
 #     sched_spawn), so the restore path (pop 15 GPRs, skip
 #     vec+err, iretq) starts a new task the same way it resumes a
 #     preempted one.
@@ -107,7 +107,7 @@ isr_\vec:
     ISR_ERR 30
     ISR_NOERR 31
 
-# PIC IRQs, remapped to vectors 32-47 (kernel/main.fer pic_remap).
+# PIC IRQs, remapped to vectors 32-47 (drivers/timer/src/pic.fer pic_remap).
 # No error code is ever pushed for a hardware interrupt.
     ISR_NOERR 32
     ISR_NOERR 33
@@ -126,14 +126,19 @@ isr_\vec:
     ISR_NOERR 46
     ISR_NOERR 47
 
-# Syscall vector (kernel/main.fer sys_call: `int 128`, 0x80).
+# Syscall vector (kernel/src/selftest-progs.fer sys_call: `int 128`, 0x80).
 # DPL 3 gate (set by idt_init in main.fer), so ring-3 code can
 # invoke it; the CPU switches to the TSS rsp0 kernel stack on
 # entry. No error code.
     ISR_NOERR 128
 
-# Yield vector (kernel/main.fer task_yield: `int 129`). No error code.
+# Yield vector (kernel/src/tasks.fer task_yield: `int 129`). No error code.
     ISR_NOERR 129
+
+# Group 3 SMP: LAPIC IPI wake vector (240, stub index 50) and
+# LAPIC spurious vector (255, stub index 51). No error code.
+    ISR_NOERR 240
+    ISR_NOERR 255
 
 # --- Common entry: save all GPRs, call the Ferra handler, restore. ---
 # On entry the stack is [vec][err][RIP][CS][RFLAGS][RSP][SS]
@@ -144,7 +149,7 @@ isr_\vec:
 # is the saved stack pointer handed to the handler (and stored as
 # the outgoing task's SP by the scheduler).
 #
-# The handler (kernel/main.fer irq_handler) follows the System V
+# The handler (kernel/src/irq.fer irq_handler) follows the System V
 # ABI: args in %rdi (vec), %rsi (err), %rdx (saved_sp), %rcx
 # (sched state address); return value in %rax (the stack pointer
 # of the task to resume — the same value when no switch happens).

@@ -1,0 +1,54 @@
+// ---- F2: IDT, timer (PIT), scheduler (FEROS.md M3) ----
+// The scheduler state is a flat block of usize words in one PMM
+// page (see the layout constants below), accessed by word index
+// with plain address arithmetic (st_get/st_set). It is NOT a
+// struct behind a raw pointer: Ferra 3.1.0's type checker rejects
+// `&mut *p` (and `&raw` of a field) when the pointee is a struct,
+// because structs are never Copy (see F2.md) — so the state is
+// words, not fields. The same flat pattern is what the interrupt
+// handler (irq_handler, called from kernel/isr.s) and the tasks
+// use; there is no shared borrow anywhere, only word reads/writes
+// through the state page address.
+//
+// Address-space decision (FEROS.md §5.1, F2 task brief): F2 tasks
+// are kernel threads sharing the ONE kernel address space (the F1
+// identity map). There is no CR3 switch in F2 — no task has its
+// own page table yet, and switching CR3 would buy nothing while
+// every task runs in ring 0 on the same mappings. Separate
+// address spaces (and the CR3 switch) come with user processes
+// in F5. The context switch therefore saves/restores only the
+// general-purpose registers and the stack pointer, plus the
+// interrupt frame the CPU pushes (SS/RSP/RFLAGS/CS/RIP).
+//
+// Timer decision (FEROS.md §5.3, §15): the PIT (channel 0, mode 3
+// square wave, divisor 11932 -> 1193182/11932 = 99.998 Hz), not
+// the LAPIC timer. The PIT needs no APIC enablement or MSR work
+// and is present on every QEMU machine; the LAPIC timer is
+// deferred (it needs APIC-base setup and calibration, and buys
+// nothing at 100 Hz). The 8259 PIC is remapped so IRQ0 lands on
+// vector 32 (away from the CPU exceptions at 0-31).
+
+const TIMER_VECTOR: usize = 32;
+const YIELD_VECTOR: usize = 129;
+const SYSCALL_VECTOR: usize = 128; // int 0x80: the F3 syscall entry (FEROS.md M4)
+const TIMER_DIVISOR: u16 = 11932; // PIT: 1193182 / 11932 = 99.998 Hz
+const PIC1_CMD: u16 = 32; // 0x20
+const PIC1_DATA: u16 = 33; // 0x21
+const PIC2_CMD: u16 = 160; // 0xA0
+const PIC2_DATA: u16 = 161; // 0xA1
+const PIT_CMD: u16 = 67; // 0x43
+const PIT_CH0: u16 = 64; // 0x40
+const MAX_TASKS: usize = 16; // task 0 is main; tasks 1..16 are spawned (F6: +4 for the shell + children)
+const TASK_STACK_PAGES: usize = 3; // 2 usable pages + 1 guard page
+const TASK_STACK_SIZE: usize = 12288; // 3 * 4096
+const TASK_KSTACK_PAGES: usize = 8; // Phase C: 8 pages (deep VFS call chains)
+const TASK_KSTACK_SIZE: usize = 32768; // 8 * 4096: 28 KiB usable + 1 guard page
+const TASK_FRAME_BYTES: usize = 176; // 22 words: 15 GPRs + vec + err + RIP + CS + RFLAGS + RSP + SS
+
+// Task states (one word per task in the state page).
+const TASK_READY: usize = 0;
+const TASK_SLEEPING: usize = 1;
+const TASK_FINISHED: usize = 2;
+const TASK_BLOCKED: usize = 3; // F3: waiting for a deferred syscall (spawn) to complete
+const TASK_STOPPED: usize = 4; // Group 1: stopped by SIGTSTP/SIGSTOP (job control)
+

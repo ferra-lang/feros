@@ -1,0 +1,1865 @@
+// ---- Kernel entry ----
+
+fn main() {
+    serial_write("Hello, FerOS\r\n");
+    serial_write("edition: ");
+    serial_write(EDITION_NAME);
+    serial_write("\r\n");
+    if boot_is_uefi() {
+        serial_write("boot: UEFI loader\r\n");
+        let mut gop: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+        // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+        let gp: usize = unsafe { (&raw const gop[7]) as usize };
+        if boot_gop_info(gp) {
+            serial_write("gop fb=0x");
+            serial_write_hex(read_u64_at(gp));
+            serial_write(" ");
+            serial_write_dec(read_u64_at(gp + 16));
+            serial_write("x");
+            serial_write_dec(read_u64_at(gp + 24));
+            serial_write(" pitch=");
+            serial_write_dec(read_u64_at(gp + 8));
+            serial_write(" fmt=");
+            serial_write_dec(read_u64_at(gp + 40));
+            serial_write("\r\n");
+        } else {
+            serial_write("gop: no framebuffer tag\r\n");
+        }
+    }
+    vga_write("Hello, FerOS");
+    // Group 3: signed-kernel verification before anything else.
+    if secureboot_verify() < 0 {
+        test_exit(false);
+    }
+    serial_write("FerOS F1: memory self-test\r\n");
+
+    let mut t = TestRun {
+        passed: 0,
+        failed: 0,
+    };
+
+    // ---- Physical page allocator ----
+    let mut pmm = pmm_init();
+    t.check("pmm_init_ok", pmm.ok);
+    serial_write("pmm mapped_top=0x");
+    serial_write_hex(pmm.mapped_top as u64);
+    serial_write(" total_pages=");
+    serial_write_dec(pmm.total_pages as u64);
+    serial_write(" free_pages=");
+    serial_write_dec(pmm.free_count as u64);
+    serial_write("\r\n");
+    // Phase A ram report (tests/qemu/phasea.sh ram parses this).
+    serial_write("ram mapped_top_mib=");
+    serial_write_dec((pmm.mapped_top >> 20) as u64);
+    serial_write(" total_pages=");
+    serial_write_dec(pmm.total_pages as u64);
+    serial_write(" free_pages=");
+    serial_write_dec(pmm.free_count as u64);
+    serial_write(" above1g_free=");
+    serial_write_dec(pmm.count_free_from(1073741824) as u64);
+    serial_write("\r\n");
+
+    // T1: single page alloc/free with a pattern round-trip.
+    let free0 = pmm.free_count;
+    let a1 = pmm.alloc_pages(1);
+    let mut ok1 = a1 != 0;
+    if ok1 {
+        write_u64_at(a1, 123456789u64);
+        write_u64_at(a1 + 4088, 987654321u64);
+        ok1 = read_u64_at(a1) == 123456789u64
+            && read_u64_at(a1 + 4088) == 987654321u64;
+        ok1 = ok1 && pmm.free_pages(a1, 1);
+    }
+    t.check("pmm_alloc_free_1_page", ok1 && pmm.free_count == free0);
+
+    // T2: contiguous 16-page allocation.
+    let a2 = pmm.alloc_pages(16);
+    let mut ok2 = a2 != 0;
+    if ok2 {
+        write_u64_at(a2, 111u64);
+        write_u64_at(a2 + 61440, 222u64);
+        ok2 = read_u64_at(a2) == 111u64 && read_u64_at(a2 + 61440) == 222u64;
+        ok2 = ok2 && pmm.free_pages(a2, 16);
+    }
+    t.check("pmm_alloc_free_16_pages", ok2 && pmm.free_count == free0);
+
+    // T3: allocate everything, then free everything; the free count
+    // must come back exactly.
+    let mut chunks512: Vec<usize> = Vec::new();
+    let mut singles: Vec<usize> = Vec::new();
+    let mut got: usize = 0;
+    loop {
+        let a = pmm.alloc_pages(512);
+        if a == 0 {
+            break;
+        }
+        chunks512.push(a);
+        got += 512;
+    }
+    loop {
+        let a = pmm.alloc_pages(1);
+        if a == 0 {
+            break;
+        }
+        singles.push(a);
+        got += 1;
+    }
+    let mut ok3 = got == free0 && pmm.free_count == 0 && pmm.alloc_pages(1) == 0;
+    let mut i: usize = 0;
+    while i < chunks512.len() as usize {
+        ok3 = ok3 && pmm.free_pages(chunks512[i], 512);
+        i += 1;
+    }
+    i = 0;
+    while i < singles.len() as usize {
+        ok3 = ok3 && pmm.free_pages(singles[i], 1);
+        i += 1;
+    }
+    t.check("pmm_alloc_all_then_free", ok3 && pmm.free_count == free0);
+
+    // T4: double free is detected and the page stays usable.
+    let a4 = pmm.alloc_pages(1);
+    let mut ok4 = a4 != 0;
+    if ok4 {
+        let f1 = pmm.free_pages(a4, 1);
+        let f2 = pmm.free_pages(a4, 1);
+        ok4 = f1 && !f2 && pmm.free_count == free0;
+        let a4b = pmm.alloc_pages(1);
+        ok4 = ok4 && a4b != 0 && pmm.free_pages(a4b, 1);
+    }
+    t.check("pmm_double_free_detected", ok4 && pmm.free_count == free0);
+
+    // T5: bad arguments are rejected, not acted on.
+    let mapped_top = pmm.mapped_top;
+    let e1 = pmm.alloc_pages(0) == 0;
+    let e2 = !pmm.free_pages(12345, 1);
+    let e3 = !pmm.free_pages(KERNEL_BASE, 0);
+    let e4 = !pmm.free_pages(mapped_top, 1);
+    let e5 = !pmm.free_pages(mapped_top - 4096, 2);
+    let ok5 = e1 && e2 && e3 && e4 && e5;
+    t.check("pmm_bad_args_rejected", ok5 && pmm.free_count == free0);
+
+    // ---- Page tables ----
+    let pt = pt_init(&mut pmm, mapped_top);
+    t.check("pt_init_ok", pt.pml4 != 0);
+    pt_switch(&pt);
+    // If the new tables were wrong, execution would not reach here:
+    // serial output after the switch proves the kernel still runs on
+    // the 4 KiB tables. Check the mappings explicitly too.
+    let mut ok6 = pt_walk(&pt, KERNEL_BASE) != 0u64
+        && pt_walk(&pt, VGA_BASE) != 0u64
+        && (pt_walk(&pt, KERNEL_BASE) & 3u64) == 3u64;
+    // Phase A: when RAM extends above 1 GiB, prove a page up
+    // there is both allocatable and usable through the new
+    // tables: reserve the first free page at/above 1 GiB,
+    // write/read a pattern through its identity address
+    // (a 2 MiB large page), then free it. Net free_count is
+    // unchanged, so the later exact-count tests still hold.
+    if ok6 && mapped_top > 1073741824 {
+        let mut p: usize = 262144; // page index of 1 GiB
+        let mut found: usize = 0;
+        while p < pmm.total_pages {
+            if pmm.bit_is_free(p) {
+                found = p << 12;
+                break;
+            }
+            p += 1;
+        }
+        if found == 0 {
+            ok6 = false;
+        } else {
+            pmm.mark_used_range(found, found + 4096);
+            write_u64_at(found, 4242424242u64);
+            write_u64_at(found + 4088, 1717171717u64);
+            ok6 = read_u64_at(found) == 4242424242u64
+                && read_u64_at(found + 4088) == 1717171717u64
+                && (pt_walk(&pt, found) & 131u64) == 131u64;
+            ok6 = ok6 && pmm.free_pages(found, 1);
+            serial_write("ram above1g_test_page=0x");
+            serial_write_hex(found as u64);
+            serial_write("\r\n");
+        }
+    }
+    t.check("pt_switch_4k_tables", ok6);
+
+    // T7: map a fresh page outside the identity map, use it, unmap it.
+    let free_pt = pmm.free_count;
+    let scratch = pmm.alloc_pages(1);
+    let mut ok7 = scratch != 0;
+    if ok7 {
+        ok7 = pt_map(&pt, &mut pmm, TEST_MAP_ADDR, scratch, PTE_PRESENT_WRITE);
+    }
+    if ok7 {
+        write_u64_at(TEST_MAP_ADDR, 1234567890123456789u64);
+        let pte = pt_walk(&pt, TEST_MAP_ADDR);
+        ok7 = read_u64_at(TEST_MAP_ADDR) == 1234567890123456789u64
+            && (pte & 1u64) != 0u64
+            && ((pte as usize) & PAGE_MASK) == scratch;
+    }
+    if ok7 {
+        ok7 = pt_unmap(&pt, TEST_MAP_ADDR) && pt_walk(&pt, TEST_MAP_ADDR) == 0u64;
+    }
+    if scratch != 0 {
+        ok7 = ok7 && pmm.free_pages(scratch, 1);
+    }
+    // pt_map allocated 2 intermediate tables (a PD under PDPT[16]
+    // and a PT under PD[0]) for the 16 GiB address; they stay allocated.
+    t.check("pt_map_unmap", ok7 && pmm.free_count == free_pt - 2);
+
+    // ---- Kernel heap ----
+    let mut heap = heap_init();
+    let heap_pages0 = heap.pages;
+    let free_heap0 = pmm.free_count;
+
+    // T8: one block per size class, plus a sub-size request (13 -> 16).
+    let mut blocks: Vec<usize> = Vec::new();
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut ok8 = true;
+    let mut s: usize = 8;
+    while s <= 1024 {
+        let b = heap_alloc(&mut heap, &mut pmm, s);
+        if b == 0 {
+            ok8 = false;
+        } else {
+            write_u64_at(b, (s as u64) + 1000u64);
+            if read_u64_at(b) != (s as u64) + 1000u64 {
+                ok8 = false;
+            }
+            blocks.push(b);
+            sizes.push(s);
+        }
+        s *= 2;
+    }
+    let b13 = heap_alloc(&mut heap, &mut pmm, 13);
+    if b13 == 0 {
+        ok8 = false;
+    } else {
+        write_u64_at(b13, 1313u64);
+        if read_u64_at(b13) != 1313u64 {
+            ok8 = false;
+        }
+    }
+    if b13 != 0 {
+        ok8 = ok8 && heap_free(&mut heap, &mut pmm, b13, 13);
+    }
+    i = blocks.len() as usize;
+    while i > 0 {
+        i -= 1;
+        ok8 = ok8 && heap_free(&mut heap, &mut pmm, blocks[i], sizes[i]);
+    }
+    // Every slab page was reclaimed: heap holds no pages again.
+    t.check(
+        "heap_all_size_classes",
+        ok8 && heap.pages == heap_pages0 && pmm.free_count == free_heap0,
+    );
+
+    // T9: large allocations are page-backed and return their pages.
+    let big1 = heap_alloc(&mut heap, &mut pmm, 8192);
+    let big2 = heap_alloc(&mut heap, &mut pmm, 70000);
+    let mut ok9 = big1 != 0 && big2 != 0;
+    if ok9 {
+        write_u64_at(big1, 777u64);
+        write_u64_at(big1 + 8192 - 8, 778u64);
+        write_u64_at(big2, 888u64);
+        write_u64_at(big2 + 70000 - 8, 889u64);
+        ok9 = read_u64_at(big1) == 777u64
+            && read_u64_at(big1 + 8192 - 8) == 778u64
+            && read_u64_at(big2) == 888u64
+            && read_u64_at(big2 + 70000 - 8) == 889u64;
+    }
+    if big1 != 0 {
+        ok9 = ok9 && heap_free(&mut heap, &mut pmm, big1, 8192);
+    }
+    if big2 != 0 {
+        ok9 = ok9 && heap_free(&mut heap, &mut pmm, big2, 70000);
+    }
+    t.check(
+        "heap_large_alloc_free",
+        ok9 && heap.pages == heap_pages0 && pmm.free_count == free_heap0,
+    );
+
+    // T10: 1000 alloc/free cycles, mixed sizes — no growth afterwards.
+    let allocs0 = heap.allocs;
+    let frees0 = heap.frees;
+    let mut ok10 = true;
+    let mut cycle = 0;
+    while cycle < 1000 {
+        let mut k = 0;
+        while k < 5 {
+            let mut sz: usize = 8;
+            if k == 1 {
+                sz = 64;
+            }
+            if k == 2 {
+                sz = 256;
+            }
+            if k == 3 {
+                sz = 1024;
+            }
+            if k == 4 {
+                sz = 5000;
+            }
+            let b = heap_alloc(&mut heap, &mut pmm, sz);
+            if b == 0 {
+                ok10 = false;
+            } else {
+                write_u8_at(b, 85u8);
+                if read_u8_at(b) != 85u8 {
+                    ok10 = false;
+                }
+                if !heap_free(&mut heap, &mut pmm, b, sz) {
+                    ok10 = false;
+                }
+            }
+            k += 1;
+        }
+        cycle += 1;
+    }
+    t.check(
+        "heap_1000_cycles_no_growth",
+        ok10
+            && heap.pages == heap_pages0
+            && pmm.free_count == free_heap0
+            && heap.allocs - allocs0 == 5000
+            && heap.frees - frees0 == 5000,
+    );
+
+    // T11: heap double free is detected and the block stays usable.
+    let hb = heap_alloc(&mut heap, &mut pmm, 64);
+    let mut ok11 = hb != 0;
+    if ok11 {
+        let df_before = heap.double_free_errors;
+        let hf1 = heap_free(&mut heap, &mut pmm, hb, 64);
+        let hf2 = heap_free(&mut heap, &mut pmm, hb, 64);
+        ok11 = hf1 && !hf2 && heap.double_free_errors == df_before + 1;
+        let hb2 = heap_alloc(&mut heap, &mut pmm, 64);
+        ok11 = ok11 && hb2 != 0 && heap_free(&mut heap, &mut pmm, hb2, 64);
+    }
+    t.check(
+        "heap_double_free_detected",
+        ok11 && heap.pages == heap_pages0 && pmm.free_count == free_heap0,
+    );
+
+    // T12: out-of-memory and zero-size allocations return null.
+    // (Phase A: the request is 16 GiB = MAX_MAP, more than the
+    // free pages at any supported RAM size; the old 1 GiB
+    // request would succeed on a >1 GiB machine.)
+    let oom = heap_alloc(&mut heap, &mut pmm, 17179869184);
+    let z = heap_alloc(&mut heap, &mut pmm, 0);
+    t.check("heap_oom_returns_null", oom == 0 && z == 0);
+
+    // ---- Summary ----
+    serial_write("F1 self-test: ");
+    serial_write_dec(t.passed as u64);
+    serial_write("/");
+    serial_write_dec((t.passed + t.failed) as u64);
+    serial_write(" passed\r\n");
+    serial_write("pmm free_pages=");
+    serial_write_dec(pmm.free_count as u64);
+    serial_write(" heap_pages=");
+    serial_write_dec(heap.pages as u64);
+    serial_write(" heap_double_free_errors=");
+    serial_write_dec(heap.double_free_errors as u64);
+    serial_write("\r\n");
+    let all_pass = t.failed == 0 && t.passed > 0;
+    if all_pass {
+        vga_write_at("F1 PASS", 1);
+    } else {
+        vga_write_at("F1 FAIL", 1);
+        test_exit(false);
+    }
+
+    // ---- F2: IDT, timer, scheduler ----
+    serial_write("FerOS F2: scheduler self-test\r\n");
+    let mut t2 = TestRun {
+        passed: 0,
+        failed: 0,
+    };
+
+    // Scheduler state: two PMM pages, zeroed, flat word block
+    // (Group 1 stats/PTY arrays live in the second page).
+    let sched = pmm.alloc_pages(2);
+    let mut f2_ok = sched != 0;
+    if f2_ok {
+        zero_page(sched);
+        zero_page(sched + 4096);
+        sched_init_state(sched);
+        publish_sched_addr(sched);
+    }
+
+    // IDT + PIC + PIT, then spawn the three test tasks.
+    let idt = idt_init(&mut pmm, &mut heap);
+    t2.check(
+        "idt_init_ok",
+        f2_ok && idt != 0 && idt_entry_ok(idt, TIMER_VECTOR, isr_stub_addr(TIMER_VECTOR)),
+    );
+    pic_remap();
+    timer_init();
+    let task_a_id = sched_spawn(sched, &mut pmm, &pt, task_a_addr());
+    let task_b_id = sched_spawn(sched, &mut pmm, &pt, task_b_addr());
+    let task_c_id = sched_spawn(sched, &mut pmm, &pt, task_c_addr());
+    t2.check(
+        "sched_spawn_3_tasks",
+        task_a_id == 1 && task_b_id == 2 && task_c_id == 3 && st_get(sched, ST_COUNT) == 4,
+    );
+
+    // Enable interrupts: from here the timer drives the scheduler.
+    enable_interrupts();
+
+    // Wait for the three tasks to finish. The idle loop halts until
+    // the next timer tick; each tick runs the scheduler, which may
+    // switch to a task and back to main.
+    loop {
+        let mut done = true;
+        let mut i: usize = 1;
+        while i < 4 {
+            if st_get(sched, task_word(i, TASK_STATE)) != TASK_FINISHED {
+                done = false;
+            }
+            i += 1;
+        }
+        if done {
+            break;
+        }
+        halt_once();
+    }
+    // The timer keeps ticking while the checks below run, so the
+    // checks use thresholds where a tick could land mid-check
+    // (switches, log length), and exact values only for counters
+    // the finished tasks no longer touch (prints, yields, sleep).
+
+    // T17: the schedule log interleaves the three tasks (not
+    // sequential runs): the first 24 decisions contain all three
+    // task ids and change task at least 15 times.
+    let log_len = st_get(sched, ST_LOG_LEN);
+    let mut check_len: usize = 24;
+    if log_len < 24 {
+        check_len = log_len;
+    }
+    let mut seen_a = false;
+    let mut seen_b = false;
+    let mut seen_c = false;
+    let mut transitions: usize = 0;
+    let mut prev: usize = 0;
+    let mut li: usize = 0;
+    while li < check_len {
+        let v = st_get(sched, ST_LOG + li);
+        if v == 1 {
+            seen_a = true;
+        }
+        if v == 2 {
+            seen_b = true;
+        }
+        if v == 3 {
+            seen_c = true;
+        }
+        if li > 0 && v != prev {
+            transitions += 1;
+        }
+        prev = v;
+        li += 1;
+    }
+    t2.check(
+        "sched_interleaved",
+        seen_a && seen_b && seen_c && transitions >= 15,
+    );
+
+    // T18: each task printed the expected number of times and
+    // yielded at least once per print (A/B: 10 prints, C: 11 —
+    // the 11th after waking from its sleep).
+    let pa = st_get(sched, task_word(1, TASK_PRINTS));
+    let pb = st_get(sched, task_word(2, TASK_PRINTS));
+    let pc = st_get(sched, task_word(3, TASK_PRINTS));
+    let ya = st_get(sched, task_word(1, TASK_YIELDS));
+    let yb = st_get(sched, task_word(2, TASK_YIELDS));
+    let yc = st_get(sched, task_word(3, TASK_YIELDS));
+    t2.check(
+        "sched_prints_yields",
+        pa == 10 && pb == 10 && pc == 11 && ya >= 10 && yb >= 10 && yc >= 10,
+    );
+
+    // T19: task C's 100 ms sleep advanced the tick counter by
+    // ~10 ticks (nominal 100 Hz timer; accept 9-15 for QEMU
+    // scheduling jitter and wake latency).
+    let sleep_ticks = st_get(sched, task_word(3, TASK_SLEEP));
+    t2.check("sched_sleep_100ms", sleep_ticks >= 9 && sleep_ticks <= 15);
+
+    // T20: the scheduler actually switched contexts (not just
+    // sequential runs): at least 20 switches observed.
+    let switches = st_get(sched, ST_SWITCHES);
+    t2.check("sched_switches_many", switches >= 20);
+
+    // Report the measured numbers.
+    serial_write("f2 ticks=");
+    serial_write_dec(st_get(sched, ST_TICKS) as u64);
+    serial_write(" switches=");
+    serial_write_dec(switches as u64);
+    serial_write(" sleep_ticks=");
+    serial_write_dec(sleep_ticks as u64);
+    serial_write(" log_len=");
+    serial_write_dec(log_len as u64);
+    serial_write("\r\n");
+
+    serial_write("F2 self-test: ");
+    serial_write_dec(t2.passed as u64);
+    serial_write("/");
+    serial_write_dec((t2.passed + t2.failed) as u64);
+    serial_write(" passed\r\n");
+    let f2_pass = t2.failed == 0 && t2.passed > 0;
+    if f2_pass {
+        vga_write_at("F2 PASS", 2);
+    } else {
+        vga_write_at("F2 FAIL", 2);
+        test_exit(false);
+    }
+
+    // ---- Group 3: SMP bring-up + parallel work queue ----
+    acpi_init(sched, &mut pmm, &pt);
+    smp_init(sched, &mut pmm, &pt, idt);
+
+    // ---- F3: syscalls + ring-3 user programs ----
+    serial_write("FerOS F3: syscalls self-test\r\n");
+    let mut t3 = TestRun {
+        passed: 0,
+        failed: 0,
+    };
+
+    // TSS + PML4 for the handler, then mark every page in the
+    // address range spanned by the user code user-executable
+    // (syscall wrappers, poke helpers, test programs). Order
+    // matters: tss_init writes the GDT, which lives in a .text
+    // page — mark the code pages only after that write (marking
+    // clears the write bit). A whole RANGE is marked, not just
+    // each entry page: a function may span several pages, and
+    // marking only the entry page faults mid-function (first
+    // boot: #PF at 0x10d38c, inside user_prog_a's second page).
+    let tss_ok = tss_init(sched, &mut pmm);
+    st_set(sched, ST_PT_PML4, pt.pml4);
+    let mut ulo = sys_call_addr();
+    let mut uhi = ulo;
+    fold_addr(&mut ulo, &mut uhi, user_prog_a_addr());
+    fold_addr(&mut ulo, &mut uhi, user_prog_b_addr());
+    fold_addr(&mut ulo, &mut uhi, user_prog_c_addr());
+    fold_addr(&mut ulo, &mut uhi, user_prog_priv_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_write_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_read_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_exit_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_spawn_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_yield_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_sleep_addr());
+    fold_addr(&mut ulo, &mut uhi, user_cs_addr());
+    fold_addr(&mut ulo, &mut uhi, poke_addr());
+    fold_addr(&mut ulo, &mut uhi, poke8_addr());
+    fold_addr(&mut ulo, &mut uhi, peek_addr());
+    fold_addr(&mut ulo, &mut uhi, user_prog_kbd_addr());
+    fold_addr(&mut ulo, &mut uhi, user_prog_disk_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_disk_read_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_disk_write_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_open_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_close_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_mkdir_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_list_addr());
+    fold_addr(&mut ulo, &mut uhi, user_prog_file_addr());
+    fold_addr(&mut ulo, &mut uhi, file_print_fail_addr());
+    fold_addr(&mut ulo, &mut uhi, disk_print_fail_addr());
+    fold_addr(&mut ulo, &mut uhi, user_prog_c_addr());
+    fold_addr(&mut ulo, &mut uhi, user_shell_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_exec_addr());
+    fold_addr(&mut ulo, &mut uhi, sys_wait_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_peek64_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_write_dec_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_write_cstr_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_tok_eq_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_read_line_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_split_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_strs_fill_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_open_retry_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_list_retry_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_cat_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_ls_addr());
+    fold_addr(&mut ulo, &mut uhi, shell_exec_cmd_addr());
+    let mut mark_ok = tss_ok;
+    let mut upg = ulo & PAGE_MASK;
+    let ulast = (uhi + 8192) & PAGE_MASK;
+    while upg <= ulast {
+        mark_ok = mark_ok && pt_set_user_code(&pt, upg);
+        upg += 4096;
+    }
+    t3.check("tss_and_user_code_pages", mark_ok);
+
+    // Free-page baseline for the reaping check (after the TSS
+    // page was allocated, before any user task exists).
+    let f3_free0 = pmm.free_count;
+
+    // Spawn the three ring-3 programs (ids 4, 5, 6 after the
+    // three F2 kernel tasks).
+    let ua = sched_spawn_user(sched, &mut pmm, &pt, user_prog_a_addr());
+    let ub = sched_spawn_user(sched, &mut pmm, &pt, user_prog_b_addr());
+    let upriv = sched_spawn_user(sched, &mut pmm, &pt, user_prog_priv_addr());
+    t3.check(
+        "syscall_spawn_3_user_tasks",
+        ua == 4 && ub == 5 && upriv == 6 && st_get(sched, ST_COUNT) == 7,
+    );
+
+    // Wait for A, B, the priv task, and (once spawned) C to
+    // finish. While waiting, main also serves deferred spawn
+    // requests: the handler records them and blocks the caller,
+    // and this loop does the allocation, writes the new task id
+    // into the caller's saved rax slot, and unblocks the caller.
+    let mut child_id: usize = 0;
+    loop {
+        if st_get(sched, ST_SPAWN_REQ) == 1 {
+            let nid = serve_spawn(sched, &mut pmm, &pt);
+            if nid != 0 {
+                child_id = nid;
+            }
+        }
+        let mut done = true;
+        let mut i: usize = 4;
+        while i < 7 {
+            if st_get(sched, task_word(i, TASK_STATE)) != TASK_FINISHED {
+                done = false;
+            }
+            i += 1;
+        }
+        if child_id != 0 && st_get(sched, task_word(child_id, TASK_STATE)) != TASK_FINISHED {
+            done = false;
+        }
+        if done {
+            break;
+        }
+        halt_once();
+    }
+
+    // A and B exited 0 through the exit syscall; the priv task
+    // was killed by its #GP with exit code 128+13 = 141; C (the
+    // child B spawned through the spawn syscall) exited 0.
+    let ea = st_get(sched, task_word(ua, TASK_EXIT));
+    let eb = st_get(sched, task_word(ub, TASK_EXIT));
+    let epriv = st_get(sched, task_word(upriv, TASK_EXIT));
+    let mut ec: usize = 999;
+    if child_id != 0 {
+        ec = st_get(sched, task_word(child_id, TASK_EXIT));
+    }
+    t3.check(
+        "syscall_user_exit_codes",
+        ea == 0 && eb == 0 && epriv == 141 && ec == 0,
+    );
+    t3.check(
+        "syscall_spawn_child",
+        child_id == 7 && st_get(sched, ST_SPAWN_RESULT) == 7,
+    );
+    t3.check(
+        "syscall_priv_fault_killed_task",
+        st_get(sched, ST_UFAULT_COUNT) >= 1
+            && st_get(sched, ST_UFAULT_VEC) == 13
+            && st_get(sched, ST_UFAULT_TASK) == upriv,
+    );
+    // The ring-3 tasks really ran in ring 3 (their CS checks
+    // printed RING3 OK) and the bad-pointer / read checks are
+    // reported by the programs themselves; the kernel-side
+    // evidence is that all of them finished with the expected
+    // exit codes above, and that no kernel fault fired.
+    t3.check("syscall_no_kernel_fault", st_get(sched, ST_PF_FIRED) == 0);
+
+    // Reap the user tasks: unmap and free their user stacks and
+    // free their kernel stacks. The free-page count must return
+    // exactly to the pre-spawn baseline (6 pages per task). The
+    // slot fields are cleared so the slot is reusable (F6):
+    // a reaped slot is FINISHED with both stack fields zero.
+    let mut reap_ok = true;
+    let mut ri: usize = 4;
+    while ri < 7 {
+        let ks = st_get(sched, task_word(ri, TASK_STACK));
+        let us = st_get(sched, task_word(ri, TASK_USTACK));
+        if us != 0 {
+            pt_unmap(&pt, us + 4096);
+            pt_unmap(&pt, us + 8192);
+            if !pmm.free_pages(us, 3) {
+                reap_ok = false;
+            }
+            st_set(sched, task_word(ri, TASK_USTACK), 0);
+        }
+        if ks != 0 && !pmm.free_pages(ks, TASK_KSTACK_PAGES) {
+            reap_ok = false;
+        }
+        if ks != 0 {
+            st_set(sched, task_word(ri, TASK_STACK), 0);
+        }
+        ri += 1;
+    }
+    if child_id != 0 {
+        let ks = st_get(sched, task_word(child_id, TASK_STACK));
+        let us = st_get(sched, task_word(child_id, TASK_USTACK));
+        if us != 0 {
+            pt_unmap(&pt, us + 4096);
+            pt_unmap(&pt, us + 8192);
+            if !pmm.free_pages(us, 3) {
+                reap_ok = false;
+            }
+            st_set(sched, task_word(child_id, TASK_USTACK), 0);
+        }
+        if ks != 0 && !pmm.free_pages(ks, TASK_KSTACK_PAGES) {
+            reap_ok = false;
+        }
+        if ks != 0 {
+            st_set(sched, task_word(child_id, TASK_STACK), 0);
+        }
+    }
+    t3.check("syscall_reap_frees_stacks", reap_ok && pmm.free_count == f3_free0);
+
+    serial_write("f3 user_faults=");
+    serial_write_dec(st_get(sched, ST_UFAULT_COUNT) as u64);
+    serial_write(" exits a/b/priv/c=");
+    serial_write_dec(ea as u64);
+    serial_write("/");
+    serial_write_dec(eb as u64);
+    serial_write("/");
+    serial_write_dec(epriv as u64);
+    serial_write("/");
+    serial_write_dec(ec as u64);
+    serial_write("\r\n");
+
+    serial_write("F3 self-test: ");
+    serial_write_dec(t3.passed as u64);
+    serial_write("/");
+    serial_write_dec((t3.passed + t3.failed) as u64);
+    serial_write(" passed\r\n");
+    let f3_pass = t3.failed == 0 && t3.passed > 0;
+    if f3_pass {
+        vga_write_at("F3 PASS", 3);
+    } else {
+        vga_write_at("F3 FAIL", 3);
+        test_exit(false);
+    }
+
+    // ---- F4: drivers (M5) ----
+    serial_write("FerOS F4: drivers self-test\r\n");
+    let mut t4 = TestRun {
+        passed: 0,
+        failed: 0,
+    };
+    let mut f4_skipped: usize = 0;
+
+    // Driver state page: one PMM page, zeroed, published in
+    // ST_DRV so the interrupt handler can reach it.
+    let drv = pmm.alloc_pages(1);
+    let mut drv_ok = drv != 0;
+    if drv_ok {
+        zero_page(drv);
+        st_set(sched, ST_DRV, drv);
+    }
+    t4.check("drv_state_page", drv_ok);
+
+    // Initialise the drivers. IRQ1/IRQ4 stay masked at the PIC
+    // until their driver is up (pic_remap unmasked IRQ0 only),
+    // so no interrupt can fire into an uninitialised driver.
+    // The virtio-blk driver is polled, so it needs no IRQ.
+    let uart_ok = drv_ok && serial_init(drv);
+    let kbd_ok = drv_ok && kbd_init(drv);
+    let blk_ok = drv_ok && blk_init(drv, &mut pmm, &pt);
+
+    // Scancode decode unit test: synthetic scancodes through
+    // the same kbd_decode the IRQ handler calls. Runs BEFORE
+    // IRQ1 is unmasked, so no real keypress can land in the
+    // ring mid-test and disturb the expected pop sequence.
+    if drv_ok {
+        while kbd_pop(drv) >= 0 {}
+        kbd_decode(drv, 30u8); // 0x1E 'a'
+        let d1 = kbd_pop(drv);
+        kbd_decode(drv, 2u8); // 0x02 '1'
+        let d2 = kbd_pop(drv);
+        kbd_decode(drv, 42u8); // 0x2A shift make
+        kbd_decode(drv, 30u8); // 'a' with shift
+        let d3 = kbd_pop(drv);
+        kbd_decode(drv, 170u8); // 0xAA shift break
+        kbd_decode(drv, 30u8);
+        let d4 = kbd_pop(drv);
+        kbd_decode(drv, 28u8); // 0x1C Enter
+        let d5 = kbd_pop(drv);
+        kbd_decode(drv, 158u8); // 0x9E break 'a': nothing
+        let d6 = kbd_pop(drv);
+        kbd_decode(drv, 58u8); // 0x3A caps on
+        kbd_decode(drv, 30u8);
+        let d7 = kbd_pop(drv);
+        kbd_decode(drv, 58u8); // caps off
+        kbd_decode(drv, 30u8);
+        let d8 = kbd_pop(drv);
+        kbd_decode(drv, 224u8); // 0xE0 prefix
+        kbd_decode(drv, 72u8); // extended Up arrow (Desktop UI)
+        let d9 = kbd_pop(drv);
+        kbd_decode(drv, 1u8); // Esc
+        let d10 = kbd_pop(drv);
+        kbd_decode(drv, 42u8); // shift make
+        kbd_decode(drv, 15u8); // Shift+Tab
+        let d11 = kbd_pop(drv);
+        kbd_decode(drv, 170u8); // shift break
+        t4.check(
+            "kbd_decode_unit",
+            d1 == 97 && d2 == 49 && d3 == 65 && d4 == 97 && d5 == 10 && d6 == -1 && d7 == 65 && d8 == 97 && d9 == 128 && d10 == 27 && d11 == 132,
+        );
+    } else {
+        t4.skip("kbd_decode_unit");
+        f4_skipped += 1;
+    }
+
+    // Unmask the driver IRQs that are ready: IRQ1 (keyboard,
+    // bit 1) and IRQ4 (serial, bit 4). The PIC mask starts at
+    // 254 (only IRQ0 unmasked, from pic_remap in F2).
+    let mut pic_mask: u8 = 254u8;
+    if kbd_ok {
+        pic_mask = pic_mask & 253u8;
+    }
+    if uart_ok {
+        pic_mask = pic_mask & 239u8;
+    }
+    outb(PIC1_DATA, pic_mask);
+
+    // Serial init: IER/MCR read back when a UART is present;
+    // a missing UART (QEMU -serial none) is a clean skip, not
+    // a failure — the kernel still runs, only without serial.
+    if uart_ok {
+        t4.check("serial_init_ok", inb(COM1_IER) == 1u8 && inb(COM1_MCR) == 11u8);
+    } else {
+        t4.skip("serial_init_ok");
+        f4_skipped += 1;
+    }
+
+    // Serial loopback: MCR loopback mode sends the byte back
+    // into the receiver, so it must arrive through the IRQ4
+    // handler into the ring. Loopback is cleared before any
+    // kernel print, so no log byte loops back into the ring.
+    if uart_ok {
+        while serial_pop(drv) >= 0 {}
+        outb(COM1_MCR, 27u8); // 0x1B: loopback + OUT2 + DTR + RTS
+        outb(COM1_DATA, 75u8); // 'K'
+        let lt0 = timer_ticks(sched);
+        let mut got: i64 = -1;
+        while timer_ticks(sched) < lt0 + 50 {
+            got = serial_pop(drv);
+            if got >= 0 {
+                break;
+            }
+            halt_once();
+        }
+        outb(COM1_MCR, 11u8); // restore: OUT2 + DTR + RTS
+        t4.check("serial_loopback", got == 75);
+    } else {
+        t4.skip("serial_loopback");
+        f4_skipped += 1;
+    }
+
+    // Timer: the tick counter must advance 20 ticks in ~200 ms
+    // at the configured 100 Hz rate (accept 20-22 for the halt
+    // race: a tick can land between the last check and the hlt,
+    // costing one extra tick).
+    let tt0 = timer_ticks(sched);
+    while timer_ticks(sched) < tt0 + 20 {
+        halt_once();
+    }
+    let ttel = timer_ticks(sched) - tt0;
+    serial_write("f4 timer ticks=");
+    serial_write_dec(ttel as u64);
+    serial_write(" hz=");
+    serial_write_dec(timer_hz() as u64);
+    serial_write("\r\n");
+    t4.check("timer_ticks_advance", ttel >= 20 && ttel <= 22);
+
+    // Keyboard init: the command byte read back must have the
+    // IRQ-enable bit set.
+    t4.check("kbd_init_ok", kbd_ok);
+
+    // virtio-blk probe: a device must be present with a
+    // non-zero capacity. A missing device (no -drive attached)
+    // is a clean skip, not a failure.
+    if blk_ok {
+        serial_write("blk capacity=");
+        serial_write_dec(st_get(drv, DRV_BLK_CAP) as u64);
+        serial_write(" sectors irq=");
+        serial_write_dec(st_get(drv, DRV_BLK_IRQ) as u64);
+        serial_write("\r\n");
+        t4.check("blk_probe_ok", st_get(drv, DRV_BLK_CAP) > 0);
+    } else {
+        t4.skip("blk_probe_ok");
+        f4_skipped += 1;
+    }
+
+    // Disk round-trip (kernel side): write a pattern to sector
+    // 16 through the driver buffer, read it back, compare all
+    // 512 bytes.
+    if blk_ok {
+        let bdata = st_get(drv, DRV_BLK_BUF) + 16;
+        let mut bi: usize = 0;
+        while bi < 512 {
+            write_u8_at(bdata + bi, ((bi * 7 + 3) % 256) as u8);
+            bi += 1;
+        }
+        let mut bok = blk_rw(drv, true, 16, 1);
+        if bok {
+            bi = 0;
+            while bi < 512 {
+                write_u8_at(bdata + bi, 0u8);
+                bi += 1;
+            }
+            bok = blk_rw(drv, false, 16, 1);
+        }
+        if bok {
+            bi = 0;
+            while bi < 512 {
+                if read_u8_at(bdata + bi) != ((bi * 7 + 3) % 256) as u8 {
+                    bok = false;
+                    break;
+                }
+                bi += 1;
+            }
+        }
+        if bok {
+            serial_write("blk roundtrip OK\r\n");
+        }
+        t4.check("blk_roundtrip", bok);
+    } else {
+        t4.skip("blk_roundtrip");
+        f4_skipped += 1;
+    }
+
+    // Live keyboard test: the ring-3 program waits up to 2 s
+    // for one console key (QEMU monitor `sendkey`) and prints
+    // it. Exit 0 = a key arrived through the driver; exit 2 =
+    // timeout, a SKIP on a boot with no monitor input.
+    // The disk user program (sector 17 round-trip through the
+    // disk syscalls) runs alongside it when a disk is present.
+    let ukbd = sched_spawn_user(sched, &mut pmm, &pt, user_prog_kbd_addr());
+    let mut udisk: usize = 0;
+    if blk_ok {
+        udisk = sched_spawn_user(sched, &mut pmm, &pt, user_prog_disk_addr());
+    }
+    let mut ekbd: usize = 999;
+    let mut edisk: usize = 999;
+    if ukbd != 0 || udisk != 0 {
+        loop {
+            let mut done = true;
+            if ukbd != 0 && st_get(sched, task_word(ukbd, TASK_STATE)) != TASK_FINISHED {
+                done = false;
+            }
+            if udisk != 0 && st_get(sched, task_word(udisk, TASK_STATE)) != TASK_FINISHED {
+                done = false;
+            }
+            if done {
+                break;
+            }
+            halt_once();
+        }
+        if ukbd != 0 {
+            ekbd = st_get(sched, task_word(ukbd, TASK_EXIT));
+        }
+        if udisk != 0 {
+            edisk = st_get(sched, task_word(udisk, TASK_EXIT));
+        }
+    }
+    if ekbd == 0 {
+        t4.check("kbd_live_key", true);
+    } else if ekbd == 2 {
+        t4.skip("kbd_live_key");
+        f4_skipped += 1;
+    } else {
+        t4.check("kbd_live_key", false);
+    }
+    if blk_ok {
+        t4.check("user_disk_roundtrip", edisk == 0);
+    } else {
+        t4.skip("user_disk_roundtrip");
+        f4_skipped += 1;
+    }
+
+    serial_write("f4 skipped=");
+    serial_write_dec(f4_skipped as u64);
+    serial_write("\r\n");
+    serial_write("blk timeouts=");
+    serial_write_dec(st_get(drv, DRV_BLK_TIMEOUTS) as u64);
+    serial_write(" maxpoll=");
+    serial_write_dec(st_get(drv, DRV_BLK_MAXPOLL) as u64);
+    serial_write("\r\n");
+    serial_write("F4 self-test: ");
+    serial_write_dec(t4.passed as u64);
+    serial_write("/");
+    serial_write_dec((t4.passed + t4.failed) as u64);
+    serial_write(" passed\r\n");
+    let f4_pass = t4.failed == 0 && t4.passed > 0;
+    if f4_pass {
+        vga_write_at("F4 PASS", 4);
+    } else {
+        vga_write_at("F4 FAIL", 4);
+        test_exit(false);
+    }
+
+    // ---- F5: filesystem (M6) ----
+    serial_write("FerOS F5: filesystem self-test\r\n");
+    let mut t5 = TestRun {
+        passed: 0,
+        failed: 0,
+    };
+    let mut f5_skipped: usize = 0;
+
+    // VFS state page: one PMM page, zeroed, published in
+    // ST_VFS so the syscall handler can reach it. The driver
+    // page is recorded in VFS_DRV for devfs (/dev/disk).
+    let vfs = pmm.alloc_pages(1);
+    let mut vfs_ok = vfs != 0;
+    if vfs_ok {
+        zero_page(vfs);
+        st_set(sched, ST_VFS, vfs);
+        st_set(vfs, VFS_DRV, drv);
+    }
+    t5.check("vfs_state_page", vfs_ok);
+
+    // Root: the virtio-blk disk when present. A valid FerFS
+    // superblock mounts as-is; a blank or foreign disk is
+    // formatted in place. Without a disk, the root is a 1 MiB
+    // ramdisk.
+    let mut root_fs: usize = 0;
+    if blk_ok && vfs_ok {
+        root_fs = fs_mount_disk(drv, &mut pmm);
+        if root_fs != 0 {
+            // Group 3: unlock/convert encrypted root volume
+            // before the superblock check. A refused unlock
+            // halts: an encrypted disk must never be formatted
+            // as blank/foreign.
+            let enc = diskcrypt_prepare(sched, &mut pmm, root_fs, drv);
+            if enc < 0 {
+                serial_write("root disk unlock refused; halting\r\n");
+                test_exit(false);
+            }
+            if fs_check_superblock(root_fs) {
+                // keep the existing filesystem
+            } else if fs_format(root_fs) {
+                serial_write("root disk formatted (blank/foreign)\r\n");
+            } else {
+                root_fs = 0;
+            }
+        }
+    }
+    if root_fs == 0 && vfs_ok {
+        root_fs = fs_mount_ramdisk(&mut heap, &mut pmm, FS_RAMDISK_ROOT_SECTORS);
+        if root_fs != 0 {
+            if !fs_format(root_fs) {
+                root_fs = 0;
+            }
+        }
+    }
+    let mut mounts_ok = false;
+    if root_fs != 0 {
+        mounts_ok = vfs_mount(vfs, st_get(root_fs, FSK_KIND), root_fs, "/");
+    }
+
+    // FHS tree (FEROS.md §8.2). Created in the ROOT filesystem
+    // BEFORE /tmp and /dev are mounted over their mount points,
+    // so the mount points exist as real directories in the root
+    // (Unix-style) and the root listing shows the whole tree.
+    // mkdir of an existing directory is a clean no-op on reboot.
+    let mut fhs_ok = true;
+    if !vfs_mkdir_ok(vfs, "/bin") {
+        fhs_ok = false;
+    }
+    if !vfs_mkdir_ok(vfs, "/etc") {
+        fhs_ok = false;
+    }
+    if !vfs_mkdir_ok(vfs, "/home") {
+        fhs_ok = false;
+    }
+    if !vfs_mkdir_ok(vfs, "/dev") {
+        fhs_ok = false;
+    }
+    if !vfs_mkdir_ok(vfs, "/tmp") {
+        fhs_ok = false;
+    }
+    if !vfs_mkdir_ok(vfs, "/root") {
+        fhs_ok = false;
+    }
+    // Phase C: /var/log (service + cron logs) and /etc/services
+    // (daemon declarations) join the tree (FEROS.md §8.2 update).
+    if !vfs_mkdir_ok(vfs, "/var") {
+        fhs_ok = false;
+    }
+    if !vfs_mkdir_ok(vfs, "/var/log") {
+        fhs_ok = false;
+    }
+    if !vfs_mkdir_ok(vfs, "/etc/services") {
+        fhs_ok = false;
+    }
+    if !vfs_exists(vfs, "/etc/version") {
+        if vfs_write_str(vfs, "/etc/version", "FerOS 0.8.0 (F8)\n") != 17 {
+            fhs_ok = false;
+        }
+    }
+
+    // /tmp: a fresh 256 KiB ramdisk every boot — its contents
+    // never survive a reboot (the tmp_cleared test proves it).
+    // It mounts over the "tmp" directory created above.
+    let tmp_fs = fs_mount_ramdisk(&mut heap, &mut pmm, FS_RAMDISK_TMP_SECTORS);
+    if tmp_fs != 0 && fs_format(tmp_fs) {
+        // Group 1: /tmp is 01777 (world-writable, sticky).
+        let _tm = fs_set_meta(tmp_fs, 0, 0, 0, 1023);
+        if !vfs_mount(vfs, 1, tmp_fs, "/tmp") {
+            mounts_ok = false;
+        }
+    } else {
+        mounts_ok = false;
+    }
+
+    // /dev: device nodes (console, serial, disk). Mounts over
+    // the "dev" directory created above.
+    if !vfs_mount(vfs, 2, 0, "/dev") {
+        mounts_ok = false;
+    }
+    t5.check("vfs_mounts_ok", mounts_ok && st_get(vfs, VFS_MOUNT_COUNT) == 3);
+
+    // The root listing must show the FHS tree.
+    let mut kbuf: [u64; 64] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let kbp: usize = unsafe { (&raw const kbuf[63]) as usize };
+    let rlen = vfs_path_copy(vfs, "/");
+    let rlist = vfs_list(vfs, vfs + VFS_PATH_OFF, rlen, kbp, 512);
+    if rlist < 0 {
+        fhs_ok = false;
+    } else {
+        let rl = rlist as usize;
+        if !list_has(kbp, rl, "bin") || !list_has(kbp, rl, "etc") || !list_has(kbp, rl, "home") || !list_has(kbp, rl, "dev") || !list_has(kbp, rl, "tmp") {
+            fhs_ok = false;
+        }
+    }
+    if !vfs_exists(vfs, "/etc/version") {
+        fhs_ok = false;
+    }
+    t5.check("fhs_tree_ok", fhs_ok);
+
+    // /tmp is fresh each boot: the file the ring-3 test creates
+    // must not be there yet. (Checked before user_prog_file
+    // runs, so this also proves the ramdisk was re-formatted.)
+    t5.check("tmp_cleared", !vfs_exists(vfs, "/tmp/filetest.txt"));
+
+    // Ramdisk round-trip (kernel side): 512 pattern bytes to
+    // /tmp/ktest.txt, read back byte-identical.
+    t5.check("ramdisk_roundtrip", vfs_roundtrip(vfs, "/tmp/ktest.txt", kbp, 512, 13, 7));
+
+    // Disk round-trip (kernel side): 512 pattern bytes to
+    // /home/dtest.txt. Skipped when there is no disk.
+    if blk_ok {
+        t5.check("disk_roundtrip", vfs_roundtrip(vfs, "/home/dtest.txt", kbp, 512, 17, 3));
+    } else {
+        t5.skip("disk_roundtrip");
+        f5_skipped += 1;
+    }
+
+    // A nonexistent path returns -2 (ENOENT) and the kernel
+    // survives; so does a path through a missing directory.
+    let nlen = vfs_path_copy(vfs, "/home/nope.txt");
+    let no_fd = vfs_open(vfs, vfs + VFS_PATH_OFF, nlen, OPEN_READ);
+    t5.check("nonexistent_ok", no_fd == ERR_NOENT && !vfs_exists(vfs, "/no/such/dir/x"));
+
+    // devfs: /dev lists console, disk, serial, and
+    // /dev/console opens.
+    let dlen = vfs_path_copy(vfs, "/dev");
+    let dlist = vfs_list(vfs, vfs + VFS_PATH_OFF, dlen, kbp, 256);
+    let mut devfs_ok = false;
+    if dlist > 0 {
+        let dl = dlist as usize;
+        devfs_ok = list_has(kbp, dl, "console") && list_has(kbp, dl, "disk") && list_has(kbp, dl, "serial");
+    }
+    let clen = vfs_path_copy(vfs, "/dev/console");
+    let cfd = vfs_open(vfs, vfs + VFS_PATH_OFF, clen, OPEN_READ);
+    if cfd < 0 {
+        devfs_ok = false;
+    } else {
+        vfs_close_fd(vfs, cfd as usize);
+    }
+    t5.check("devfs_ok", devfs_ok);
+
+    // Ring-3 file round-trip: user_prog_file creates
+    // /tmp/filetest.txt through the file syscalls. The ELF
+    // loader runs /bin/hello when the image builder put it
+    // there (skipped otherwise). The hello check and load run
+    // BEFORE user_prog_file is spawned: main must not do FS
+    // work while a user task that does FS syscalls is runnable
+    // — a timer tick could preempt main mid-lookup and run
+    // that task, whose syscalls clobber the shared FS scratch
+    // pages main was using (a real race: boot 2 of the
+    // persistence test once skipped elf_load_hello although
+    // /bin/hello was intact on disk). The hello program itself
+    // does no FS work, so spawning it first is safe; after
+    // both tasks are spawned main does no FS work until they
+    // finish (the wait loop below).
+    let mut uhello: usize = 0;
+    let mut hello_present = false;
+    if vfs_exists(vfs, "/bin/hello") {
+        hello_present = true;
+        let hlen = vfs_path_copy(vfs, "/bin/hello");
+        uhello = elf_load(vfs, sched, &mut pmm, &pt, vfs + VFS_PATH_OFF, hlen);
+    }
+    let ufile = sched_spawn_user(sched, &mut pmm, &pt, user_prog_file_addr());
+    let mut efile: usize = 999;
+    let mut ehello: usize = 999;
+    if ufile != 0 || uhello != 0 {
+        loop {
+            let mut done = true;
+            if ufile != 0 && st_get(sched, task_word(ufile, TASK_STATE)) != TASK_FINISHED {
+                done = false;
+            }
+            if uhello != 0 && st_get(sched, task_word(uhello, TASK_STATE)) != TASK_FINISHED {
+                done = false;
+            }
+            if done {
+                break;
+            }
+            halt_once();
+        }
+        if ufile != 0 {
+            efile = st_get(sched, task_word(ufile, TASK_EXIT));
+        }
+        if uhello != 0 {
+            ehello = st_get(sched, task_word(uhello, TASK_EXIT));
+        }
+    }
+    t5.check("user_file_roundtrip", efile == 0);
+    if hello_present {
+        t5.check("elf_load_hello", ehello == 0);
+    } else {
+        t5.skip("elf_load_hello");
+        f5_skipped += 1;
+    }
+
+    // Persistence marker: on the first boot on a disk this
+    // creates /home/persist.txt ("PERSIST CREATED"); on the
+    // next boot it verifies the marker survived ("PERSIST OK").
+    // On a ramdisk root it is created fresh every boot.
+    let mut persist_ok = false;
+    if vfs_exists(vfs, "/home/persist.txt") {
+        let pn = vfs_read_file(vfs, "/home/persist.txt", kbp, 64);
+        if pn == 14 && buf_eq_str(kbp, 14, "FEROS-PERSIST\n") {
+            serial_write("PERSIST OK\r\n");
+            persist_ok = true;
+        }
+    } else {
+        if vfs_write_str(vfs, "/home/persist.txt", "FEROS-PERSIST\n") == 14 {
+            serial_write("PERSIST CREATED\r\n");
+            persist_ok = true;
+        }
+    }
+    t5.check("persist_marker", persist_ok);
+
+    // Reap the F5 user tasks: their stacks and (for hello) the
+    // loaded image pages must return to the PMM.
+    let free_before_reap = pmm.free_count;
+    let load_pages = st_get(sched, ST_LOAD_PAGES);
+    let mut reaped: usize = 0;
+    let mut expected_reap: usize = 0;
+    if ufile != 0 {
+        reaped += reap_user_task(sched, &mut pmm, &pt, ufile);
+        expected_reap += TASK_STACK_PAGES + TASK_KSTACK_PAGES;
+    }
+    if uhello != 0 {
+        reaped += reap_user_task(sched, &mut pmm, &pt, uhello);
+        expected_reap += TASK_STACK_PAGES + TASK_KSTACK_PAGES;
+        reaped += reap_loaded_pages(sched, &mut pmm, &pt, uhello);
+        expected_reap += load_pages;
+    }
+    t5.check("reap_frees_pages", reaped == expected_reap && pmm.free_count == free_before_reap + reaped);
+
+    serial_write("f5 skipped=");
+    serial_write_dec(f5_skipped as u64);
+    serial_write("\r\n");
+    serial_write("boot ticks=");
+    serial_write_dec(st_get(sched, ST_TICKS) as u64);
+    serial_write("\r\n");
+    serial_write("F5 self-test: ");
+    serial_write_dec(t5.passed as u64);
+    serial_write("/");
+    serial_write_dec((t5.passed + t5.failed) as u64);
+    serial_write(" passed\r\n");
+    let f5_pass = t5.failed == 0 && t5.passed > 0;
+    if f5_pass {
+        vga_write_at("F5 PASS", 5);
+    } else {
+        vga_write_at("F5 FAIL", 5);
+        test_exit(false);
+    }
+
+    // ---- F6: shell (M9) ----
+    serial_write("FerOS F6: shell self-test\r\n");
+    let mut t6 = TestRun {
+        passed: 0,
+        failed: 0,
+    };
+
+    // T1: FS lock acquire/release (main's side and the syscall
+    // try-acquire): main acquires, a second acquire fails, the
+    // syscall try-acquire fails while main holds it, release
+    // frees it, and both acquire again afterwards.
+    let mut lock_ok = vfs_lock_acquire_main(vfs);
+    lock_ok = lock_ok && !vfs_lock_acquire_main(vfs);
+    lock_ok = lock_ok && !vfs_lock_try_syscall(vfs);
+    vfs_lock_release(vfs);
+    lock_ok = lock_ok && vfs_lock_acquire_main(vfs);
+    lock_ok = lock_ok && !vfs_lock_try_syscall(vfs);
+    vfs_lock_release(vfs);
+    lock_ok = lock_ok && st_get(vfs, VFS_LOCK) == 0;
+    t6.check("fs_lock_acquire_release", lock_ok);
+
+    // T2: argv page round-trip: map the page the exec service
+    // uses (same mapping, PTE_USER), write argc/argv/strings,
+    // read them back. The argv copy itself (from the shell's
+    // user memory) is exercised by the interactive shell test
+    // (/bin/args), not here — there is no user task yet.
+    let mut argv_ok = false;
+    if st_get(sched, ST_ARGV_MAPPED) == 0 {
+        let apg = pmm.alloc_pages(1);
+        if apg != 0 {
+            zero_page(apg);
+            if pt_map(&pt, &mut pmm, USER_ARGV_ADDR, apg, PTE_PRESENT_WRITE | PTE_USER) {
+                st_set(sched, ST_ARGV_PAGE, apg);
+                st_set(sched, ST_ARGV_MAPPED, 1);
+            }
+        }
+    }
+    if st_get(sched, ST_ARGV_MAPPED) == 1 {
+        write_u64_at(USER_ARGV_ADDR, 2u64);
+        write_u64_at(USER_ARGV_ADDR + 8, (USER_ARGV_ADDR + 24) as u64);
+        write_u64_at(USER_ARGV_ADDR + 16, (USER_ARGV_ADDR + 29) as u64);
+        write_u8_at(USER_ARGV_ADDR + 24, 'o' as u8);
+        write_u8_at(USER_ARGV_ADDR + 25, 'n' as u8);
+        write_u8_at(USER_ARGV_ADDR + 26, 'e' as u8);
+        write_u8_at(USER_ARGV_ADDR + 27, 0u8);
+        write_u8_at(USER_ARGV_ADDR + 29, 't' as u8);
+        write_u8_at(USER_ARGV_ADDR + 30, 'w' as u8);
+        write_u8_at(USER_ARGV_ADDR + 31, 'o' as u8);
+        write_u8_at(USER_ARGV_ADDR + 32, 0u8);
+        argv_ok = read_u64_at(USER_ARGV_ADDR) == 2u64
+            && read_u64_at(USER_ARGV_ADDR + 8) == (USER_ARGV_ADDR + 24) as u64
+            && read_u64_at(USER_ARGV_ADDR + 16) == (USER_ARGV_ADDR + 29) as u64
+            && read_u8_at(USER_ARGV_ADDR + 24) == 'o' as u8
+            && read_u8_at(USER_ARGV_ADDR + 26) == 'e' as u8
+            && read_u8_at(USER_ARGV_ADDR + 29) == 't' as u8
+            && read_u8_at(USER_ARGV_ADDR + 31) == 'o' as u8;
+    }
+    t6.check("argv_page_roundtrip", argv_ok);
+
+    // T3: task-slot reuse. ST_COUNT at this point depends on
+    // the disk: 12 when F5 loaded /bin/hello, 11 when the disk
+    // was blank and elf_load_hello was skipped (the F4 script
+    // boots on a zeroed image). Read it instead of assuming 12.
+    // Fill the table to 16 with no-op kernel tasks, reap them,
+    // then spawn one more: with no fresh slot left it must
+    // reuse the lowest reaped slot (id 4, a reaped F3 task —
+    // the scan starts at slot 1), and ST_COUNT must stay 16.
+    // The free-page count must return exactly to the pre-test
+    // value. The waits are bounded: a task that never finishes
+    // must fail the test, not hang the kernel.
+    let base = st_get(sched, ST_COUNT);
+    let need: usize = 16usize - base;
+    let free_before_reuse = pmm.free_count;
+    let mut k: usize = 0;
+    let mut reuse_ok = true;
+    while k < need {
+        let id = sched_spawn(sched, &mut pmm, &pt, task_nop_addr());
+        if id != base + k {
+            reuse_ok = false;
+        }
+        k += 1;
+    }
+    reuse_ok = reuse_ok && st_get(sched, ST_COUNT) == 16;
+    let mut wi: usize = 0;
+    loop {
+        let mut done = true;
+        let mut i: usize = base;
+        while i < 16 {
+            if st_get(sched, task_word(i, TASK_STATE)) != TASK_FINISHED {
+                done = false;
+            }
+            i += 1;
+        }
+        if done || wi >= 1000 {
+            break;
+        }
+        wi += 1;
+        halt_once();
+    }
+    reuse_ok = reuse_ok && wi < 1000;
+    let mut ri: usize = base;
+    while ri < 16 {
+        reap_user_task(sched, &mut pmm, &pt, ri);
+        ri += 1;
+    }
+    let n5 = sched_spawn(sched, &mut pmm, &pt, task_nop_addr());
+    reuse_ok = reuse_ok && n5 == 4 && st_get(sched, ST_COUNT) == 16;
+    let mut wj: usize = 0;
+    loop {
+        if st_get(sched, task_word(n5, TASK_STATE)) == TASK_FINISHED || wj >= 1000 {
+            break;
+        }
+        wj += 1;
+        halt_once();
+    }
+    reuse_ok = reuse_ok && wj < 1000;
+    reap_user_task(sched, &mut pmm, &pt, n5);
+    reuse_ok = reuse_ok && pmm.free_count == free_before_reuse;
+    t6.check("slot_reuse", reuse_ok);
+
+    serial_write("F6 self-test: ");
+    serial_write_dec(t6.passed as u64);
+    serial_write("/");
+    serial_write_dec((t6.passed + t6.failed) as u64);
+    serial_write(" passed\r\n");
+    let f6_pass = t6.failed == 0 && t6.passed > 0;
+    if f6_pass {
+        vga_write_at("F6 PASS", 6);
+    } else {
+        vga_write_at("F6 FAIL", 6);
+        test_exit(false);
+    }
+
+    // ---- F7: networking (M7) ----
+    serial_write("FerOS F7: networking self-test\r\n");
+    let mut t7 = TestRun {
+        passed: 0,
+        failed: 0,
+    };
+    let mut f7_skipped: usize = 0;
+
+    // T1: checksum unit tests (no device needed). The expected
+    // values are computed by hand (see F7.md): the IP header
+    // below checksums to 0x22d0 (8912), and the TCP SYN segment
+    // (with its pseudo-header) to 0x38c8 (14536). A header with
+    // its checksum inserted must verify with net_checksum_ok.
+    let mut cbuf: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let cbp: usize = unsafe { (&raw const cbuf[4]) as usize };
+    write_u8_at(cbp, 69u8);
+    write_u8_at(cbp + 1, 0u8);
+    net_put16(cbp, 2, 28u32);
+    net_put16(cbp, 4, 1u32);
+    net_put16(cbp, 6, 16384u32);
+    write_u8_at(cbp + 8, 64u8);
+    write_u8_at(cbp + 9, 1u8);
+    net_put16(cbp, 10, 0u32);
+    net_put32(cbp, 12, NET_IP as u32);
+    net_put32(cbp, 16, NET_GW as u32);
+    let csum_ip = net_checksum(cbp, 20);
+    net_put16(cbp, 10, csum_ip as u32);
+    let csum_ok = net_checksum_ok(cbp, 20);
+    // TCP SYN segment: sport 1234, dport 9000, seq 10000,
+    // offset 5, flags SYN, window 4096.
+    let mut tbuf: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let tbp: usize = unsafe { (&raw const tbuf[4]) as usize };
+    net_put16(tbp, 0, 1234u32);
+    net_put16(tbp, 2, 9000u32);
+    net_put32(tbp, 4, 10000u32);
+    net_put32(tbp, 8, 0u32);
+    write_u8_at(tbp + 12, 80u8);
+    write_u8_at(tbp + 13, 2u8);
+    net_put16(tbp, 14, 4096u32);
+    net_put16(tbp, 16, 0u32);
+    net_put16(tbp, 18, 0u32);
+    let src32 = NET_IP as u32;
+    let dst32 = NET_GW as u32;
+    let mut tacc = net_sum_raw(tbp, 20);
+    tacc = tacc + ((src32 / 65536u32) as u64) + ((src32 & 65535u32) as u64);
+    tacc = tacc + ((dst32 / 65536u32) as u64) + ((dst32 & 65535u32) as u64);
+    tacc = tacc + 6u64 + 20u64;
+    let csum_tcp = 65535u64 - net_fold(tacc);
+    t7.check("net_checksum_unit", csum_ip == 8912 && csum_ok && csum_tcp == 14536);
+
+    // T2: virtio-net init. Skipped (not failed) when no
+    // virtio-net device is attached to this boot, and never
+    // attempted when the edition omits networking (Phase B:
+    // EDITION_NET=false from the declaration).
+    let mut net_ok = false;
+    if EDITION_NET {
+        net_ok = net_init(drv, &mut pmm, &pt);
+    } else {
+        serial_write("net disabled by edition config\r\n");
+    }
+    if net_ok {
+        serial_write("net mac=0x");
+        serial_write_hex(st_get(drv, DRV_NET_MAC_LO) as u64);
+        serial_write(" link=");
+        serial_write_dec(st_get(drv, DRV_NET_LINK) as u64);
+        serial_write(" irq=");
+        serial_write_dec(st_get(drv, DRV_NET_IRQ) as u64);
+        serial_write(" qsize rx/tx=");
+        serial_write_dec(st_get(drv, DRV_NET_QSIZE_RX) as u64);
+        serial_write("/");
+        serial_write_dec(st_get(drv, DRV_NET_QSIZE_TX) as u64);
+        serial_write("\r\n");
+        t7.check("net_init_ok", st_get(drv, DRV_NET_LINK) == 1);
+    } else {
+        t7.skip("net_init_ok");
+        f7_skipped += 1;
+    }
+
+    // T3: ARP for the gateway (10.0.2.2): slirp and the
+    // socket peer both answer. Prints the resolved MAC.
+    if net_ok {
+        let arp_ok = net_arp_resolve(drv, NET_GW, 2000000, true);
+        if arp_ok {
+            serial_write("net gw mac=0x");
+            serial_write_hex(net_arp_lookup(drv, NET_GW));
+            serial_write("\r\n");
+        }
+        t7.check("net_arp_gw", arp_ok);
+    } else {
+        t7.skip("net_arp_gw");
+        f7_skipped += 1;
+    }
+
+    // T4: ICMP echo to the gateway; slirp and the socket
+    // peer both answer echo requests.
+    if net_ok {
+        let ping_ok = net_ping(drv, sched, NET_GW);
+        if ping_ok {
+            serial_write("net ping gw OK\r\n");
+        }
+        t7.check("net_ping_gw", ping_ok);
+    } else {
+        t7.skip("net_ping_gw");
+        f7_skipped += 1;
+    }
+
+    // T5: ring-3 socket client (/bin/nettest): TCP connect +
+    // send/receive and UDP send/receive against the host
+    // listener. Exit 0 = both exchanges byte-identical;
+    // exit 2 = SKIP (no listener on this boot — the
+    // tests/qemu/boot.sh boot has none, so this is expected there).
+    // The load runs before the wait loop, and the wait loop
+    // drains the network: the test task's socket syscalls poll
+    // from the handler, but retransmits and RX processing also
+    // need main-context polls while it runs.
+    if net_ok {
+        let mut unet: usize = 0;
+        if vfs_exists(vfs, "/bin/nettest") {
+            let nlen = vfs_path_copy(vfs, "/bin/nettest");
+            unet = elf_load(vfs, sched, &mut pmm, &pt, vfs + VFS_PATH_OFF, nlen);
+        }
+        if unet != 0 {
+            let mut enet: usize = 999;
+            loop {
+                net_poll(drv, sched);
+                if st_get(sched, task_word(unet, TASK_STATE)) == TASK_FINISHED {
+                    break;
+                }
+                halt_once();
+            }
+            enet = st_get(sched, task_word(unet, TASK_EXIT));
+            let free_before_reap = pmm.free_count;
+            let load_pages = st_get(sched, ST_LOAD_PAGES);
+            let mut reaped: usize = reap_user_task(sched, &mut pmm, &pt, unet);
+            reaped += reap_loaded_pages(sched, &mut pmm, &pt, unet);
+            let expected_reap = TASK_STACK_PAGES + TASK_KSTACK_PAGES + load_pages;
+            if enet == 0 {
+                t7.check("net_user_sockets", reaped == expected_reap && pmm.free_count == free_before_reap + reaped);
+            } else if enet == 2 {
+                t7.skip("net_user_sockets");
+                f7_skipped += 1;
+            } else {
+                t7.check("net_user_sockets", false);
+            }
+        } else {
+            t7.skip("net_user_sockets");
+            f7_skipped += 1;
+        }
+    } else {
+        t7.skip("net_user_sockets");
+        f7_skipped += 1;
+    }
+
+    serial_write("f7 skipped=");
+    serial_write_dec(f7_skipped as u64);
+    serial_write("\r\n");
+    serial_write("F7 self-test: ");
+    serial_write_dec(t7.passed as u64);
+    serial_write("/");
+    serial_write_dec((t7.passed + t7.failed) as u64);
+    serial_write(" passed\r\n");
+    let f7_pass = t7.failed == 0 && t7.passed > 0;
+    if f7_pass {
+        vga_write_at("F7 PASS", 7);
+    } else {
+        vga_write_at("F7 FAIL", 7);
+        test_exit(false);
+    }
+
+    // ---- F8: web server (M7 + M9) ----
+    serial_write("FerOS F8: web server self-test\r\n");
+    let mut t8 = TestRun {
+        passed: 0,
+        failed: 0,
+    };
+    let mut f8_skipped: usize = 0;
+
+    // T1: the socket table holds 8 sockets (F8 D1): allocate
+    // all 8, check a 9th fails with EMFILE, free them again.
+    // Skipped when the NIC is absent (no driver, no sockets).
+    if net_ok {
+        let mut s8: [i64; 8] = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+        let mut n8: usize = 0;
+        while n8 < 8 {
+            s8[n8] = kern_socket(drv, 2, 1, 0);
+            n8 += 1;
+        }
+        let mut all8 = true;
+        let mut k8: usize = 0;
+        while k8 < 8 {
+            if s8[k8] < 0 {
+                all8 = false;
+            }
+            k8 += 1;
+        }
+        let ninth = kern_socket(drv, 2, 1, 0);
+        let mut j8: usize = 0;
+        while j8 < 8 {
+            if s8[j8] >= 0 {
+                net_sock_free(drv, s8[j8] as usize);
+            }
+            j8 += 1;
+        }
+        t8.check("socks8_limit", all8 && ninth == ERR_MFILE);
+    } else {
+        t8.skip("socks8_limit");
+        f8_skipped += 1;
+    }
+
+    // T2: the httpd shared region is mapped user RW at
+    // USER_HTTPD_SHARED_ADDR (F8 D5): map all 8 pages onto
+    // themselves (identity), zero them, write a pattern through
+    // the mapping and read it back, and check the U bit.
+    let mut sh_ok = true;
+    let mut p8: usize = 0;
+    while p8 < USER_HTTPD_SHARED_PAGES {
+        let va = USER_HTTPD_SHARED_ADDR + p8 * 4096;
+        if !pt_map(&pt, &mut pmm, va, va, PTE_PRESENT_WRITE | PTE_USER) {
+            sh_ok = false;
+        }
+        p8 += 1;
+    }
+    p8 = 0;
+    while p8 < USER_HTTPD_SHARED_PAGES {
+        zero_page(USER_HTTPD_SHARED_ADDR + p8 * 4096);
+        p8 += 1;
+    }
+    write_u64_at(USER_HTTPD_SHARED_ADDR, 123456789u64);
+    let sh_pte = pt_walk(&pt, USER_HTTPD_SHARED_ADDR);
+    let sh_ok2 = read_u64_at(USER_HTTPD_SHARED_ADDR) == 123456789u64
+        && (sh_pte & 1u64) != 0u64
+        && (sh_pte & 4u64) != 0u64;
+    write_u64_at(USER_HTTPD_SHARED_ADDR, 0u64);
+    t8.check("httpd_shared_mapped", sh_ok && sh_ok2);
+
+    // T3: load /bin/httpd and check it stays alive (it loops
+    // forever serving; it never exits on its own). The load runs
+    // here, before the shell is spawned, so main does filesystem
+    // work only while no FS-doing user task is runnable (F5
+    // rule). Skipped when /bin/httpd is absent (blank disk).
+    // Phase C: services (httpd included) start from
+    // /etc/services declarations under init supervision; the
+    // edition httpd_autostart toggle still applies (svc_init).
+    let _rtc = rtc_read_epoch(sched);
+    // Phase C: load firewall rules before services start.
+    let _fw = fw_load(sched, vfs, &mut pmm);
+    boot_bookkeeping(sched, vfs, &mut pmm);
+    // Phase E: state pages (gpu/input/shm/pipe tables) always;
+    // the GPU/input drivers only initialise in the Desktop
+    // edition (EDITION_GPU) and only when the devices are present.
+    if drv_ok {
+        let pe = pmm.alloc_pages(2);
+        if pe != 0 {
+            zero_page(pe);
+            zero_page(pe + 4096);
+            st_set(drv, DRV_PE, pe);
+            let _pi = pipe_init(pe, &mut pmm);
+            if EDITION_GPU {
+                serial_write("FerOS Phase E: desktop devices\r\n");
+                if gpu_init(pe, &mut pmm, &pt) {
+                    serial_write("gpu virtio-gpu dev=");
+                    serial_write_dec(st_get(pe, PE_GPU_DEV) as u64);
+                    serial_write(" pref=");
+                    serial_write_dec(st_get(pe, PE_GPU_PREF_W) as u64);
+                    serial_write("x");
+                    serial_write_dec(st_get(pe, PE_GPU_PREF_H) as u64);
+                    serial_write(" fb=");
+                    serial_write_dec(FB_WIDTH as u64);
+                    serial_write("x");
+                    serial_write_dec(FB_HEIGHT as u64);
+                    serial_write(" pattern flushed\r\n");
+                } else if gop_init(pe, &mut pmm, &pt) {
+                    serial_write("gpu GOP framebuffer (UEFI)\r\n");
+                } else {
+                    serial_write("gpu not present (no virtio-gpu/GOP)\r\n");
+                }
+                if input_init(pe, &mut pmm, &pt) {
+                    serial_write("input virtio-tablet dev=");
+                    serial_write_dec(st_get(pe, PE_IN_DEV) as u64);
+                    serial_write(" ready\r\n");
+                } else {
+                    serial_write("input not present (no virtio-tablet device)\r\n");
+                }
+            }
+        }
+    }
+    // Group 4: USB xHCI + HID (any edition; keyboard feeds
+    // the shared ring, mouse feeds SYS_INPUT records).
+    if drv_ok {
+        let _usb = usb_init(drv, &mut pmm, &pt);
+    }
+    let httpd_id = svc_init(sched, vfs, &mut pmm, &pt);
+    if httpd_id == 0 {
+        t8.skip("httpd_running");
+        f8_skipped += 1;
+        if EDITION_HTTPD_AUTOSTART {
+            serial_write("httpd not installed\r\n");
+        }
+    } else {
+        // Let it run a little (config read + listen) while main
+        // drains the network; ~100 ticks is about a second.
+        let mut w8: usize = 0;
+        while w8 < 100 {
+            if net_ok {
+                net_poll(drv, sched);
+            }
+            halt_once();
+            w8 += 1;
+        }
+        let hst = st_get(sched, task_word(httpd_id, TASK_STATE));
+        t8.check("httpd_running", hst != TASK_FINISHED);
+        if hst == TASK_FINISHED {
+            serial_write("httpd exited at startup\r\n");
+        } else {
+            serial_write("httpd started\r\n");
+        }
+    }
+
+    serial_write("f8 skipped=");
+    serial_write_dec(f8_skipped as u64);
+    serial_write("\r\n");
+    serial_write("F8 self-test: ");
+    serial_write_dec(t8.passed as u64);
+    serial_write("/");
+    serial_write_dec((t8.passed + t8.failed) as u64);
+    serial_write(" passed\r\n");
+    let f8_pass = t8.failed == 0 && t8.passed > 0;
+    if f8_pass {
+        vga_write_at("F8 PASS", 8);
+    } else {
+        vga_write_at("F8 FAIL", 8);
+        test_exit(false);
+    }
+
+    // Argon2id/Blake2b RFC test vectors (password hashing
+    // depends on this code; a failure is fatal, not a skip).
+    if argon2_selftest(&mut pmm) {
+        serial_write("ARGON2ID RFC9106 vector PASS\r\n");
+    } else {
+        serial_write("ARGON2ID RFC9106 vector FAIL\r\n");
+        test_exit(false);
+    }
+
+    // The shell (init): the first long-lived user process,
+    // spawned after the self-tests. Main serves it until it
+    // exits: deferred spawn requests (syscall 3, same service
+    // as the F3 wait loop), exec requests (syscall 12) and
+    // wait requests (syscall 13). When the shell exits
+    // (`halt`), main falls through to the page-fault test,
+    // which exits the QEMU run with code 33.
+    // Phase C: the session leader. With user accounts present
+    // this is /bin/login (which execs the user's shell); on a
+    // fresh/single-user disk it is the embedded root shell
+    // (documented recovery path, PHASE-C.md). Either way it owns
+    // the console and runs in its own address space.
+    let mut shell_id = spawn_session(sched, vfs, &mut pmm, &pt);
+    if shell_id == 0 {
+        serial_write("F6 shell spawn failed\r\n");
+        vga_write_at("F6 FAIL", 6);
+        test_exit(false);
+    }
+    st_set(sched, ST_CONSOLE_PROC, shell_id);
+    serial_write("shell started\r\n");
+    loop {
+        st_set(sched, ST_RAM_TOTAL, pmm.total_pages);
+        st_set(sched, ST_RAM_FREE, pmm.free_count);
+        pty_poll(sched);
+        serve_spawn(sched, &mut pmm, &pt);
+        serve_exec(sched, vfs, &mut pmm, &pt);
+        serve_wait(sched, &mut pmm, &pt);
+        serve_defer(sched, vfs, &mut pmm, &pt);
+        // Phase C: supervise services (restart per policy).
+        svc_tick(st_get(sched, ST_SUP), sched, vfs, &mut pmm, &pt);
+        // F8: recycle finished tasks (httpd handler threads,
+        // exec'd programs nobody waited on) so the task table
+        // does not fill up over a long server run.
+        let _reaped = reap_finished_tasks(sched, &mut pmm, &pt, shell_id);
+        if st_get(sched, ST_HALT_REQ) != 0 {
+            serial_write("main: halt requested\r\n");
+            break;
+        }
+        if st_get(sched, task_word(shell_id, TASK_STATE)) == TASK_FINISHED {
+            // Session leader exited (setup finished, console
+            // logout, ...): reap it and start a fresh session
+            // instead of ending the run. This also stops the
+            // leader's task slot being reused by an unrelated
+            // process (e.g. the desktop Terminal shell) whose
+            // later exit would look like the leader finishing.
+            // Halt is handled above via ST_HALT_REQ.
+            reap_user_task(sched, &mut pmm, &pt, shell_id);
+            reap_loaded_pages(sched, &mut pmm, &pt, shell_id);
+            // Retry: a respawning desktop shell may transiently
+            // exhaust frames before the old shell is reaped.
+            let mut nid = spawn_session(sched, vfs, &mut pmm, &pt);
+            let mut tries: usize = 0;
+            while nid == 0 && tries < 5000 {
+                let _r = reap_finished_tasks(sched, &mut pmm, &pt, 999);
+                halt_once();
+                nid = spawn_session(sched, vfs, &mut pmm, &pt);
+                tries += 1;
+            }
+            if nid == 0 {
+                serial_write("session leader respawn failed\r\n");
+                break;
+            }
+            shell_id = nid;
+            st_set(sched, ST_CONSOLE_PROC, shell_id);
+            serial_write("session leader respawned\r\n");
+        }
+        // F7: drain the network while the shell runs, so the
+        // guest answers ARP/ICMP and serves sockets even when
+        // no socket syscall is in flight.
+        usb_poll(drv);
+        net_poll(drv, sched);
+        halt_once();
+    }
+    if st_get(sched, ST_HALT_REQ) != 0 {
+        // Root asked to halt while other tasks still run: stop
+        // scheduling so the page-fault test below is final.
+        disable_interrupts();
+        // Group 4: ACPI poweroff/reboot (SYS_HALT arg 1/2)
+        // instead of the test-exit page-fault path.
+        if st_get(sched, ST_HALT_MODE) == 1 {
+            acpi_poweroff(sched);
+        } else if st_get(sched, ST_HALT_MODE) == 2 {
+            acpi_reboot(sched);
+        }
+    }
+    reap_user_task(sched, &mut pmm, &pt, shell_id);
+    reap_loaded_pages(sched, &mut pmm, &pt, shell_id);
+
+    // ---- T21: page-fault handler (last). Arm the expected fault
+    // address, then touch an unmapped address. The #PF handler
+    // (irq_handler, vector 14) prints the fault address and exits
+    // the test: pass when CR2 matches the armed address.
+    serial_write("testing page fault...\r\n");
+    st_set(sched, ST_PF_EXPECT, PF_TEST_ADDR);
+    let fault_value = read_u64_at(PF_TEST_ADDR);
+    // Unreachable when the handler fires: it exits the test.
+    // (The read is kept live so the load is emitted.)
+    serial_write("FAIL page fault did not fire, read=");
+    serial_write_hex(fault_value);
+    serial_write("\r\n");
+    test_exit(false);
+}

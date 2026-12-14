@@ -1,0 +1,580 @@
+// main.fer — FerOS F2 kernel: memory management (FEROS.md M2) +
+// scheduler (FEROS.md M3).
+//
+// F2 builds on F1 (page allocator, 4 KiB page tables, slab heap)
+// and adds:
+//   * IDT with interrupt stubs (kernel/isr.s) + a Ferra handler,
+//   * 8259 PIC remap + PIT timer at ~100 Hz,
+//   * round-robin scheduler over a task table (flat word block),
+//   * context switching via the interrupt stub (save/restore GPRs
+//     + interrupt frame, switch stacks; no CR3 switch — all F2
+//     tasks share the kernel address space, see below),
+//   * yield (int 129) and sleep (wake tick) for tasks,
+//   * a page-fault handler that prints CR2 and exits the test.
+//
+// Build:   ./scripts/build.sh            (ferra --emit-asm + as + ld)
+// Boot:    qemu-system-x86_64 -kernel build/feros.elf -serial stdio -display none \
+//              -device isa-debug-exit,iobase=0xf4,iosize=0x04 -m 128M
+// Expected: serial "F2 self-test: 6/6 passed" + "PAGE FAULT ...",
+//   QEMU exit code 0x21 (33).
+//
+// Freestanding notes (V3.1.md): no println!, no std::fs/thread/net.
+// Serial uses port I/O via asm!; VGA uses volatile raw-pointer writes.
+// Ferra has no hex literals, so all addresses and constants are decimal.
+// Ferra 3.1.0 quirk found during F1 (see F1.md): u64/usize `/` and `%`
+// emit SIGNED division (idiv), so values above i64::MAX divide wrongly.
+// All F1 arithmetic stays below 2^63 (addresses, counts, sizes), where
+// signed and unsigned division agree; the decimal printer starts its
+// divisor at 10^18 (fits in i64) for the same reason.
+
+// ---- Constants (all decimal; Ferra has no hex literals) ----
+
+const PAGE_SIZE: usize = 4096;
+const PAGE_MASK: usize = 18446744073709547520; // ~4095: clears the low 12 bits
+const KERNEL_BASE: usize = 1048576;            // 0x100000: kernel load address
+const LOWMEM_END: usize = 1048576;             // reserve [0, 1 MiB): BIOS data, VGA, stub tables
+const MAX_MAP: usize = 17179869184;            // 16 GiB: Phase A identity-map cap
+// (F1 capped at 1 GiB; see PHASE-A.md task 2). RAM above this is
+// reported in the boot memory map but not mapped or allocated.
+const PVH_MAGIC: u32 = 862897528;              // 0x336ec578: hvm_start_info magic
+const VGA_BASE: usize = 753664;                // 0xB8000: VGA text buffer
+const COM1_DATA: u16 = 1016;                   // 0x3F8
+const COM1_LSR: u16 = 1021;                    // 0x3FD
+const DEBUG_EXIT_PORT: u16 = 244;              // 0xF4: QEMU isa-debug-exit
+const TEST_MAP_ADDR: usize = 17179869184;      // 16 GiB (= MAX_MAP): scratch VA
+// for the map/unmap test, outside the identity map at any RAM size
+// (Phase A: was 0x60000000, which is real RAM once >1 GiB is mapped)
+const HEAP_MAX_SLAB: usize = 1024;             // slab classes cover sizes up to this
+const PTE_PRESENT_WRITE: usize = 3;            // page-table entry: present + writable
+// F5: user-program load region. The ELF loader remaps these virtual
+// addresses to fresh pages, so the PMM reserves the physical pages
+// underneath them (see pmm_init): no PMM allocation may ever land
+// there, or the kernel would lose its identity mapping of a live page.
+const USER_LOAD_BASE: usize = 33554432; // 0x2000000: user-program load base
+const USER_LOAD_SIZE: usize = 67108864; // 64 MiB load region (Phase D: crypto heaps)
+const USER_HEAP_SIZE: usize = 1048576; // 0x100000: default 1 MiB heap after the image
+const USER_HEAP_MAX: usize = 58720256; // Phase D: PT_NOTE may request up to 56 MiB heap (crypto programs: Ferra bump allocator never reuses Vec allocations, and one P-256 scalar multiplication allocates tens of MiB of limb Vecs)
+const USER_ARGV_ADDR: usize = 100663296; // 0x6000000: F6 argv page (one page, see F6.md D2)
+// F8: the httpd shared region [USER_HTTPD_SHARED_ADDR,
+// +USER_HTTPD_SHARED_PAGES * 4096). Page 0 is the control block
+// (listen socket, port, root, task->slot map, slot->socket
+// table); pages 1..7 are the per-connection 2048-byte buffers
+// (one per child socket, 7 = NET_MAX_SOCKS - 1). Mapped user
+// RW by main at httpd startup; reserved in the PMM like the
+// argv page (F6 D2). Layout is documented in F8.md (D5).
+const USER_HTTPD_SHARED_ADDR: usize = 100667392; // 0x6001000
+const USER_HTTPD_SHARED_PAGES: usize = 8;
+const HTTPD_SH_LISTEN: usize = 0; // listen socket index + 1 (0 = not listening)
+const HTTPD_SH_PORT: usize = 1; // configured port
+const HTTPD_SH_ROOT_LEN: usize = 2; // root path length (bytes)
+const HTTPD_SH_ROOT: usize = 3; // root path bytes (words 3..10, max 64)
+const HTTPD_SH_REQS: usize = 11; // requests served so far
+const HTTPD_SH_MAP: usize = 16; // task id -> slot + 1 (words 16..31, 0 = unassigned)
+const HTTPD_SH_SLOT_SOCK: usize = 32; // slot -> child socket + 1 (words 32..38, 0 = free)
+const USER_STACK_SIZE: usize = 65536; // 64 KiB stack (inside .bss, see user/hello/hello.ld)
+// Phase E: framebuffer + shared-memory user VA windows. Like the
+// load/argv/httpd regions, the physical pages underneath are
+// PMM-reserved (pmm_init) and pt_clone gives every process private
+// PTs covering them, so SYS_GPU / SYS_SHM only ever write leaf PTEs
+// (the syscall handler never allocates). FB window: 4 MiB at
+// 0x6200000 (1024x768x4 = 3 MiB used). SHM arena: 4 slots x 4 MiB
+// at 0x6600000 (slot i maps at USER_SHM_ADDR + i*4MiB in every
+// process that maps it — same VA, different page tables).
+const USER_FB_ADDR: usize = 102760448; // 0x6200000
+const USER_FB_SIZE: usize = 4194304; // 4 MiB window
+const USER_SHM_ADDR: usize = 106954752; // 0x6600000
+const USER_SHM_SLOTS: usize = 4;
+const USER_SHM_SLOT_SIZE: usize = 8388608; // 8 MiB per object max (shell canvas spans displays)
+const USER_FB2_ADDR: usize = 140509184; // 0x8600000 second display FB
+const FB_WIDTH: usize = 1024;
+const FB_HEIGHT: usize = 768;
+const FB_MAX_W: usize = 1280; // Group 1 largest scanout mode
+const FB_MAX_H: usize = 800;
+
+// Phase B edition config (FEROS.md §17): these three constants are
+// the kernel side of an edition declaration (editions/*.toml).
+// tools/edition.py rewrites exactly these lines in a generated copy
+// of this file (build/<edition>/kernel-main.fer) and the build
+// compiles that copy, so the declaration genuinely selects what the
+// kernel initialises/runs. The defaults below are the Server
+// edition, so the assembled kernel source defaults to the Server edition.
+// EDITION_NET=false: virtio-net + the TCP/IP stack are never
+// initialised (F7/F8 network tests skip). EDITION_HTTPD_AUTOSTART=
+// false: /bin/httpd is not loaded at boot even if installed.
+// EDITION_GPU=true (Desktop): the Phase E virtio-gpu / virtio-input
+// drivers initialise when the devices are present; Server leaves
+// them untouched even if QEMU presents them.
+const EDITION_NAME: &str = "server";
+const EDITION_NET: bool = true;
+const EDITION_HTTPD_AUTOSTART: bool = true;
+const EDITION_GPU: bool = false;
+
+// ---- Serial (COM1) + VGA output ----
+
+fn serial_write_byte(b: u8) {
+    // SAFETY: ring-0 port I/O; port/value are kernel-chosen, no user data.
+    unsafe {
+        // Wait for the transmit-holding register to be empty (LSR bit 5).
+        loop {
+            let mut status: u8 = 0;
+            asm!("in al, dx", in("dx") COM1_LSR, out("al") status);
+            if status & 32u8 != 0u8 {
+                break;
+            }
+        }
+        asm!("out dx, al", in("dx") COM1_DATA, in("al") b);
+    }
+}
+
+fn serial_write(s: &str) {
+    let mut i = 0;
+    while i < s.len() {
+        serial_write_byte(s[i] as u8);
+        i += 1;
+    }
+}
+
+fn serial_write_hex(v0: u64) {
+    let digits = "0123456789abcdef";
+    let mut i = 0;
+    while i < 16 {
+        let shift = 60 - i * 4;
+        let idx = ((v0 >> shift) & 15u64) as usize;
+        serial_write_byte(digits[idx] as u8);
+        i += 1;
+    }
+}
+
+fn serial_write_dec(v0: u64) {
+    // Decimal, no leading zeros. Divisor starts at 10^18 (fits in i64):
+    // u64 division in Ferra 3.1.0 is signed, so a 10^19 divisor (which
+    // wraps negative as i64) would break this (see F1.md).
+    let mut v = v0;
+    let mut div = 1000000000000000000u64;
+    let mut started = false;
+    while div >= 1u64 {
+        let d = v / div;
+        if d != 0u64 || started || div == 1u64 {
+            serial_write_byte(48u8 + d as u8);
+            started = true;
+        }
+        v = v % div;
+        div = div / 10u64;
+    }
+}
+
+// Group 4: boot flags word in kernel/boot.s (bit 0 = UEFI
+// loader entry). Under UEFI there is no VGA text mode; the
+// GOP framebuffer replaces it, so VGA writes are skipped.
+fn boot_flags() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, feros_boot_flags", out("rax") v);
+    }
+    read_usize_at(v)
+}
+
+fn boot_is_uefi() -> bool {
+    boot_flags() & 1 != 0
+}
+
+fn vga_write_at(s: &str, row: usize) {
+    if boot_is_uefi() {
+        return;
+    }
+    // SAFETY: VGA text buffer MMIO at a fixed physical address; index bounded by string length/row width.
+    unsafe {
+        let vga = VGA_BASE as *mut u16;
+        let mut i = 0;
+        while i < s.len() {
+            // 7 << 8 = light grey on black (0x07 attribute byte); volatile:
+            // the write must happen.
+            vga.offset((row * 80 + i as usize) as isize)
+                .write_volatile((7u16 << 8) | (s[i] as u16));
+            i += 1;
+        }
+    }
+}
+
+fn vga_write(s: &str) {
+    vga_write_at(s, 0);
+}
+
+// ---- Halt and test exit ----
+
+// The kernel's normal halt path: sleep forever. With interrupts
+// disabled (the boot state) hlt sleeps forever; once the timer
+// interrupt exists (F2) each interrupt wakes the CPU and it re-halts.
+fn halt_forever() {
+    loop {
+        // SAFETY: ring-0 hlt; interrupt/halt state is kernel-managed here.
+        unsafe {
+            asm!("hlt");
+        }
+    }
+}
+
+// TEST HARNESS ONLY. Writes the QEMU isa-debug-exit port so QEMU exits
+// with a code the harness can read: pass -> value 16 -> exit 33 (0x21),
+// fail -> value 0 -> exit 1. On real hardware the port is undecoded and
+// the write is harmless. This is the ONLY place the kernel touches the
+// debug-exit port; the normal kernel path is halt_forever() above, and
+// test_exit falls through to it after the write.
+fn test_exit(pass: bool) {
+    let mut code: u8 = 0;
+    if pass {
+        code = 16u8;
+    }
+    // SAFETY: ring-0 port I/O; port/value are kernel-chosen, no user data.
+    unsafe {
+        asm!("out dx, al", in("dx") DEBUG_EXIT_PORT, in("al") code);
+    }
+    halt_forever();
+}
+
+// ---- Linker/runtime symbol addresses (via lea, not mov) ----
+// __ferra_heap_start / __ferra_heap_end / __ferra_stack_top are absolute
+// symbols emitted by the Ferra runtime (V3.1.md §6.1). `mov rax, sym`
+// would LOAD from the address; `lea rax, sym` yields the address itself.
+// There is no `extern` in Ferra, so asm! + lea is the sanctioned way
+// to read these link-time constants from Ferra code.
+
+fn symbol_heap_start() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, __ferra_heap_start", out("rax") v);
+    }
+    v
+}
+
+fn symbol_heap_end() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, __ferra_heap_end", out("rax") v);
+    }
+    v
+}
+
+// ---- Raw memory access helpers (absolute addresses) ----
+
+fn read_u8_at(addr: usize) -> u8 {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe { (addr as *const u8).read() }
+}
+
+fn write_u8_at(addr: usize, v: u8) {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe { (addr as *mut u8).write(v); }
+}
+
+fn read_u16_at(addr: usize) -> u16 {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe { (addr as *const u16).read() }
+}
+
+fn write_u16_at(addr: usize, v: u16) {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe { (addr as *mut u16).write(v); }
+}
+
+fn read_u32_at(addr: usize) -> u32 {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe { (addr as *const u32).read() }
+}
+
+fn write_u32_at(addr: usize, v: u32) {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe { (addr as *mut u32).write(v); }
+}
+
+fn read_u64_at(addr: usize) -> u64 {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe { (addr as *const u64).read() }
+}
+
+fn write_u64_at(addr: usize, v: u64) {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe { (addr as *mut u64).write(v); }
+}
+
+fn read_usize_at(addr: usize) -> usize {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe { (addr as *const usize).read() }
+}
+
+fn write_usize_at(addr: usize, v: usize) {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe { (addr as *mut usize).write(v); }
+}
+
+fn zero_page(addr: usize) {
+    let mut i: usize = 0;
+    while i < 512 {
+        write_u64_at(addr + i * 8, 0u64);
+        i += 1;
+    }
+}
+
+// ---- Boot memory map ----
+// The bootloader hands the kernel a memory map: PVH (QEMU -kernel)
+// gives an hvm_start_info struct, Multiboot2 (GRUB) gives tags.
+// Both describe usable RAM as (base, length, type) entries with
+// type 1 = usable RAM. F1 reads the map through ferra_boot_info().
+
+// Note: Vec of a user struct is not supported by Ferra 3.1.0 codegen,
+// so the regions are two parallel Vec<u64> (bases, lens).
+struct BootMem {
+    bases: Vec<u64>,
+    lens: Vec<u64>,
+    ok: bool,
+    slot: u8,
+}
+
+// Slot the bootloader actually loaded, from the kernel command
+// line token feros.slot=a|b (GRUB Multiboot2 tag type 1, or the
+// PVH cmdline pointer for QEMU -kernel -append). 0 = not given.
+fn cmdline_slot() -> u8 {
+    let info = ferra_boot_info();
+    if info == 0 {
+        return 0u8;
+    }
+    let mut cmd: usize = 0;
+    let mut cmd_len: usize = 0;
+    if read_u32_at(info) == PVH_MAGIC {
+        cmd = read_u64_at(info + 24) as usize;
+        cmd_len = 256;
+    } else {
+        let total = read_u32_at(info) as usize;
+        if total <= 8 || total >= 1048576 {
+            return 0u8;
+        }
+        let mut off: usize = 8;
+        while off + 8 <= total {
+            let tag_type = read_u32_at(info + off);
+            let tag_size = read_u32_at(info + off + 4) as usize;
+            if tag_type == 0u32 || tag_size < 8 || off + tag_size > total {
+                break;
+            }
+            if tag_type == 1u32 {
+                cmd = info + off + 8;
+                cmd_len = tag_size - 8;
+                break;
+            }
+            off += ((tag_size + 7) / 8) * 8;
+        }
+    }
+    if cmd == 0 {
+        return 0u8;
+    }
+    // Scan for "feros.slot=" followed by a|b.
+    let pat = "feros.slot=";
+    let mut i: usize = 0;
+    while i + 12 <= cmd_len {
+        let mut j: usize = 0;
+        let mut same = true;
+        while j < 11 {
+            if read_u8_at(cmd + i + j) != pat[j] as u8 {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            let c = read_u8_at(cmd + i + 11);
+            if c == 97u8 || c == 98u8 {
+                return c;
+            }
+            return 0u8;
+        }
+        if read_u8_at(cmd + i) == 0u8 {
+            break;
+        }
+        i += 1;
+    }
+    0u8
+}
+
+// Group 3: feros.encrypt=1 on the kernel command line asks
+// for disk encryption to be enabled at this boot (setup).
+fn cmdline_has_encrypt() -> bool {
+    let info = ferra_boot_info();
+    if info == 0 {
+        return false;
+    }
+    let mut cmd: usize = 0;
+    let mut cmd_len: usize = 0;
+    if read_u32_at(info) == PVH_MAGIC {
+        cmd = read_u64_at(info + 24) as usize;
+        cmd_len = 256;
+    } else {
+        let total = read_u32_at(info) as usize;
+        if total <= 8 || total >= 1048576 {
+            return false;
+        }
+        let mut off: usize = 8;
+        while off + 8 <= total {
+            let tag_type = read_u32_at(info + off);
+            let tag_size = read_u32_at(info + off + 4) as usize;
+            if tag_type == 0u32 || tag_size < 8 || off + tag_size > total {
+                break;
+            }
+            if tag_type == 1u32 {
+                cmd = info + off + 8;
+                cmd_len = tag_size - 8;
+                break;
+            }
+            off += ((tag_size + 7) / 8) * 8;
+        }
+    }
+    if cmd == 0 {
+        return false;
+    }
+    let pat = "feros.encrypt=1";
+    let mut i: usize = 0;
+    while i + 15 <= cmd_len {
+        let mut j: usize = 0;
+        let mut same = true;
+        while j < 15 {
+            if read_u8_at(cmd + i + j) != pat[j] as u8 {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        if read_u8_at(cmd + i) == 0u8 {
+            break;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_boot_mem() -> BootMem {
+    // Ferra 3.1.0 codegen bug (found in F1): calling a method on a Vec
+    // stored in a struct field (out.bases.push(...)) drops and zeroes
+    // the field after the call. So the regions are collected in LOCAL
+    // Vecs and moved into the struct once, at the end (see F1.md).
+    let mut bases: Vec<u64> = Vec::new();
+    let mut lens: Vec<u64> = Vec::new();
+    let mut ok = false;
+    let info = ferra_boot_info();
+    if info != 0 {
+        let word0 = read_u32_at(info);
+        if word0 == PVH_MAGIC {
+            // PVH hvm_start_info: magic u32 @0, version u32 @4, flags u32 @8,
+            // nr_modules u32 @12, modlist u64 @16, cmdline u64 @24, rsdp u64 @32,
+            // memmap_paddr u64 @40, memmap_entries u32 @48.
+            let map_addr = read_u64_at(info + 40) as usize;
+            let entries = read_u32_at(info + 48) as usize;
+            if map_addr != 0 && entries != 0 {
+                let mut i: usize = 0;
+                while i < entries {
+                    // entry: addr u64 @0, size u64 @8, type u32 @16 (24 bytes).
+                    let e = map_addr + i * 24;
+                    let etype = read_u32_at(e + 16);
+                    if etype == 1u32 {
+                        bases.push(read_u64_at(e));
+                        lens.push(read_u64_at(e + 8));
+                    }
+                    i += 1;
+                }
+                ok = true;
+            }
+        } else {
+            // Multiboot2 info: total_size u32 @0, reserved u32 @4, then
+            // tags (type u32, size u32, ...) from offset 8. Tag type 6
+            // is the memory map: entry_size u32 @+8, entry_version u32
+            // @+12, entries from +16, each entry_size bytes (base u64 @0,
+            // length u64 @8, type u32 @16).
+            let total_size = word0 as usize;
+            if total_size > 8 && total_size < 1048576 && read_u32_at(info + 4) == 0u32 {
+                let mut off: usize = 8;
+                let mut bad = false;
+                while off + 8 <= total_size {
+                    let tag_type = read_u32_at(info + off);
+                    let tag_size = read_u32_at(info + off + 4) as usize;
+                    if tag_type == 0u32 {
+                        break;
+                    }
+                    if tag_size < 8 || off + tag_size > total_size {
+                        bad = true;
+                        break;
+                    }
+                    if tag_type == 6u32 {
+                        let entry_size = read_u32_at(info + off + 8) as usize;
+                        if entry_size >= 24 {
+                            let mut eoff = off + 16;
+                            while eoff + 24 <= off + tag_size {
+                                let etype = read_u32_at(info + eoff + 16);
+                                if etype == 1u32 {
+                                    bases.push(read_u64_at(info + eoff));
+                                    lens.push(read_u64_at(info + eoff + 8));
+                                }
+                                eoff += entry_size;
+                            }
+                        }
+                    }
+                    off += (tag_size + 7usize) & 18446744073709551608usize;
+                }
+                if !bad {
+                    ok = true;
+                }
+            }
+        }
+    }
+    BootMem {
+        bases: bases,
+        lens: lens,
+        ok: ok,
+        slot: cmdline_slot(),
+    }
+}
+
+// Group 4: GOP framebuffer from the Multiboot2 framebuffer
+// tag (type 8), written by the EFI loader (GRUB can also
+// provide it). out words: 0 base, 1 pitch bytes, 2 width,
+// 3 height, 4 bpp, 5 pixel format (0 RGBX, 1 BGRX; FerOS
+// extension word at tag+32, 1 assumed when absent),
+// 6 pixels per scanline. False when no tag / not direct RGB.
+fn boot_gop_info(out: usize) -> bool {
+    let info = ferra_boot_info();
+    if info == 0 || read_u32_at(info) == PVH_MAGIC {
+        return false;
+    }
+    let total = read_u32_at(info) as usize;
+    if total <= 8 || total >= 1048576 {
+        return false;
+    }
+    let mut off: usize = 8;
+    while off + 8 <= total {
+        let tag_type = read_u32_at(info + off);
+        let tag_size = read_u32_at(info + off + 4) as usize;
+        if tag_type == 0u32 || tag_size < 8 || off + tag_size > total {
+            break;
+        }
+        if tag_type == 8u32 && tag_size >= 32 {
+            if read_u8_at(info + off + 29) != 1u8 {
+                return false; // not direct RGB
+            }
+            write_usize_at(out, read_u64_at(info + off + 8) as usize);
+            write_usize_at(out + 8, read_u32_at(info + off + 16) as usize);
+            write_usize_at(out + 16, read_u32_at(info + off + 20) as usize);
+            write_usize_at(out + 24, read_u32_at(info + off + 24) as usize);
+            write_usize_at(out + 32, read_u8_at(info + off + 28) as usize);
+            if tag_size >= 40 {
+                write_usize_at(out + 40, read_u32_at(info + off + 32) as usize);
+                write_usize_at(out + 48, read_u32_at(info + off + 36) as usize);
+            } else {
+                write_usize_at(out + 40, 1);
+                write_usize_at(out + 48, read_u32_at(info + off + 16) as usize / 4);
+            }
+            return read_usize_at(out) != 0 && read_usize_at(out + 16) != 0;
+        }
+        off += ((tag_size + 7) / 8) * 8;
+    }
+    false
+}

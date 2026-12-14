@@ -1,0 +1,229 @@
+// ---- Group 4: Intel e1000 network driver ----
+// 82540EM (8086:100E, QEMU -device e1000) and 82574L
+// (8086:10D3, QEMU e1000e) register-compatible subset: BAR0
+// MMIO, 32-entry RX/TX descriptor rings, polled completion
+// (interrupts masked, like virtio-net). It is a net backend:
+// net_init falls back to e1000 when no virtio-net exists, and
+// the TCP/IP stack runs unchanged — RX buffers keep the
+// virtio layout (frame at buffer+10) so net_rx_process is
+// shared; only collect/re-arm/TX-publish branch on
+// DRV_NET_KIND. Limits: no checksum/TSO offload, no VLAN, no
+// MSI, bus 0 / function 0 only, one TX frame at a time.
+
+const E1000_RING: usize = 32;
+
+fn e1000_reg(drv: usize, off: usize) -> u32 {
+    let hw = st_get(drv, DRV_HW);
+    read_u32_at(st_get(hw, HW_E1000_BASE) + off)
+}
+
+fn e1000_set_reg(drv: usize, off: usize, v: u32) {
+    let hw = st_get(drv, DRV_HW);
+    write_u32_at(st_get(hw, HW_E1000_BASE) + off, v);
+}
+
+// EEPROM word read (EERD), for MAC when RAL/RAH are unset.
+fn e1000_eeprom(drv: usize, addr: u32) -> u32 {
+    e1000_set_reg(drv, 20, 1u32 | (addr << 8));
+    let mut n: usize = 0;
+    loop {
+        let v = e1000_reg(drv, 20);
+        if v & 16u32 != 0u32 {
+            return v >> 16;
+        }
+        n += 1;
+        if n > 1000000 {
+            return 0u32;
+        }
+    }
+}
+
+fn e1000_init(drv: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    // Find 8086:100E / 100F / 10D3 on bus 0.
+    let mut found: usize = 32;
+    let mut dev: usize = 0;
+    while dev < 32 {
+        let id = pci_read(0, dev, 0, 0);
+        if (id & 65535u32) == 32902u32 {
+            let d = id >> 16;
+            if d == 4110u32 || d == 4111u32 || d == 4307u32 {
+                found = dev;
+                break;
+            }
+        }
+        dev += 1;
+    }
+    if found >= 32 {
+        return false;
+    }
+    let base = pci_mmio_bar(found, 0);
+    if base == 0 {
+        return false;
+    }
+    let cmd = pci_read(0, found, 0, 4);
+    pci_write(0, found, 0, 4, cmd | 6u32);
+    if !mmio_map(pt, &mut *pmm, base, 32768) {
+        return false;
+    }
+    let hw = hw_ensure(drv, &mut *pmm);
+    let rxdesc = pmm.alloc_pages(1);
+    let txdesc = pmm.alloc_pages(1);
+    let rxbufs = pmm.alloc_pages(16);
+    let txbuf = pmm.alloc_pages(1);
+    let sockbufs = pmm.alloc_pages(16);
+    if hw == 0 || rxdesc == 0 || txdesc == 0 || rxbufs == 0
+        || txbuf == 0 || sockbufs == 0
+    {
+        return false;
+    }
+    zero_page(rxdesc);
+    zero_page(txdesc);
+    let mut zp: usize = 0;
+    while zp < 16 {
+        zero_page(rxbufs + zp * 4096);
+        zero_page(sockbufs + zp * 4096);
+        zp += 1;
+    }
+    zero_page(txbuf);
+    st_set(hw, HW_E1000_BASE, base);
+    st_set(hw, HW_E1000_RXDESC, rxdesc);
+    st_set(hw, HW_E1000_TXDESC, txdesc);
+    st_set(hw, HW_E1000_RX_TAIL, 0);
+    st_set(hw, HW_E1000_TX_TAIL, 0);
+    // Reset, then set link up (SLU). Interrupts stay masked.
+    e1000_set_reg(drv, 0, e1000_reg(drv, 0) | 67108864u32); // CTRL.RST
+    let mut n: usize = 0;
+    while e1000_reg(drv, 0) & 67108864u32 != 0u32 && n < 1000000 {
+        n += 1;
+    }
+    e1000_set_reg(drv, 216, 4294967295u32); // IMC: mask all
+    let _icr = e1000_reg(drv, 192); // clear pending
+    e1000_set_reg(drv, 0, e1000_reg(drv, 0) | 64u32); // CTRL.SLU
+    // MAC from RAL0/RAH0, else EEPROM words 0-2.
+    let mut ral = e1000_reg(drv, 21504); // 0x5400
+    let mut rah = e1000_reg(drv, 21508); // 0x5404
+    if ral == 0u32 && rah & 65535u32 == 0u32 {
+        let w0 = e1000_eeprom(drv, 0u32);
+        let w1 = e1000_eeprom(drv, 1u32);
+        let w2 = e1000_eeprom(drv, 2u32);
+        ral = w0 | (w1 << 16);
+        rah = w2;
+    }
+    e1000_set_reg(drv, 21504, ral);
+    e1000_set_reg(drv, 21508, (rah & 65535u32) | 2147483648u32); // AV
+    // Clear the multicast table (128 entries at 0x5200).
+    let mut i: usize = 0;
+    while i < 128 {
+        e1000_set_reg(drv, 20992usize + i * 4, 0u32);
+        i += 1;
+    }
+    // RX ring: descriptors point at rxbufs+i*2048+10 (the
+    // virtio-net header offset the stack expects).
+    i = 0;
+    while i < E1000_RING {
+        write_u64_at(rxdesc + i * 16, (rxbufs + i * 2048 + 10) as u64);
+        i += 1;
+    }
+    e1000_set_reg(drv, 10240, (rxdesc & 4294967295) as u32); // RDBAL
+    e1000_set_reg(drv, 10244, (rxdesc >> 32) as u32); // RDBAH
+    e1000_set_reg(drv, 10248, (E1000_RING * 16) as u32); // RDLEN
+    e1000_set_reg(drv, 10256, 0u32); // RDH
+    e1000_set_reg(drv, 10264, (E1000_RING - 1) as u32); // RDT
+    // RCTL: EN | BAM | SECRC (strip FCS), 2048-byte buffers.
+    e1000_set_reg(drv, 256, 2u32 | 32768u32 | 67108864u32);
+    // TX ring.
+    e1000_set_reg(drv, 14336, (txdesc & 4294967295) as u32); // TDBAL
+    e1000_set_reg(drv, 14340, (txdesc >> 32) as u32); // TDBAH
+    e1000_set_reg(drv, 14344, (E1000_RING * 16) as u32); // TDLEN
+    e1000_set_reg(drv, 14352, 0u32); // TDH
+    e1000_set_reg(drv, 14360, 0u32); // TDT
+    e1000_set_reg(drv, 1040, 10u32 | (8u32 << 10) | (6u32 << 20)); // TIPG
+    // TCTL: EN | PSP | CT=15 | COLD=64 (full duplex).
+    e1000_set_reg(drv, 1024, 2u32 | 8u32 | 240u32 | 262144u32);
+    let link = (e1000_reg(drv, 8) >> 1) & 1u32; // STATUS.LU
+    let mac = (ral as u64) | (((rah & 65535u32) as u64) << 32);
+    st_set(drv, DRV_NET_BASE, base);
+    st_set(drv, DRV_NET_RXBUFS, rxbufs);
+    st_set(drv, DRV_NET_TXBUF, txbuf);
+    st_set(drv, DRV_NET_SOCKBUFS, sockbufs);
+    st_set(drv, DRV_NET_KIND, 1);
+    let irq = (pci_read(0, found, 0, 60) & 255u32) as usize;
+    net_finish_init(drv, &mut *pmm, sockbufs, mac, link as usize, irq);
+    serial_write("e1000: dev=");
+    serial_write_dec(found as u64);
+    serial_write(" mac=0x");
+    serial_write_hex(mac);
+    serial_write(" link=");
+    serial_write_dec(link as u64);
+    serial_write("\r\n");
+    true
+}
+
+// RX collect (net_rx_collect backend): queue completed
+// descriptors into the shared RXQ; re-arm happens in
+// net_rx_process via e1000_rx_rearm. Caller holds NET_BUSY.
+fn e1000_rx_collect(drv: usize) {
+    let hw = st_get(drv, DRV_HW);
+    let rxdesc = st_get(hw, HW_E1000_RXDESC);
+    let mut tail = st_get(hw, HW_E1000_RX_TAIL);
+    loop {
+        let desc = rxdesc + tail * 16;
+        if read_u8_at(desc + 12) & 1u8 == 0u8 {
+            break; // DD clear: nothing received
+        }
+        let qtail = st_get(drv, DRV_NET_RXQ_TAIL);
+        let qhead = st_get(drv, DRV_NET_RXQ_HEAD);
+        if (qtail + 1) % NET_RX_BUFS == qhead {
+            break; // RXQ full: leave descriptor for next poll
+        }
+        let len = read_u16_at(desc + 8) as usize;
+        st_set(drv, DRV_NET_RXQ + qtail * 2, tail);
+        // +10: net_rx_process expects the virtio header offset.
+        st_set(drv, DRV_NET_RXQ + qtail * 2 + 1, len + 10);
+        st_set(drv, DRV_NET_RXQ_TAIL, (qtail + 1) % NET_RX_BUFS);
+        tail = (tail + 1) % E1000_RING;
+    }
+    st_set(hw, HW_E1000_RX_TAIL, tail);
+}
+
+fn e1000_rx_rearm(drv: usize, id: usize) {
+    let hw = st_get(drv, DRV_HW);
+    let rxdesc = st_get(hw, HW_E1000_RXDESC);
+    write_u8_at(rxdesc + id * 16 + 12, 0u8); // clear DD
+    e1000_set_reg(drv, 10264, id as u32); // RDT
+}
+
+// TX publish (net_tx_publish_locked backend): frame is at
+// DRV_NET_TXBUF+10, total_len includes the 10-byte virtio
+// header offset. Caller holds NET_BUSY.
+fn e1000_tx_locked(drv: usize, total_len: usize) -> bool {
+    let hw = st_get(drv, DRV_HW);
+    let txdesc = st_get(hw, HW_E1000_TXDESC);
+    let txbuf = st_get(drv, DRV_NET_TXBUF);
+    let tail = st_get(hw, HW_E1000_TX_TAIL);
+    let desc = txdesc + tail * 16;
+    write_u64_at(desc, (txbuf + 10) as u64);
+    write_u16_at(desc + 8, (total_len - 10) as u16);
+    write_u8_at(desc + 10, 0u8); // CSO
+    write_u8_at(desc + 11, 11u8); // CMD: EOP | IFCS | RS
+    write_u8_at(desc + 12, 0u8); // STA
+    write_u8_at(desc + 13, 0u8); // CSS
+    write_u16_at(desc + 14, 0u16);
+    let new_tail = (tail + 1) % E1000_RING;
+    st_set(hw, HW_E1000_TX_TAIL, new_tail);
+    e1000_set_reg(drv, 14360, new_tail as u32); // TDT
+    let mut n: usize = 0;
+    while read_u8_at(desc + 12) & 1u8 == 0u8 {
+        n += 1;
+        if n > 5000000 {
+            st_set(
+                drv,
+                DRV_NET_TX_TIMEOUTS,
+                st_get(drv, DRV_NET_TX_TIMEOUTS) + 1,
+            );
+            return false;
+        }
+    }
+    st_set(drv, DRV_NET_TX_COUNT, st_get(drv, DRV_NET_TX_COUNT) + 1);
+    true
+}

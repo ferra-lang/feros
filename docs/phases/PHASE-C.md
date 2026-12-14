@@ -251,15 +251,33 @@ boot.conf), then boot A and observe
 `A/B fallback: slot b failed, falling back to slot a` with
 `kernel-status` showing `active=a`.
 
-**What is missing:** no FerOS bootloader reads boot.conf or
-selects a slot. GRUB cannot read FerFS, and the ISO kernel is
-fixed. In the gate the host script plays the bootloader (reads
-boot.conf from the image, sets `booted=`, extracts and boots
-the slot). The slot storage, activation state machine, failure
-counting, and fallback bookkeeping in the kernel are real and
-demonstrated; boot-time slot *selection* needs bootloader work
-(a FerFS-reading boot stub or a raw-sector boot.conf mirror)
-and is not done.
+**Update (Group 2, 2026-12-14): GRUB now selects the slot.**
+`boot/grub/grub.cfg` sources a mirror of boot.conf from the
+GRUB-readable boot filesystem (the fixed 128-byte format is
+valid GRUB script: `active=`/`booted=`/`tries=` assignments
+plus `#` padding), selects the active slot — or the previous
+slot when `tries>=1` (rollback) — loads
+`/boot/feros-<slot>.elf`, and passes `feros.slot=<slot>` on
+the Multiboot2 command line. The kernel parses that token
+early (in `parse_boot_mem`, stashed via the Pmm, because the
+Multiboot2 info page is reused long before
+`boot_bookkeeping` runs) and records `booted=`/fallback in
+`/boot/boot.conf` on FerFS. `scripts/make-iso.sh` accepts
+slot kernels + boot.conf for an A/B ISO. Gated in
+`tests/qemu/group2.sh ab` (20/20: install both slots,
+activate B, GRUB boots B, arm fail-next, GRUB boots B and it
+fails with `tries=1`, GRUB rolls back to A and the kernel
+confirms `active=a`). The older Phase C gate above still
+plays the bootloader on the host; the Group 2 gate does not
+choose the slot. Remaining limit: FerOS cannot yet write the
+boot filesystem (no FAT/ext2/ISO9660 driver), so the
+boot.conf mirror on the boot filesystem must be synced by
+the installer/host from FerFS after activation/fallback;
+the selection and rollback decisions themselves are
+GRUB+kernel. `EXEC_MAX_ARGC` and shell token caps were
+raised 8 -> 16 in the same change: the kernel outgrew the
+5 chunk files that fit in the old argv limit, so
+`kernel-install` silently truncated the slot.
 
 ## 4. Firewall
 

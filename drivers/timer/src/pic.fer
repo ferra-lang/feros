@@ -1,0 +1,32 @@
+// ---- F2: PIC + PIT ----
+
+fn pic_remap() {
+    // Remap the 8259 PICs so hardware IRQs land on vectors 32-47
+    // instead of 8-15 (which collide with CPU exceptions).
+    // ICW1: initialise, edge-triggered, ICW4 needed.
+    outb(PIC1_CMD, 17u8);
+    outb(PIC2_CMD, 17u8);
+    // ICW2: vector offsets (master 32, slave 40).
+    outb(PIC1_DATA, 32u8);
+    outb(PIC2_DATA, 40u8);
+    // ICW3: master has a slave at IRQ2; slave cascade identity 2.
+    outb(PIC1_DATA, 4u8);
+    outb(PIC2_DATA, 2u8);
+    // ICW4: 8086 mode.
+    outb(PIC1_DATA, 1u8);
+    outb(PIC2_DATA, 1u8);
+    // OCW1: mask everything except IRQ0 (the timer) on the master;
+    // mask all slave IRQs (no slave device is used in F2).
+    outb(PIC1_DATA, 254u8);
+    outb(PIC2_DATA, 255u8);
+}
+
+fn timer_init() {
+    // F4: the timer driver init (FEROS.md §7.1). PIT channel 0,
+    // lobyte/hibyte, mode 3 (square wave). Divisor 11932:
+    // 1193182 / 11932 = 99.998 Hz (FEROS.md §5.3: 100 Hz).
+    outb(PIT_CMD, 54u8);
+    outb(PIT_CH0, (TIMER_DIVISOR & 255u16) as u8);
+    outb(PIT_CH0, (TIMER_DIVISOR >> 8) as u8);
+}
+

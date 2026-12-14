@@ -1,0 +1,55 @@
+// Phase C per-task arrays (16 entries each, indexed by task id),
+// in the scheduler page words past the F6/F8 fields:
+const TA_UID: usize = 324; // process uid (0 = root)
+const TA_GID: usize = 340; // process gid
+const TA_PML4: usize = 356; // per-process page-table root (0 = kernel tables)
+const TA_PROC: usize = 372; // process id: owning task of the address space
+const TA_LOGFD: usize = 388; // service log fd | tee-to-console bit << 16 (0 = console)
+const TA_LOADLIST: usize = 404; // ELF load page-list (2 pages) or 0
+const TA_SVC: usize = 420; // service index + 1 when supervised by init
+const TA_AUTH: usize = 436; // auth_pack(uid,gid) (set by SYS_AUTH, consumed by setuid/setpass)
+const ST_HALT_REQ: usize = 452; // SYS_HALT (root) asked main to stop the shell loop
+const ST_SUP: usize = 453; // supervisor state (service table) address
+const ST_RTC_EPOCH: usize = 454; // CMOS RTC epoch seconds at boot (0 = no RTC)
+const ST_RTC_TICK: usize = 455; // tick count when the RTC was read
+const ST_DEFER_REQ: usize = 456; // 1 = a deferred Phase C request awaits main
+const ST_DEFER_KIND: usize = 457; // 1 auth, 2 setpass, 3 firewall reload
+const ST_DEFER_CALLER: usize = 458;
+const ST_DEFER_A0: usize = 459; // user pointer (name)
+const ST_DEFER_A1: usize = 460; // user pointer (password)
+const ST_EXEC_UID: usize = 461; // exec_as target uid
+const ST_EXEC_GID: usize = 462; // exec_as target gid
+const ST_EXEC_SCRATCH: usize = 463; // kernel scratch page for exec argv copies
+const ST_CONSOLE_PROC: usize = 464; // process that owns console input (0 = any, early boot)
+const TA_WAIT: usize = 468; // per-task wait: child task id + 1 (0 = not waiting)
+const TA_STDIO: usize = 484; // Desktop UI: stdin ep+1 | (stdout ep+1) << 16 (0 = console)
+// Group 1: scheduler state is two pages now (words 500+).
+const TA_CPU: usize = 500; // per-task CPU ticks (timer IRQ charges current)
+const ST_RAM_TOTAL: usize = 516; // PMM total pages (main publishes)
+const ST_RAM_FREE: usize = 517; // PMM free pages (main publishes)
+const ST_SMP: usize = 518; // Group 3: SMP state page (0 = single CPU)
+const ST_ACPI: usize = 519; // Group 4: ACPI state page (0 = none)
+const ST_HALT_MODE: usize = 465; // SYS_HALT arg: 0 halt, 1 poweroff, 2 reboot
+const TA_CMD: usize = 520; // per-task command name, 4 words (32 bytes) each
+const TA_PARENT: usize = 584; // parent task id (0 = init/main)
+const TA_START: usize = 600; // start tick
+const TA_FG: usize = 616; // PTY foreground child task id + 1 (shells)
+const TA_PTY: usize = 632; // PTY flags | cols<<8 | rows<<24 (bit0 = line discipline)
+const ST_LOG: usize = 16; // schedule log: task ids in decision order
+const ST_LOG_CAP: usize = 64;
+const ST_TASKS: usize = 80; // task slots start here
+const TASK_STRIDE: usize = 12;
+// Per-task slot fields (word offsets within a slot).
+const TASK_SP: usize = 0; // saved stack pointer (top of the context)
+const TASK_STATE: usize = 1; // TASK_READY / TASK_SLEEPING / TASK_FINISHED / TASK_BLOCKED
+const TASK_ENTRY: usize = 2; // entry function address
+const TASK_WAKE: usize = 3; // wake tick (sleeping tasks)
+const TASK_STACK: usize = 4; // kernel stack page base (0 for task 0)
+const TASK_PRINTS: usize = 5; // characters printed (test tasks)
+const TASK_YIELDS: usize = 6; // yields performed
+const TASK_SLEEP: usize = 7; // measured sleep delta in ticks
+const TASK_RING: usize = 8; // F3: 0 = kernel task, 3 = ring-3 user task
+const TASK_KSTACK: usize = 9; // F3: kernel stack top (TSS rsp0 for ring-3 tasks)
+const TASK_EXIT: usize = 10; // F3: exit code (syscall exit arg, or 128+vec on a fault)
+const TASK_USTACK: usize = 11; // F3: user stack page base (0 for kernel tasks)
+

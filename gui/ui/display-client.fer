@@ -26,6 +26,49 @@ fn disp_shm_va() -> usize { disp_state(16) }
 fn disp_screen_w() -> usize { disp_state(24) }
 fn disp_screen_h() -> usize { disp_state(32) }
 fn disp_window() -> usize { disp_state(40) }
+// Display-info extension state (offsets 56..): count, primary
+// w/h/x, primary native w/h, second w/h, second native w/h,
+// layout, allowed-mode count + pairs.
+fn disp_count() -> usize { let v = disp_state(56); if v == 0 { 1 } else { v } }
+fn disp_prim_w() -> usize { let v = disp_state(64); if v == 0 { disp_screen_w() } else { v } }
+fn disp_prim_h() -> usize { let v = disp_state(72); if v == 0 { disp_screen_h() } else { v } }
+fn disp_prim_x() -> usize { disp_state(80) }
+fn disp_pref_w() -> usize { disp_state(88) }
+fn disp_pref_h() -> usize { disp_state(96) }
+fn disp2_w() -> usize { disp_state(104) }
+fn disp2_h() -> usize { disp_state(112) }
+fn disp_pref2_w() -> usize { disp_state(120) }
+fn disp_pref2_h() -> usize { disp_state(128) }
+fn disp_layout() -> usize { disp_state(136) }
+fn disp_mode_count() -> usize { disp_state(144) }
+fn disp_mode_w(i: usize) -> usize { disp_state(152usize + i * 16) }
+fn disp_mode_h(i: usize) -> usize { disp_state(160usize + i * 16) }
+
+// Parse a display-info payload at buf+base (see server
+// write_display_info). Also refreshes virtual screen size.
+fn disp_parse_info(buf: usize, base: usize) {
+    disp_set_state(24, get_u16(buf, base));
+    disp_set_state(32, get_u16(buf, base + 2));
+    disp_set_state(56, get_u16(buf, base + 4));
+    disp_set_state(64, get_u16(buf, base + 6));
+    disp_set_state(72, get_u16(buf, base + 8));
+    disp_set_state(80, get_u16(buf, base + 10));
+    disp_set_state(88, get_u16(buf, base + 12));
+    disp_set_state(96, get_u16(buf, base + 14));
+    disp_set_state(104, get_u16(buf, base + 16));
+    disp_set_state(112, get_u16(buf, base + 18));
+    disp_set_state(120, get_u16(buf, base + 20));
+    disp_set_state(128, get_u16(buf, base + 22));
+    disp_set_state(136, get_u16(buf, base + 24));
+    let mc = get_u16(buf, base + 26);
+    disp_set_state(144, mc);
+    let mut i: usize = 0;
+    while i < mc && i < 4 {
+        disp_set_state(152usize + i * 16, get_u16(buf, base + 28 + i * 4));
+        disp_set_state(160usize + i * 16, get_u16(buf, base + 30 + i * 4));
+        i += 1;
+    }
+}
 
 
 
@@ -111,6 +154,9 @@ fn disp_connect(desired_w: usize, desired_h: usize) -> i64 {
     // u32 framebuffer bytes, u32 shm id (Phase E extension).
     disp_set_state(24, get_u16(buf, 3));
     disp_set_state(32, get_u16(buf, 5));
+    if n >= 42 {
+        disp_parse_info(buf, 15);
+    }
     let shm_id = get_u32(buf, 11);
     disp_set_state(8, shm_id);
     let va = sys_call(SYS_SHM, 1, shm_id, 0);
@@ -211,4 +257,41 @@ fn disp_poll(buf: usize) -> i64 {
     }
     disp_set_state(48, rest);
     peek(buf, 0) as i64
+}
+
+// Group 1: ask the server to switch the scanout mode. The
+// server broadcasts ModeChanged (opcode 13, u16 w, u16 h).
+fn disp_set_mode(w: usize, h: usize) -> i64 {
+    disp_set_mode_disp(w, h, 0)
+}
+
+fn disp_set_mode_disp(w: usize, h: usize, disp: usize) -> i64 {
+    let tx = disp_tx();
+    put_u16(tx, 0, w);
+    put_u16(tx, 2, h);
+    put_u16(tx, 4, disp);
+    disp_send(12, 6)
+}
+
+// UI scale percent (100/125/150), shell client only.
+fn disp_set_scale(pct: usize) -> i64 {
+    let tx = disp_tx();
+    put_u16(tx, 0, pct);
+    disp_send(17, 2)
+}
+
+// Layout: 0 secondary right, 1 secondary left.
+fn disp_set_layout(layout: usize) -> i64 {
+    let tx = disp_tx();
+    put_u16(tx, 0, layout);
+    disp_send(18, 2)
+}
+
+// Group 1: move this client's window (opcode 14).
+fn disp_move_window(win: usize, x: usize, y: usize) -> i64 {
+    let tx = disp_tx();
+    put_u32(tx, 0, win);
+    put_u16(tx, 4, x);
+    put_u16(tx, 6, y);
+    disp_send(14, 8)
 }

@@ -63,7 +63,7 @@
 # kernel could read the memory map. One PD maps the first 1 GiB
 # identity-mapped with 2 MiB pages, which covers the kernel image,
 # the VGA buffer (0xB8000) and the page tables themselves. The
-# kernel replaces these tables with its own (kernel/main.fer,
+# kernel replaces these tables with its own (kernel/src/boot.fer,
 # pt_init: 4 KiB pages below 1 GiB, 2 MiB large pages above it up
 # to the 16 GiB MAX_MAP cap since Phase A) once the page
 # allocator runs; the stub tables only have to survive until
@@ -171,6 +171,9 @@ gdt_end:
 gdt_ptr:
     .word gdt_end - gdt - 1
     .long gdt
+gdt_ptr64:
+    .word gdt_end - gdt - 1
+    .quad gdt
 
 # --- 64-bit half: segments, then hand over to the generated _start ---
 # _start (Ferra runtime, built with --boot multiboot2) sets the stack
@@ -190,3 +193,167 @@ long_mode:
 .Lhang64:
     hlt
     jmp .Lhang64
+
+# --- Group 4: UEFI entry (boot/efi/efi-loader.c) ---
+# The EFI loader has already loaded the kernel at its linked
+# address, called ExitBootServices, and jumps here in 64-bit
+# long mode with paging on (firmware identity map), interrupts
+# off, RBX = Multiboot2-shaped boot-info pointer. The firmware
+# GDT is not ours (IDT gates name selector 0x08), so load the
+# kernel GDT and far-return into it, set data segments, mark
+# the UEFI boot flag (Ferra skips VGA text writes, which have
+# no framebuffer meaning under UEFI), then join _start exactly
+# like the Multiboot2/PVH path. RBX is never touched.
+    .globl efi_entry
+efi_entry:
+    cli
+    movq $1, feros_boot_flags(%rip)
+    lgdt gdt_ptr64(%rip)
+    pushq $0x08
+    leaq efi_long(%rip), %rax
+    pushq %rax
+    lretq
+efi_long:
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    mov %ax, %ss
+    jmp _start
+
+# --- Group 3: SMP AP trampoline + spinlock helpers ---
+# The trampoline blob is copied by the BSP to physical 0x8000
+# (SIPI vector 0x08) and patched through the ap_slot_* words
+# (kernel CR3, per-AP stack top, Ferra ap_main entry, IDT
+# descriptor pointer). It is position-dependent on 0x8000 by
+# construction: every absolute reference is 0x8000 + offset.
+# AP path: 16-bit real mode -> 32-bit protected (own GDT) ->
+# PAE/LME/paging with the kernel tables -> 64-bit, load the
+# kernel IDT, switch to the AP stack, call ap_main.
+    .section .text, "ax"
+    .globl ap_trampoline_start, ap_trampoline_end
+    .globl ap_slot_cr3, ap_slot_stack, ap_slot_entry, ap_slot_idt, ap_slot_gdt
+ap_trampoline_start:
+    .code16
+    cli
+    cld
+    xorw %ax, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movw $0x7f00, %sp
+    lgdt (0x8000 + ap_gdt_ptr - ap_trampoline_start)
+    movl %cr0, %eax
+    orl $1, %eax
+    movl %eax, %cr0
+    ljmp $0x08, $(0x8000 + ap32 - ap_trampoline_start)
+    .code32
+ap32:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl $0x7f00, %esp
+    movl (0x8000 + ap_slot_cr3 - ap_trampoline_start), %eax
+    movl %eax, %cr3
+    movl %cr4, %eax
+    orl $0x20, %eax
+    movl %eax, %cr4
+    movl $0xc0000080, %ecx
+    rdmsr
+    orl $0x100, %eax
+    wrmsr
+    movl %cr0, %eax
+    orl $0x80000000, %eax
+    movl %eax, %cr0
+    ljmp $0x18, $(0x8000 + ap64 - ap_trampoline_start)
+    .code64
+ap64:
+    movw $0x20, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movq (0x8000 + ap_slot_idt - ap_trampoline_start), %rax
+    lidt (%rax)
+    # Load the kernel GDT: IDT gates name selector 0x08, which
+    # must be the kernel 64-bit code segment, not this
+    # trampoline's 32-bit one, before interrupts can arrive.
+    movq (0x8000 + ap_slot_gdt - ap_trampoline_start), %rax
+    lgdt (%rax)
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    pushq $0x08
+    movq $(0x8000 + ap64b - ap_trampoline_start), %rax
+    pushq %rax
+    lretq
+ap64b:
+    movq (0x8000 + ap_slot_stack - ap_trampoline_start), %rsp
+    xorq %rbp, %rbp
+    movq (0x8000 + ap_slot_entry - ap_trampoline_start), %rax
+    call *%rax
+1:  hlt
+    jmp 1b
+    .balign 8
+ap_gdt:
+    .quad 0
+    .quad 0x00cf9a000000ffff
+    .quad 0x00cf92000000ffff
+    .quad 0x00209a0000000000
+    .quad 0x0000920000000000
+ap_gdt_end:
+ap_gdt_ptr:
+    .word ap_gdt_end - ap_gdt - 1
+    .long 0x8000 + ap_gdt - ap_trampoline_start
+ap_slot_cr3: .long 0
+    .balign 8
+ap_slot_stack: .quad 0
+ap_slot_entry: .quad 0
+ap_slot_idt: .quad 0
+ap_slot_gdt: .quad 0
+ap_trampoline_end:
+
+# Spinlock + atomic helpers (Ferra has no atomics; these are
+# called through the lea/call_entry pattern, arg in %rdi).
+    .globl smp_spin_lock, smp_spin_unlock, smp_atomic_inc
+smp_spin_lock:
+    movl $1, %eax
+2:  xchg %rax, (%rdi)
+    testq %rax, %rax
+    jz 3f
+    pause
+    movl $1, %eax
+    jmp 2b
+3:  ret
+smp_spin_unlock:
+    xorl %eax, %eax
+    xchg %rax, (%rdi)
+    ret
+smp_atomic_inc:
+    movl $1, %eax
+    lock xadd %rax, (%rdi)
+    ret
+
+# --- Group 3: Secure Boot groundwork placeholders ---
+# tools/sign-kernel.py patches these in the built ELF:
+# RSA-2048 modulus, Montgomery R^2 mod n, n' = -n^-1 mod 2^64,
+# and the PKCS#1 v1.5 SHA-256 signature over the kernel
+# .text+.rodata digest (see kernel/src/secureboot.fer).
+# All-zero signature = unsigned dev build.
+    .section .rodata, "a"
+    .balign 8
+    .globl feros_sig_pubkey, feros_sig_r2, feros_sig_nprime, feros_sig
+feros_sig_pubkey: .fill 256, 1, 0
+feros_sig_r2: .fill 256, 1, 0
+feros_sig_nprime: .quad 0
+feros_sig: .fill 256, 1, 0
+
+    .section .bss, "aw"
+    .balign 8
+    .globl feros_sb_scratch
+feros_sb_scratch: .fill 4096, 1, 0
+    .balign 8
+    .globl feros_boot_flags
+feros_boot_flags: .quad 0   # bit 0: booted via the UEFI loader

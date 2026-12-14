@@ -1,0 +1,44 @@
+// ---- F6: the filesystem lock (see F6.md D1) ----
+// The VFS layer (FerFS scratch pages, the fd table, the path
+// buffer) is shared state: two VFS operations running at once
+// corrupt each other silently (the F5 preemption race). The lock
+// serialises all VFS work. It is a try-lock, not a blocking lock:
+// the syscall handler runs in interrupt context and cannot sleep,
+// so a contended file syscall returns -11 (EAGAIN) and the caller
+// retries; main never blocks while holding the lock (it holds it
+// only across one bounded FS operation, the exec service), so a
+// spinning main always acquires it shortly.
+//   0 = free, 1 = held by a syscall in progress, 2 = held by main.
+
+// Syscall context (interrupts already disabled by the interrupt
+// gate): the check-and-set is atomic as it stands.
+fn vfs_lock_try_syscall(vfs: usize) -> bool {
+    if st_get(vfs, VFS_LOCK) == 0 {
+        st_set(vfs, VFS_LOCK, 1);
+        return true;
+    }
+    false
+}
+
+// Main's context (interrupts enabled): the check-and-set must be
+// atomic against a syscall, so interrupts are off for the few
+// instructions between the check and the set.
+fn vfs_lock_acquire_main(vfs: usize) -> bool {
+    disable_interrupts();
+    let mut ok = false;
+    if st_get(vfs, VFS_LOCK) == 0 {
+        st_set(vfs, VFS_LOCK, 2);
+        ok = true;
+    }
+    enable_interrupts();
+    ok
+}
+
+// Release from either context: a single word write, no
+// check-and-set, so no interrupt masking is needed. (Releasing
+// from syscall context must NOT re-enable interrupts: the
+// handler runs with IF clear.)
+fn vfs_lock_release(vfs: usize) {
+    st_set(vfs, VFS_LOCK, 0);
+}
+

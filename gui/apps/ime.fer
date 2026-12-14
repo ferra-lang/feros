@@ -1,0 +1,368 @@
+// ime.fer — Vietnamese Telex + VNI input method (Group 1).
+// Included into the desktop shell. Characters commit
+// immediately into the target buffer (no preedit): a tone or
+// modifier key rewrites the vowel already in the buffer to
+// its precomposed form, which the Inter atlas renders.
+// F9 / Ctrl+Space toggles off/Telex/VNI (F_IME: 0/1/2),
+// F10 switches Telex<->VNI. Password fields never use it.
+//
+// Families: 0 a, 1 ă, 2 â, 3 e, 4 ê, 5 i, 6 o, 7 ô, 8 ơ,
+// 9 u, 10 ư, 11 y. Tones: 1 sắc, 2 huyền, 3 hỏi, 4 ngã,
+// 5 nặng. Telex: s f r x j tones; aa/aw/ee/oo/ow/uw/dd
+// modifiers. VNI: 1-5 tones, 6 circumflex, 7 horn, 8 breve,
+// 9 đ. Repeating a tone/modifier key escapes it (literal).
+
+fn ime_base_cp(fam: usize) -> usize {
+    let t: [u64; 12] = [
+        97u64, 259u64, 226u64, 101u64, 234u64, 105u64, 111u64,
+        244u64, 417u64, 117u64, 432u64, 121u64,
+    ];
+    let tp: usize = unsafe { (&raw const t[0]) as usize };
+    read_u64(tp + fam * 8) as usize
+}
+
+fn ime_tone_cp(fam: usize, tone: usize) -> usize {
+    // tone 1..5 per family (lowercase precomposed).
+    let t: [u64; 60] = [
+        225u64, 224u64, 7843u64, 227u64, 7841u64, // a
+        7855u64, 7857u64, 7859u64, 7861u64, 7863u64, // ă
+        7845u64, 7847u64, 7849u64, 7851u64, 7853u64, // â
+        233u64, 232u64, 7867u64, 7869u64, 7865u64, // e
+        7871u64, 7873u64, 7875u64, 7877u64, 7879u64, // ê
+        237u64, 236u64, 7881u64, 297u64, 7883u64, // i
+        243u64, 242u64, 7887u64, 245u64, 7885u64, // o
+        7889u64, 7891u64, 7893u64, 7895u64, 7897u64, // ô
+        7899u64, 7901u64, 7903u64, 7905u64, 7907u64, // ơ
+        250u64, 249u64, 7911u64, 361u64, 7909u64, // u
+        7913u64, 7915u64, 7917u64, 7919u64, 7921u64, // ư
+        253u64, 7923u64, 7927u64, 7929u64, 7925u64, // y
+    ];
+    let tp: usize = unsafe { (&raw const t[0]) as usize };
+    read_u64(tp + (fam * 5 + tone - 1) * 8) as usize
+}
+
+fn ime_upper_cp(cp: usize) -> usize {
+    if cp >= 256 {
+        cp - 1
+    } else if cp >= 224 {
+        cp - 32
+    } else {
+        cp
+    }
+}
+
+// Identify a codepoint: returns fam | tone<<8 | upper<<16,
+// or 999 for non-vowels. đ/Đ return fam 12.
+fn ime_identify(cp: usize) -> usize {
+    if cp == 273 {
+        return 12;
+    }
+    if cp == 272 {
+        return 65548;
+    }
+    let mut fam: usize = 0;
+    while fam < 12 {
+        let base = ime_base_cp(fam);
+        if cp == base {
+            return fam;
+        }
+        if cp == ime_upper_cp(base) && base >= 97 {
+            return fam + 65536;
+        }
+        let mut tone: usize = 1;
+        while tone <= 5 {
+            let tcp = ime_tone_cp(fam, tone);
+            if cp == tcp {
+                return fam + tone * 256;
+            }
+            if cp == ime_upper_cp(tcp) {
+                return fam + tone * 256 + 65536;
+            }
+            tone += 1;
+        }
+        fam += 1;
+    }
+    999
+}
+
+// Decode the UTF-8 char at byte offset i (len bytes total).
+// Returns cp | charlen<<24.
+fn ime_decode(p: usize, i: usize, len: usize) -> usize {
+    let b0 = peek(p, i) as usize;
+    if b0 < 128 {
+        return b0 + 16777216;
+    }
+    if b0 >= 240 && i + 3 < len {
+        let cp = ((b0 & 7) << 18)
+            | (((peek(p, i + 1) as usize) & 63) << 12)
+            | (((peek(p, i + 2) as usize) & 63) << 6)
+            | ((peek(p, i + 3) as usize) & 63);
+        return cp + 67108864;
+    }
+    if b0 >= 224 && i + 2 < len {
+        let cp = ((b0 & 15) << 12)
+            | (((peek(p, i + 1) as usize) & 63) << 6)
+            | ((peek(p, i + 2) as usize) & 63);
+        return cp + 50331648;
+    }
+    if b0 >= 192 && i + 1 < len {
+        let cp = ((b0 & 31) << 6) | ((peek(p, i + 1) as usize) & 63);
+        return cp + 33554432;
+    }
+    b0 | 16777216
+}
+
+fn ime_encode(p: usize, i: usize, cp: usize) -> usize {
+    if cp < 128 {
+        poke(p, i, cp as u8);
+        return 1;
+    }
+    if cp < 2048 {
+        poke(p, i, (192usize | (cp >> 6)) as u8);
+        poke(p, i + 1, (128usize | (cp & 63)) as u8);
+        return 2;
+    }
+    poke(p, i, (224usize | (cp >> 12)) as u8);
+    poke(p, i + 1, (128usize | ((cp >> 6) & 63)) as u8);
+    poke(p, i + 2, (128usize | (cp & 63)) as u8);
+    3
+}
+
+// Replace the char at byte offset `at` (old byte len `old_len`)
+// with codepoint `cp`, shifting the tail. Buffer cap `max`.
+fn ime_replace(p: usize, max: usize, at: usize, old_len: usize, cp: usize) -> bool {
+    let len = buf_len(p);
+    let mut tmp: [u64; 2] = [0u64, 0u64];
+    let tp: usize = unsafe { (&raw const tmp[0]) as usize };
+    let new_len = ime_encode(tp, 0, cp);
+    if len - old_len + new_len + 1 > max {
+        return false;
+    }
+    if new_len > old_len {
+        let mut i = len;
+        while i > at + old_len {
+            poke(p, i + new_len - old_len - 1, peek(p, i - 1));
+            i -= 1;
+        }
+    } else if new_len < old_len {
+        let mut i = at + old_len;
+        while i < len {
+            poke(p, i - (old_len - new_len), peek(p, i));
+            i += 1;
+        }
+    }
+    let mut j: usize = 0;
+    while j < new_len {
+        poke(p, at + j, peek(tp, j));
+        j += 1;
+    }
+    poke(p, len - old_len + new_len, 0u8);
+    true
+}
+
+fn ime_append(p: usize, max: usize, key: usize) -> bool {
+    let len = buf_len(p);
+    if len + 1 >= max {
+        return false;
+    }
+    poke(p, len, key as u8);
+    poke(p, len + 1, 0u8);
+    true
+}
+
+// Main entry: feed one key into buffer p. Returns true when
+// the buffer changed.
+fn ime_key(a: usize, p: usize, max: usize, key: usize) -> bool {
+    let mode = fg(a, F_IME);
+    if mode == 0 || key < 32 || key >= 127 {
+        return edit_key(p, max, key);
+    }
+    let len = buf_len(p);
+    // Collect vowels of the current word (since last space or
+    // punctuation): offsets/family/tone/upper/charlen, <= 6.
+    let mut voff: [usize; 6] = [0, 0, 0, 0, 0, 0];
+    let mut vfam: [usize; 6] = [0, 0, 0, 0, 0, 0];
+    let mut vtone: [usize; 6] = [0, 0, 0, 0, 0, 0];
+    let mut vup: [usize; 6] = [0, 0, 0, 0, 0, 0];
+    let mut vlen: [usize; 6] = [0, 0, 0, 0, 0, 0];
+    let mut nv: usize = 0;
+    let mut word_start = len;
+    while word_start > 0 {
+        let b = peek(p, word_start - 1);
+        if b == 32u8 || b == 47u8 || b == 46u8 || b == 44u8
+            || b == 58u8 || b == 59u8 || b == 40u8 || b == 41u8
+            || b == 10u8
+        {
+            break;
+        }
+        word_start -= 1;
+    }
+    let mut i = word_start;
+    let mut last_off = len;
+    let mut last_cp: usize = 0;
+    let mut last_len: usize = 0;
+    while i < len {
+        let d = ime_decode(p, i, len);
+        let cp = d & 16777215;
+        let clen = d >> 24;
+        let id = ime_identify(cp);
+        if id != 999 && (id & 255) < 12 && nv < 6 {
+            voff[nv] = i;
+            vfam[nv] = id & 255;
+            vtone[nv] = (id >> 8) & 255;
+            vup[nv] = if id & 65536 != 0 { 1 } else { 0 };
+            vlen[nv] = clen;
+            nv += 1;
+        }
+        last_off = i;
+        last_cp = cp;
+        last_len = clen;
+        i += clen;
+    }
+    let lower = if key >= 65 && key <= 90 { key + 32 } else { key };
+    // Determine action: tone 1..5, modifier family target, đ.
+    let mut tone: usize = 0;
+    let mut mod_fam: usize = 999; // family the last vowel becomes
+    let mut make_d = false;
+    if mode == 1 {
+        // Telex
+        if lower == 115 { tone = 1; } // s
+        else if lower == 102 { tone = 2; } // f
+        else if lower == 114 { tone = 3; } // r
+        else if lower == 120 { tone = 4; } // x
+        else if lower == 106 { tone = 5; } // j
+        if nv > 0 {
+            let lf = vfam[nv - 1];
+            if lower == 97 && lf == 0 { mod_fam = 2; } // aa -> â
+            else if lower == 101 && lf == 3 { mod_fam = 4; } // ee
+            else if lower == 111 && lf == 6 { mod_fam = 7; } // oo
+            else if lower == 119 && lf == 0 { mod_fam = 1; } // aw
+            else if lower == 119 && lf == 6 { mod_fam = 8; } // ow
+            else if lower == 119 && lf == 9 { mod_fam = 10; } // uw
+        }
+        if lower == 100 && (last_cp == 100 || last_cp == 68) {
+            make_d = true;
+        }
+        // Escape: â+a -> aa, ă+w -> aw, đ+d -> dd.
+        if nv > 0 && mod_fam == 999 && tone == 0 {
+            let lf = vfam[nv - 1];
+            if (lf == 2 && lower == 97) || (lf == 4 && lower == 101)
+                || (lf == 7 && lower == 111)
+            {
+                let plain = ime_base_cp(if lf == 2 { 0 } else if lf == 4 { 3 } else { 6 });
+                let cp = if vup[nv - 1] == 1 { ime_upper_cp(plain) } else { plain };
+                if ime_replace(p, max, voff[nv - 1], vlen[nv - 1], cp) {
+                    return ime_append(p, max, key);
+                }
+                return false;
+            }
+            if lower == 119 && (lf == 1 || lf == 8 || lf == 10) {
+                let plain = ime_base_cp(if lf == 1 { 0 } else if lf == 8 { 6 } else { 9 });
+                let cp = if vup[nv - 1] == 1 { ime_upper_cp(plain) } else { plain };
+                if ime_replace(p, max, voff[nv - 1], vlen[nv - 1], cp) {
+                    return ime_append(p, max, key);
+                }
+                return false;
+            }
+        }
+        if lower == 100 && (last_cp == 273 || last_cp == 272) {
+            let cp = if last_cp == 272 { 68usize } else { 100usize };
+            if ime_replace(p, max, last_off, last_len, cp) {
+                return ime_append(p, max, key);
+            }
+            return false;
+        }
+    } else {
+        // VNI
+        if key >= 49 && key <= 53 {
+            tone = key - 48;
+        } else if nv > 0 {
+            let lf = vfam[nv - 1];
+            if key == 54 {
+                if lf == 0 { mod_fam = 2; }
+                else if lf == 3 { mod_fam = 4; }
+                else if lf == 6 { mod_fam = 7; }
+            } else if key == 55 {
+                if lf == 0 { mod_fam = 1; }
+                else if lf == 6 { mod_fam = 8; }
+                else if lf == 9 { mod_fam = 10; }
+            } else if key == 56 && lf == 0 {
+                mod_fam = 1;
+            }
+        }
+        if key == 57 && (last_cp == 100 || last_cp == 68) {
+            make_d = true;
+        }
+    }
+    if make_d {
+        let cp = if last_cp == 68 { 272usize } else { 273usize };
+        return ime_replace(p, max, last_off, last_len, cp);
+    }
+    if mod_fam != 999 && nv > 0 {
+        // uo + w -> ươ (both vowels change).
+        if mode == 1 && lower == 119 && nv >= 2
+            && vfam[nv - 1] == 6 && vfam[nv - 2] == 9
+            && voff[nv - 1] == voff[nv - 2] + vlen[nv - 2]
+        {
+            let ucp = if vup[nv - 2] == 1 { ime_upper_cp(432) } else { 432usize };
+            let _r = ime_replace(p, max, voff[nv - 2], vlen[nv - 2], ucp);
+            // Recompute last vowel offset after the first edit.
+            let len2 = buf_len(p);
+            let mut j = word_start;
+            let mut lo = voff[nv - 1];
+            let mut ll = vlen[nv - 1];
+            while j < len2 {
+                let d = ime_decode(p, j, len2);
+                lo = j;
+                ll = d >> 24;
+                j += ll;
+            }
+            let ocp = if vup[nv - 1] == 1 { ime_upper_cp(417) } else { 417usize };
+            return ime_replace(p, max, lo, ll, ocp);
+        }
+        let cur_tone = vtone[nv - 1];
+        let base = if cur_tone == 0 {
+            ime_base_cp(mod_fam)
+        } else {
+            ime_tone_cp(mod_fam, cur_tone)
+        };
+        let cp = if vup[nv - 1] == 1 { ime_upper_cp(base) } else { base };
+        return ime_replace(p, max, voff[nv - 1], vlen[nv - 1], cp);
+    }
+    if tone != 0 && nv > 0 {
+        // Tone target: modified vowel wins; else middle of 3,
+        // second of 2 before a consonant, first of 2 at end.
+        let mut target = nv - 1;
+        let mut k: usize = 0;
+        let mut found_mod = false;
+        while k < nv {
+            let f = vfam[k];
+            if f == 1 || f == 2 || f == 4 || f == 7 || f == 8 || f == 10 {
+                target = k;
+                found_mod = true;
+            }
+            k += 1;
+        }
+        if !found_mod {
+            if nv >= 3 {
+                target = nv - 2;
+            } else if nv == 2 {
+                let ends_vowel = voff[1] + vlen[1] == len;
+                target = if ends_vowel { 0 } else { 1 };
+            }
+        }
+        if vtone[target] == tone {
+            // Escape: remove tone, insert the literal key.
+            let base = ime_base_cp(vfam[target]);
+            let cp = if vup[target] == 1 { ime_upper_cp(base) } else { base };
+            if ime_replace(p, max, voff[target], vlen[target], cp) {
+                return ime_append(p, max, key);
+            }
+            return false;
+        }
+        let tcp = ime_tone_cp(vfam[target], tone);
+        let cp = if vup[target] == 1 { ime_upper_cp(tcp) } else { tcp };
+        return ime_replace(p, max, voff[target], vlen[target], cp);
+    }
+    ime_append(p, max, key)
+}

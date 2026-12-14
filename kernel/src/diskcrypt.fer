@@ -1,0 +1,818 @@
+// ---- Group 3: disk encryption (AES-256-XTS) ----
+// The root FerFS volume can be encrypted sector-by-sector
+// with AES-256-XTS (IEEE 1619, tweak = sector number). The
+// 64-byte XTS key is derived from a boot passphrase with
+// Argon2id (m=8192 KiB, t=2, p=1, 16-byte salt — the same
+// parameters as password hashing). The header lives in
+// FerFS reserved sector 22 (padding in the plain layout):
+//   0  magic "FERENC01"
+//   8  salt (16 bytes)
+//   24 Argon2id t, m, p (u64 each)
+//   48 verifier: SHA-256(key || "FerOS disk unlock v1")
+//   80 version u64 = 1, 88 total sectors u64
+// Every other sector is ciphertext. XTS gives
+// confidentiality and tweak separation, not authentication
+// (same as LUKS XTS mode); the verifier only checks the
+// passphrase. There is no key-slot/wrapping layer yet:
+// changing the passphrase means re-encrypting.
+//
+// Enable at setup/first boot with kernel cmdline
+// feros.encrypt=1: a plain volume is converted in place
+// (header written last; an interrupted conversion is not
+// recoverable — documented limit), a blank disk is formatted
+// through the encrypted layer. Later boots prompt for the
+// passphrase on serial/PS/2 before mounting; a wrong
+// passphrase refuses to mount and never formats the disk.
+const ENC_HEADER_SECTOR: usize = 22;
+const FSK_ENC: usize = 13; // 1 = AES-XTS layer active
+const FSK_KEYPAGE: usize = 14; // key + round keys + sboxes
+const FSK_ENC_SCRATCH: usize = 15; // sector staging page
+
+fn gf_mul(a0: usize, b0: usize) -> usize {
+    let mut a = a0;
+    let mut b = b0;
+    let mut r: usize = 0;
+    while b != 0 {
+        if b & 1 != 0 {
+            r = r ^ a;
+        }
+        if a & 128 != 0 {
+            a = ((a << 1) ^ 283) & 255;
+        } else {
+            a = (a << 1) & 255;
+        }
+        b = b >> 1;
+    }
+    r
+}
+
+fn gf_pow(a: usize, e0: usize) -> usize {
+    let mut e = e0;
+    let mut base = a;
+    let mut r: usize = 1;
+    while e != 0 {
+        if e & 1 != 0 {
+            r = gf_mul(r, base);
+        }
+        base = gf_mul(base, base);
+        e = e >> 1;
+    }
+    r
+}
+
+// Key page layout: key64 @0, K1 round keys @64 (240 B), K2
+// round keys @320 (240 B), sbox @576, inv sbox @832.
+fn aes_keypage_init(kp: usize) {
+    let sbox = kp + 576;
+    let inv = kp + 832;
+    let mut i: usize = 0;
+    while i < 256 {
+        let iv = if i == 0 { 0usize } else { gf_pow(i, 254) };
+        let mut s = iv;
+        let mut k: usize = 1;
+        while k < 5 {
+            s = s ^ (((iv << k) | (iv >> (8usize - k))) & 255);
+            k += 1;
+        }
+        s = (s ^ 99) & 255;
+        write_u8_at(sbox + i, s as u8);
+        write_u8_at(inv + s, i as u8);
+        i += 1;
+    }
+    // GF multiply tables for MixColumns coefficients
+    // 2,3,9,11,13,14 at kp+1088 (6 x 256 bytes): table
+    // lookups instead of per-byte gf_mul (conversion of a
+    // full volume is otherwise far too slow under TCG).
+    // (No array literal here: Ferra stack arrays are laid out
+    // descending, so &arr[0] is the top element.)
+    let mut t: usize = 0;
+    while t < 6 {
+        let cf = if t == 0 {
+            2usize
+        } else if t == 1 {
+            3usize
+        } else if t == 2 {
+            9usize
+        } else if t == 3 {
+            11usize
+        } else if t == 4 {
+            13usize
+        } else {
+            14usize
+        };
+        let mut v: usize = 0;
+        while v < 256 {
+            write_u8_at(kp + 1088 + t * 256 + v, gf_mul(v, cf) as u8);
+            v += 1;
+        }
+        t += 1;
+    }
+    aes_expand(kp, kp, kp + 64);
+    aes_expand(kp, kp + 32, kp + 320);
+    aes_ttables(kp);
+}
+
+// T-tables (Te @2704, Td @6800, 4x256 u32 each) plus
+// InvMixColumns-transformed K1 decrypt round keys @10896.
+// The byte-wise AES was ~7 ms/sector under TCG; T-tables
+// bring encrypted boot/conversion back to seconds.
+fn aes_ttables(kp: usize) {
+    let sbox = kp + 576;
+    let inv = kp + 832;
+    let mut x: usize = 0;
+    while x < 256 {
+        let sv = read_u8_at(sbox + x) as usize;
+        let s2 = read_u8_at(kp + 1088 + sv) as usize;
+        let s3 = read_u8_at(kp + 1344 + sv) as usize;
+        write_u32_at(kp + 2704 + x * 4, ((s2 << 24) | (sv << 16) | (sv << 8) | s3) as u32);
+        write_u32_at(kp + 3728 + x * 4, ((s3 << 24) | (s2 << 16) | (sv << 8) | sv) as u32);
+        write_u32_at(kp + 4752 + x * 4, ((sv << 24) | (s3 << 16) | (s2 << 8) | sv) as u32);
+        write_u32_at(kp + 5776 + x * 4, ((sv << 24) | (sv << 16) | (s3 << 8) | s2) as u32);
+        let iv = read_u8_at(inv + x) as usize;
+        let i9 = read_u8_at(kp + 1600 + iv) as usize;
+        let i11 = read_u8_at(kp + 1856 + iv) as usize;
+        let i13 = read_u8_at(kp + 2112 + iv) as usize;
+        let i14 = read_u8_at(kp + 2368 + iv) as usize;
+        write_u32_at(kp + 6800 + x * 4, ((i14 << 24) | (i9 << 16) | (i13 << 8) | i11) as u32);
+        write_u32_at(kp + 7824 + x * 4, ((i11 << 24) | (i14 << 16) | (i9 << 8) | i13) as u32);
+        write_u32_at(kp + 8848 + x * 4, ((i13 << 24) | (i11 << 16) | (i14 << 8) | i9) as u32);
+        write_u32_at(kp + 9872 + x * 4, ((i9 << 24) | (i13 << 16) | (i11 << 8) | i14) as u32);
+        x += 1;
+    }
+    // drk for K1 (rk @64): rounds 1..13 InvMixColumns each
+    // column; rounds 0/14 copied (unused by the fast path).
+    let rk = kp + 64;
+    let drk = kp + 10896;
+    let mut i: usize = 0;
+    while i < 240 {
+        write_u8_at(drk + i, read_u8_at(rk + i));
+        i += 1;
+    }
+    let mut rnd: usize = 1;
+    while rnd < 14 {
+        let mut c: usize = 0;
+        while c < 4 {
+            let a0 = read_u8_at(rk + rnd * 16 + 4usize * c) as usize;
+            let a1 = read_u8_at(rk + rnd * 16 + 4usize * c + 1) as usize;
+            let a2 = read_u8_at(rk + rnd * 16 + 4usize * c + 2) as usize;
+            let a3 = read_u8_at(rk + rnd * 16 + 4usize * c + 3) as usize;
+            write_u8_at(drk + rnd * 16 + 4usize * c, ((read_u8_at(kp + 2368 + a0) as usize) ^ (read_u8_at(kp + 1856 + a1) as usize) ^ (read_u8_at(kp + 2112 + a2) as usize) ^ (read_u8_at(kp + 1600 + a3) as usize)) as u8);
+            write_u8_at(drk + rnd * 16 + 4usize * c + 1, ((read_u8_at(kp + 1600 + a0) as usize) ^ (read_u8_at(kp + 2368 + a1) as usize) ^ (read_u8_at(kp + 1856 + a2) as usize) ^ (read_u8_at(kp + 2112 + a3) as usize)) as u8);
+            write_u8_at(drk + rnd * 16 + 4usize * c + 2, ((read_u8_at(kp + 2112 + a0) as usize) ^ (read_u8_at(kp + 1600 + a1) as usize) ^ (read_u8_at(kp + 2368 + a2) as usize) ^ (read_u8_at(kp + 1856 + a3) as usize)) as u8);
+            write_u8_at(drk + rnd * 16 + 4usize * c + 3, ((read_u8_at(kp + 1856 + a0) as usize) ^ (read_u8_at(kp + 2112 + a1) as usize) ^ (read_u8_at(kp + 1600 + a2) as usize) ^ (read_u8_at(kp + 2368 + a3) as usize)) as u8);
+            c += 1;
+        }
+        rnd += 1;
+    }
+}
+
+fn rk_word(rk: usize, rnd: usize, c: usize) -> u32 {
+    let p = rk + rnd * 16 + 4usize * c;
+    ((read_u8_at(p) as u32) << 24u32)
+        | ((read_u8_at(p + 1) as u32) << 16u32)
+        | ((read_u8_at(p + 2) as u32) << 8u32)
+        | (read_u8_at(p + 3) as u32)
+}
+
+fn col_byte(x: u32, r: usize) -> usize {
+    if r == 0 {
+        (x >> 24u32) as usize
+    } else if r == 1 {
+        ((x >> 16u32) & 255u32) as usize
+    } else if r == 2 {
+        ((x >> 8u32) & 255u32) as usize
+    } else {
+        (x & 255u32) as usize
+    }
+}
+
+// T-table AES-256 block. rk is K1 (@64, decrypt uses drk)
+// or K2 (@320, encrypt-only tweak; drk ignored then).
+fn aes_block_fast(kp: usize, rk: usize, buf: usize, decrypt: bool) {
+    let sp = kp + 12288;
+    let mut c: usize = 0;
+    while c < 4 {
+        write_u32_at(sp + c * 4, rk_word(buf, 0, c));
+        c += 1;
+    }
+    if !decrypt {
+        c = 0;
+        while c < 4 {
+            write_u32_at(sp + c * 4, read_u32_at(sp + c * 4) ^ rk_word(rk, 0, c));
+            c += 1;
+        }
+        let mut rnd: usize = 1;
+        while rnd < 14 {
+            let x0 = read_u32_at(sp);
+            let x1 = read_u32_at(sp + 4);
+            let x2 = read_u32_at(sp + 8);
+            let x3 = read_u32_at(sp + 12);
+            write_u32_at(sp, read_u32_at(kp + 2704 + col_byte(x0, 0) * 4) ^ read_u32_at(kp + 3728 + col_byte(x1, 1) * 4) ^ read_u32_at(kp + 4752 + col_byte(x2, 2) * 4) ^ read_u32_at(kp + 5776 + col_byte(x3, 3) * 4) ^ rk_word(rk, rnd, 0));
+            write_u32_at(sp + 4, read_u32_at(kp + 2704 + col_byte(x1, 0) * 4) ^ read_u32_at(kp + 3728 + col_byte(x2, 1) * 4) ^ read_u32_at(kp + 4752 + col_byte(x3, 2) * 4) ^ read_u32_at(kp + 5776 + col_byte(x0, 3) * 4) ^ rk_word(rk, rnd, 1));
+            write_u32_at(sp + 8, read_u32_at(kp + 2704 + col_byte(x2, 0) * 4) ^ read_u32_at(kp + 3728 + col_byte(x3, 1) * 4) ^ read_u32_at(kp + 4752 + col_byte(x0, 2) * 4) ^ read_u32_at(kp + 5776 + col_byte(x1, 3) * 4) ^ rk_word(rk, rnd, 2));
+            write_u32_at(sp + 12, read_u32_at(kp + 2704 + col_byte(x3, 0) * 4) ^ read_u32_at(kp + 3728 + col_byte(x0, 1) * 4) ^ read_u32_at(kp + 4752 + col_byte(x1, 2) * 4) ^ read_u32_at(kp + 5776 + col_byte(x2, 3) * 4) ^ rk_word(rk, rnd, 3));
+            rnd += 1;
+        }
+        // Final round byte-wise.
+        let sbox = kp + 576;
+        c = 0;
+        while c < 4 {
+            let mut r: usize = 0;
+            while r < 4 {
+                let src = read_u32_at(sp + ((c + r) % 4) * 4);
+                let b = read_u8_at(sbox + col_byte(src, r));
+                write_u8_at(buf + 4usize * c + r, b ^ read_u8_at(rk + 224 + 4usize * c + r));
+                r += 1;
+            }
+            c += 1;
+        }
+    } else {
+        let drk = kp + 10896;
+        c = 0;
+        while c < 4 {
+            write_u32_at(sp + c * 4, read_u32_at(sp + c * 4) ^ rk_word(rk, 14, c));
+            c += 1;
+        }
+        let mut rnd: usize = 13;
+        loop {
+            let x0 = read_u32_at(sp);
+            let x1 = read_u32_at(sp + 4);
+            let x2 = read_u32_at(sp + 8);
+            let x3 = read_u32_at(sp + 12);
+            write_u32_at(sp, read_u32_at(kp + 6800 + col_byte(x0, 0) * 4) ^ read_u32_at(kp + 7824 + col_byte(x3, 1) * 4) ^ read_u32_at(kp + 8848 + col_byte(x2, 2) * 4) ^ read_u32_at(kp + 9872 + col_byte(x1, 3) * 4) ^ rk_word(drk, rnd, 0));
+            write_u32_at(sp + 4, read_u32_at(kp + 6800 + col_byte(x1, 0) * 4) ^ read_u32_at(kp + 7824 + col_byte(x0, 1) * 4) ^ read_u32_at(kp + 8848 + col_byte(x3, 2) * 4) ^ read_u32_at(kp + 9872 + col_byte(x2, 3) * 4) ^ rk_word(drk, rnd, 1));
+            write_u32_at(sp + 8, read_u32_at(kp + 6800 + col_byte(x2, 0) * 4) ^ read_u32_at(kp + 7824 + col_byte(x1, 1) * 4) ^ read_u32_at(kp + 8848 + col_byte(x0, 2) * 4) ^ read_u32_at(kp + 9872 + col_byte(x3, 3) * 4) ^ rk_word(drk, rnd, 2));
+            write_u32_at(sp + 12, read_u32_at(kp + 6800 + col_byte(x3, 0) * 4) ^ read_u32_at(kp + 7824 + col_byte(x2, 1) * 4) ^ read_u32_at(kp + 8848 + col_byte(x1, 2) * 4) ^ read_u32_at(kp + 9872 + col_byte(x0, 3) * 4) ^ rk_word(drk, rnd, 3));
+            if rnd == 1 {
+                break;
+            }
+            rnd -= 1;
+        }
+        let inv = kp + 832;
+        c = 0;
+        while c < 4 {
+            let mut r: usize = 0;
+            while r < 4 {
+                let src = read_u32_at(sp + ((c + 4 - r) % 4) * 4);
+                let b = read_u8_at(inv + col_byte(src, r));
+                write_u8_at(buf + 4usize * c + r, b ^ read_u8_at(rk + 4usize * c + r));
+                r += 1;
+            }
+            c += 1;
+        }
+    }
+}
+
+fn aes_expand(kp: usize, key: usize, rk: usize) {
+    let sbox = kp + 576;
+    let mut i: usize = 0;
+    while i < 32 {
+        write_u8_at(rk + i, read_u8_at(key + i));
+        i += 1;
+    }
+    let mut rcon: usize = 1;
+    let mut w: usize = 8;
+    while w < 60 {
+        let mut t0 = read_u8_at(rk + (w - 1) * 4) as usize;
+        let mut t1 = read_u8_at(rk + (w - 1) * 4 + 1) as usize;
+        let mut t2 = read_u8_at(rk + (w - 1) * 4 + 2) as usize;
+        let mut t3 = read_u8_at(rk + (w - 1) * 4 + 3) as usize;
+        if w % 8 == 0 {
+            let a = read_u8_at(sbox + t1) as usize ^ rcon;
+            let b = read_u8_at(sbox + t2) as usize;
+            let c = read_u8_at(sbox + t3) as usize;
+            let d = read_u8_at(sbox + t0) as usize;
+            t0 = a;
+            t1 = b;
+            t2 = c;
+            t3 = d;
+            rcon = gf_mul(rcon, 2);
+        } else if w % 8 == 4 {
+            t0 = read_u8_at(sbox + t0) as usize;
+            t1 = read_u8_at(sbox + t1) as usize;
+            t2 = read_u8_at(sbox + t2) as usize;
+            t3 = read_u8_at(sbox + t3) as usize;
+        }
+        let mut j: usize = 0;
+        while j < 4 {
+            let t = if j == 0 {
+                t0
+            } else if j == 1 {
+                t1
+            } else if j == 2 {
+                t2
+            } else {
+                t3
+            };
+            write_u8_at(
+                rk + w * 4 + j,
+                (read_u8_at(rk + (w - 8) * 4 + j) as usize ^ t) as u8,
+            );
+            j += 1;
+        }
+        w += 1;
+    }
+}
+
+// AES-256 encrypt/decrypt one 16-byte block in place at buf.
+// State is column-major, matching the FIPS-197 layout (byte
+// r+4c is row r, column c), as in the reference check against
+// OpenSSL AES-256-ECB in the gate notes.
+fn aes_block(kp: usize, rk: usize, buf: usize, decrypt: bool) {
+    let sbox = kp + 576;
+    let inv = kp + 832;
+    // State in keypage scratch (kp+3072): stack-array byte
+    // buffers proved unreliable here; the FS lock makes this
+    // non-reentrant scratch safe.
+    let sp = kp + 12288;
+    let mut i: usize = 0;
+    while i < 16 {
+        write_u8_at(sp + i, read_u8_at(buf + i));
+        i += 1;
+    }
+    if !decrypt {
+        aes_add_rk(sp, rk, 0);
+        let mut rnd: usize = 1;
+        while rnd < 15 {
+            i = 0;
+            while i < 16 {
+                write_u8_at(
+                    sp + i,
+                    read_u8_at(sbox + read_u8_at(sp + i) as usize),
+                );
+                i += 1;
+            }
+            aes_shift_rows(kp, sp, false);
+            if rnd < 14 {
+                aes_mix_columns(kp, sp, false);
+            }
+            aes_add_rk(sp, rk, rnd);
+            rnd += 1;
+        }
+    } else {
+        aes_add_rk(sp, rk, 14);
+        let mut rnd: usize = 13;
+        loop {
+            aes_shift_rows(kp, sp, true);
+            i = 0;
+            while i < 16 {
+                write_u8_at(
+                    sp + i,
+                    read_u8_at(inv + read_u8_at(sp + i) as usize),
+                );
+                i += 1;
+            }
+            aes_add_rk(sp, rk, rnd);
+            if rnd == 0 {
+                break;
+            }
+            aes_mix_columns(kp, sp, true);
+            rnd -= 1;
+        }
+    }
+    i = 0;
+    while i < 16 {
+        write_u8_at(buf + i, read_u8_at(sp + i));
+        i += 1;
+    }
+}
+
+fn aes_add_rk(sp: usize, rk: usize, rnd: usize) {
+    let mut i: usize = 0;
+    while i < 16 {
+        write_u8_at(
+            sp + i,
+            read_u8_at(sp + i) ^ read_u8_at(rk + rnd * 16 + i),
+        );
+        i += 1;
+    }
+}
+
+fn aes_shift_rows(kp: usize, sp: usize, inverse: bool) {
+    let tp = kp + 12320;
+    let mut c: usize = 0;
+    while c < 4 {
+        let mut r: usize = 0;
+        while r < 4 {
+            let src_c = if inverse {
+                (c + 4 - r) % 4
+            } else {
+                (c + r) % 4
+            };
+            write_u8_at(tp + r + 4usize * c, read_u8_at(sp + r + 4usize * src_c));
+            r += 1;
+        }
+        c += 1;
+    }
+    let mut i: usize = 0;
+    while i < 16 {
+        write_u8_at(sp + i, read_u8_at(tp + i));
+        i += 1;
+    }
+}
+
+fn gf_tab(kp: usize, t: usize, v: usize) -> usize {
+    read_u8_at(kp + 1088 + t * 256 + v) as usize
+}
+
+fn aes_mix_columns(kp: usize, sp: usize, inverse: bool) {
+    let mut c: usize = 0;
+    while c < 4 {
+        let a0 = read_u8_at(sp + 4usize * c) as usize;
+        let a1 = read_u8_at(sp + 4usize * c + 1) as usize;
+        let a2 = read_u8_at(sp + 4usize * c + 2) as usize;
+        let a3 = read_u8_at(sp + 4usize * c + 3) as usize;
+        if !inverse {
+            write_u8_at(sp + 4usize * c, ((read_u8_at(kp + 1088 + a0) as usize) ^ (read_u8_at(kp + 1344 + a1) as usize) ^ a2 ^ a3) as u8);
+            write_u8_at(sp + 4usize * c + 1, (a0 ^ (read_u8_at(kp + 1088 + a1) as usize) ^ (read_u8_at(kp + 1344 + a2) as usize) ^ a3) as u8);
+            write_u8_at(sp + 4usize * c + 2, (a0 ^ a1 ^ (read_u8_at(kp + 1088 + a2) as usize) ^ (read_u8_at(kp + 1344 + a3) as usize)) as u8);
+            write_u8_at(sp + 4usize * c + 3, ((read_u8_at(kp + 1344 + a0) as usize) ^ a1 ^ a2 ^ (read_u8_at(kp + 1088 + a3) as usize)) as u8);
+        } else {
+            write_u8_at(sp + 4usize * c, ((read_u8_at(kp + 2368 + a0) as usize) ^ (read_u8_at(kp + 1856 + a1) as usize) ^ (read_u8_at(kp + 2112 + a2) as usize) ^ (read_u8_at(kp + 1600 + a3) as usize)) as u8);
+            write_u8_at(sp + 4usize * c + 1, ((read_u8_at(kp + 1600 + a0) as usize) ^ (read_u8_at(kp + 2368 + a1) as usize) ^ (read_u8_at(kp + 1856 + a2) as usize) ^ (read_u8_at(kp + 2112 + a3) as usize)) as u8);
+            write_u8_at(sp + 4usize * c + 2, ((read_u8_at(kp + 2112 + a0) as usize) ^ (read_u8_at(kp + 1600 + a1) as usize) ^ (read_u8_at(kp + 2368 + a2) as usize) ^ (read_u8_at(kp + 1856 + a3) as usize)) as u8);
+            write_u8_at(sp + 4usize * c + 3, ((read_u8_at(kp + 1856 + a0) as usize) ^ (read_u8_at(kp + 2112 + a1) as usize) ^ (read_u8_at(kp + 1600 + a2) as usize) ^ (read_u8_at(kp + 2368 + a3) as usize)) as u8);
+        }
+        c += 1;
+    }
+}
+
+// XTS-transform len bytes (multiple of 16) at buf in place.
+fn xts_crypt(kp: usize, sector: usize, buf: usize, len: usize, decrypt: bool) {
+    let tp = kp + 12352;
+    write_u64_at(tp, sector as u64);
+    write_u64_at(tp + 8, 0u64);
+    aes_block_fast(kp, kp + 320, tp, false);
+    let mut off: usize = 0;
+    while off < len {
+        let mut i: usize = 0;
+        while i < 16 {
+            write_u8_at(buf + off + i, read_u8_at(buf + off + i) ^ read_u8_at(tp + i));
+            i += 1;
+        }
+        aes_block_fast(kp, kp + 64, buf + off, decrypt);
+        i = 0;
+        while i < 16 {
+            write_u8_at(buf + off + i, read_u8_at(buf + off + i) ^ read_u8_at(tp + i));
+            i += 1;
+        }
+        // tweak *= x in GF(2^128), polynomial 0x87.
+        let carry = read_u8_at(tp + 15) >> 7u8;
+        let mut j: usize = 15;
+        while j > 0 {
+            write_u8_at(
+                tp + j,
+                (read_u8_at(tp + j) << 1u8) | (read_u8_at(tp + j - 1) >> 7u8),
+            );
+            j -= 1;
+        }
+        let mut b0 = read_u8_at(tp) << 1u8;
+        if carry != 0u8 {
+            b0 = b0 ^ 135u8;
+        }
+        write_u8_at(tp, b0);
+        off += 16;
+    }
+}
+
+// Self-test against an independently computed vector (AES
+// core cross-checked with OpenSSL AES-256-ECB; XTS chaining
+// per IEEE 1619): key 00..3f, sector 0x0102030405060708,
+// plaintext 00..1f -> d4ac081e...a40ee6.
+fn diskcrypt_selftest(pmm: &mut Pmm) -> bool {
+    let kp = pmm.alloc_pages(4);
+    if kp == 0 {
+        return false;
+    }
+    zero_page(kp);
+    zero_page(kp + 4096);
+    zero_page(kp + 8192);
+    zero_page(kp + 12288);
+    let mut i: usize = 0;
+    while i < 64 {
+        write_u8_at(kp + i, i as u8);
+        i += 1;
+    }
+    aes_keypage_init(kp);
+    let buf = kp + 12800;
+    i = 0;
+    while i < 32 {
+        write_u8_at(buf + i, i as u8);
+        i += 1;
+    }
+    aes_block_fast(kp, kp + 64, buf, false);
+    i = 0;
+    while i < 32 {
+        write_u8_at(buf + i, i as u8);
+        i += 1;
+    }
+    xts_crypt(kp, 72623859790382856usize, buf, 32, false);
+    // Expected d4 ac 08 1e 58 99 b0 6d a2 20 a5 0c e9 a8
+    // 3e c4 9a 27 eb 5c dc 18 4a e4 57 35 2d b3 23 a4 0e e6
+    // (spot bytes + full decrypt round-trip below).
+    let mut ok = read_u8_at(buf) == 212u8
+        && read_u8_at(buf + 1) == 172u8
+        && read_u8_at(buf + 15) == 196u8
+        && read_u8_at(buf + 16) == 154u8
+        && read_u8_at(buf + 31) == 230u8;
+    xts_crypt(kp, 72623859790382856usize, buf, 32, true);
+    i = 0;
+    while i < 32 {
+        if read_u8_at(buf + i) != i as u8 {
+            ok = false;
+        }
+        i += 1;
+    }
+    zero_page(kp);
+    let _f = pmm.free_pages(kp, 4);
+    ok
+}
+
+// Read a passphrase line from serial or PS/2 (no echo).
+// Returns length, or 0 on empty. Buffer is 128 bytes.
+fn diskcrypt_prompt(sched: usize, buf: usize) -> usize {
+    let drv = st_get(sched, ST_DRV);
+    // Drain stale ring bytes (serial loopback self-test
+    // leftovers) so they are not read as the passphrase.
+    if drv != 0 {
+        while serial_pop(drv) >= 0 {
+        }
+        while kbd_pop(drv) >= 0 {
+        }
+    }
+    serial_write("disk passphrase: ");
+    let mut n: usize = 0;
+    loop {
+        let mut c: i64 = -1;
+        if drv != 0 {
+            c = serial_pop(drv);
+            if c < 0 {
+                c = kbd_pop(drv);
+            }
+        }
+        if c < 0 {
+            halt_once();
+            continue;
+        }
+        let b = c as u8;
+        if b == 10u8 || b == 13u8 {
+            serial_write("\r\n");
+            break;
+        }
+        if b == 8u8 || b == 127u8 {
+            if n > 0 {
+                n -= 1;
+            }
+            continue;
+        }
+        if n < 127 && b >= 32u8 && b < 127u8 {
+            write_u8_at(buf + n, b);
+            n += 1;
+        }
+    }
+    write_u8_at(buf + n, 0u8);
+    serial_write("diskcrypt passphrase len=");
+    serial_write_dec(n as u64);
+    serial_write("\r\n");
+    n
+}
+
+fn diskcrypt_derive(
+    sched: usize,
+    pmm: &mut Pmm,
+    pass: usize,
+    plen: usize,
+    salt: usize,
+    t: usize,
+    m: usize,
+    p: usize,
+    kp: usize,
+) -> bool {
+    let t0 = st_get(sched, ST_TICKS);
+    let ok = argon2id(
+        &mut *pmm, pass, plen, salt, 16, pass, 0, pass, 0, t, m, p, kp, 64,
+    );
+    serial_write("diskcrypt argon2id m=");
+    serial_write_dec(m as u64);
+    serial_write(" t=");
+    serial_write_dec(t as u64);
+    serial_write(" ticks=");
+    serial_write_dec((st_get(sched, ST_TICKS) - t0) as u64);
+    serial_write("\r\n");
+    if ok {
+        aes_keypage_init(kp);
+    }
+    ok
+}
+
+fn diskcrypt_verifier(kp: usize, out: usize) {
+    // SHA-256(key64 || label) staged at kp+12400.
+    let stage = kp + 12400;
+    let mut i: usize = 0;
+    while i < 64 {
+        write_u8_at(stage + i, read_u8_at(kp + i));
+        i += 1;
+    }
+    let label = "FerOS disk unlock v1";
+    i = 0;
+    while i < 20 {
+        write_u8_at(stage + 64 + i, label[i] as u8);
+        i += 1;
+    }
+    sha256(stage, 84, out);
+}
+
+// Raw sector read/write bypassing the encryption layer.
+fn diskcrypt_raw(drv: usize, write: bool, sector: usize, buf: usize) -> bool {
+    let data = st_get(drv, DRV_BLK_BUF) + 16;
+    if write {
+        let mut i: usize = 0;
+        while i < 512 {
+            write_u8_at(data + i, read_u8_at(buf + i));
+            i += 1;
+        }
+        blk_rw(drv, true, sector, 1)
+    } else {
+        if !blk_rw(drv, false, sector, 1) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < 512 {
+            write_u8_at(buf + i, read_u8_at(data + i));
+            i += 1;
+        }
+        true
+    }
+}
+
+fn diskcrypt_magic(buf: usize) -> bool {
+    let magic = "FERENC01";
+    let mut i: usize = 0;
+    while i < 8 {
+        if read_u8_at(buf + i) != magic[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Prepare the root disk before the superblock check.
+// Returns: 0 = plain (proceed as before), 1 = encrypted and
+// unlocked/created (proceed; format only if superblock check
+// then fails on a fresh volume), -1 = refuse to mount.
+fn diskcrypt_prepare(
+    sched: usize,
+    pmm: &mut Pmm,
+    fs: usize,
+    drv: usize,
+) -> i64 {
+    if !diskcrypt_selftest(&mut *pmm) {
+        serial_write("diskcrypt xts selftest FAIL\r\n");
+        return -1;
+    }
+    serial_write("diskcrypt xts selftest PASS\r\n");
+    let scratch = pmm.alloc_pages(2);
+    if scratch == 0 {
+        return -1;
+    }
+    zero_page(scratch);
+    zero_page(scratch + 4096);
+    let hdr = scratch;
+    let pass = scratch + 4096;
+    if !diskcrypt_raw(drv, false, ENC_HEADER_SECTOR, hdr) {
+        return -1;
+    }
+    let total = st_get(fs, FSK_TOTAL);
+    if diskcrypt_magic(hdr) {
+        // Encrypted volume: prompt (3 attempts), verify, unlock.
+        let kp = pmm.alloc_pages(4);
+        if kp == 0 {
+            return -1;
+        }
+        zero_page(kp);
+        let t = read_u64_at(hdr + 24) as usize;
+        let m = read_u64_at(hdr + 32) as usize;
+        let p = read_u64_at(hdr + 40) as usize;
+        if t == 0 || t > 10 || m < 8 || m > 32768 || p == 0 || p > 4 {
+            serial_write("disk encryption: bad header parameters\r\n");
+            return -1;
+        }
+        let mut attempt: usize = 0;
+        while attempt < 3 {
+            let plen = diskcrypt_prompt(sched, pass);
+            if plen > 0
+                && diskcrypt_derive(
+                    sched, &mut *pmm, pass, plen, hdr + 8, t, m, p, kp,
+                )
+            {
+                let ver = scratch + 1024;
+                diskcrypt_verifier(kp, ver);
+                if ct_eq(ver, hdr + 48, 32) {
+                    st_set(fs, FSK_KEYPAGE, kp);
+                    st_set(fs, FSK_ENC, 1);
+                    serial_write(
+                        "disk encryption: unlocked (AES-256-XTS)\r\n",
+                    );
+                    return 1;
+                }
+            }
+            serial_write("disk encryption: wrong passphrase\r\n");
+            attempt += 1;
+        }
+        serial_write("disk encryption: unlock FAILED, refusing to mount\r\n");
+        return -1;
+    }
+    if !cmdline_has_encrypt() {
+        return 0;
+    }
+    // Enable encryption: confirm passphrase, salt, derive.
+    serial_write("disk encryption: enabling AES-256-XTS on root volume\r\n");
+    let plen = diskcrypt_prompt(sched, pass);
+    if plen == 0 {
+        serial_write("disk encryption: empty passphrase, aborting\r\n");
+        return -1;
+    }
+    let pass2 = scratch + 2048;
+    serial_write("confirm ");
+    let plen2 = diskcrypt_prompt(sched, pass2);
+    if plen2 != plen || !ct_eq(pass, pass2, plen) {
+        serial_write("disk encryption: passphrases differ, aborting\r\n");
+        return -1;
+    }
+    let kp = pmm.alloc_pages(4);
+    if kp == 0 {
+        return -1;
+    }
+    zero_page(kp);
+    let salt = scratch + 4608;
+    kernel_fill_random(drv, sched, salt, 16);
+    if !diskcrypt_derive(sched, &mut *pmm, pass, plen, salt, 2, 8192, 1, kp) {
+        return -1;
+    }
+    // Is there a plain FerFS volume to convert?
+    let sb = scratch + 512;
+    let plain = diskcrypt_raw(drv, false, 0, sb)
+        && read_u8_at(sb) == 70u8
+        && read_u8_at(sb + 1) == 69u8
+        && read_u8_at(sb + 2) == 82u8
+        && read_u8_at(sb + 3) == 70u8
+        && read_u8_at(sb + 4) == 83u8;
+    if plain {
+        // Convert in 8-sector batches through the blk buffer
+        // (encrypt in place there; no staging copies).
+        let mut converted: usize = 0;
+        let mut sector: usize = 0;
+        let data = st_get(drv, DRV_BLK_BUF) + 16;
+        while sector < total {
+            let mut count: usize = 8;
+            if sector + count > total {
+                count = total - sector;
+            }
+            if !blk_rw(drv, false, sector, count) {
+                return -1;
+            }
+            let mut j: usize = 0;
+            while j < count {
+                if sector + j != ENC_HEADER_SECTOR {
+                    xts_crypt(kp, sector + j, data + j * 512, 512, false);
+                    converted += 1;
+                }
+                j += 1;
+            }
+            if !blk_rw(drv, true, sector, count) {
+                return -1;
+            }
+            sector += count;
+        }
+        serial_write("disk encryption: converted ");
+        serial_write_dec(converted as u64);
+        serial_write(" sectors\r\n");
+    }
+    // Header last.
+    zero_page(hdr);
+    let magic = "FERENC01";
+    let mut i: usize = 0;
+    while i < 8 {
+        write_u8_at(hdr + i, magic[i] as u8);
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        write_u8_at(hdr + 8 + i, read_u8_at(salt + i));
+        i += 1;
+    }
+    write_u64_at(hdr + 24, 2u64);
+    write_u64_at(hdr + 32, 8192u64);
+    write_u64_at(hdr + 40, 1u64);
+    diskcrypt_verifier(kp, hdr + 48);
+    write_u64_at(hdr + 80, 1u64);
+    write_u64_at(hdr + 88, total as u64);
+    if !diskcrypt_raw(drv, true, ENC_HEADER_SECTOR, hdr) {
+        return -1;
+    }
+    st_set(fs, FSK_KEYPAGE, kp);
+    st_set(fs, FSK_ENC, 1);
+    serial_write("disk encryption: enabled (AES-256-XTS)\r\n");
+    1
+}

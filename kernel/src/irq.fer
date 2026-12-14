@@ -1,0 +1,100 @@
+// The interrupt handler. Called from kernel/isr.s (isr_common)
+// with the System V ABI: vec in rdi, error code in rsi, the saved
+// stack pointer in rdx, the scheduler state address in rcx.
+// Returns the stack pointer of the task to resume (the same value
+// when no switch happens). Runs with interrupts disabled (all IDT
+// entries are interrupt gates) on the interrupted task's stack.
+// It never allocates and never panics: a panic here would drop
+// state the kernel cannot recover, and the handler's paths use
+// only word reads/writes, port I/O, and serial output.
+fn irq_handler(vec: usize, err: usize, saved_sp: usize, sched: usize) -> usize {
+    let mut result = saved_sp;
+    if vec == TIMER_VECTOR {
+        // Timer (PIT IRQ0): count the tick, acknowledge the PIC
+        // (non-specific EOI to the master), then schedule.
+        st_set(sched, ST_TICKS, st_get(sched, ST_TICKS) + 1);
+        // Group 1: charge this tick to the interrupted task.
+        let cpu_cur = st_get(sched, ST_CURRENT);
+        ta_set(sched, TA_CPU, cpu_cur, ta_get(sched, TA_CPU, cpu_cur) + 1);
+        outb(PIC1_CMD, 32u8);
+        result = schedule(sched, saved_sp);
+    } else if vec == KBD_VECTOR {
+        // F4: PS/2 keyboard (IRQ1). Decode scancodes into the
+        // keyboard ring, then EOI the master PIC.
+        let drv = st_get(sched, ST_DRV);
+        if drv != 0 {
+            kbd_interrupt(drv);
+        }
+        outb(PIC1_CMD, 32u8);
+    } else if vec == SER_VECTOR {
+        // F4: serial receive (IRQ4). Drain the UART into the
+        // serial ring, then EOI the master PIC.
+        let drv = st_get(sched, ST_DRV);
+        if drv != 0 {
+            serial_interrupt(drv);
+        }
+        outb(PIC1_CMD, 32u8);
+    } else if vec == YIELD_VECTOR {
+        // Yield (software interrupt `int 129`): schedule. No EOI:
+        // this is not a PIC interrupt, so there is nothing in
+        // service to acknowledge.
+        result = schedule(sched, saved_sp);
+    } else if vec == SYSCALL_VECTOR {
+        // Syscall (`int 0x80` from ring 3, or from a kernel task
+        // in a test): dispatch; no EOI, it is not a PIC interrupt.
+        result = do_syscall(saved_sp, sched);
+    } else if vec == 14usize {
+        // Page fault: a ring-3 fault kills only the faulting task
+        // (user_fault); a kernel fault prints CR2 and exits the
+        // test, passing only when CR2 is the armed address.
+        let cs = read_u64_at(saved_sp + 144);
+        if cs & 3u64 == 3u64 {
+            result = user_fault(sched, vec, err, saved_sp);
+        } else {
+            let cr2 = read_cr2();
+            serial_write("PAGE FAULT addr=0x");
+            serial_write_hex(cr2 as u64);
+            serial_write(" err=");
+            serial_write_dec(err as u64);
+            serial_write(" rip=0x");
+            serial_write_hex(read_u64_at(saved_sp + 136));
+            serial_write(" task=");
+            serial_write_dec(st_get(sched, ST_CURRENT) as u64);
+            serial_write("\r\n");
+            st_set(sched, ST_PF_FIRED, 1);
+            let expect = st_get(sched, ST_PF_EXPECT);
+            test_exit(cr2 == expect && expect != 0);
+        }
+    } else if vec == 240usize {
+        // Group 3 SMP: LAPIC IPI wake for a parked AP. EOI the
+        // local APIC and resume the interrupted AP context; the
+        // scheduler is BSP-only and is not involved.
+        write_u32_at(LAPIC_BASE + 176, 0u32);
+    } else if vec == 255usize {
+        // LAPIC spurious interrupt: no EOI by definition.
+    } else if vec == 39usize || vec == 47usize {
+        // Spurious IRQ7 / IRQ15: the PIC raised an interrupt for
+        // a line that went away before acknowledgement, so no
+        // interrupt is actually in service. Nothing to acknowledge
+        // (an EOI here could clear a real in-service IRQ) and no
+        // work to do: return to the interrupted task unchanged.
+    } else {
+        // Any other exception: a ring-3 fault kills only the
+        // faulting task (e.g. #GP from a privileged instruction
+        // such as cli/hlt); a kernel fault prints the vector and
+        // error code and fails the test.
+        let cs = read_u64_at(saved_sp + 144);
+        if cs & 3u64 == 3u64 {
+            result = user_fault(sched, vec, err, saved_sp);
+        } else {
+            serial_write("UNHANDLED INTERRUPT vec=");
+            serial_write_dec(vec as u64);
+            serial_write(" err=");
+            serial_write_dec(err as u64);
+            serial_write("\r\n");
+            test_exit(false);
+        }
+    }
+    result
+}
+

@@ -19,5 +19,5 @@ SECTIONS {
   .bss : { *(.bss) }
 }
 __ferra_heap_start = .;
-__ferra_heap_end = . + 32M;
+__ferra_heap_end = . + 48M;
 __ferra_stack_top = . + 64K;

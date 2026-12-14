@@ -1,0 +1,982 @@
+// ---- Phase E: shared-memory objects (SYS_SHM) ----
+// Up to 4 objects, each up to 4 MiB of contiguous zeroed pages.
+// Create/destroy are deferred to main (allocation never happens
+// in the syscall handler — the F3 D5 rule); map/unmap only write
+// leaf PTEs in the caller's private PTs (pt_clone covers the shm
+// arena VA), so they run in the handler. Object id encodes a
+// generation (gen * 4 + slot) so a stale id after destroy +
+// recreate is rejected instead of aliasing the new object.
+// Permissions: the creator's uid owns the object; map is allowed
+// for the owner uid or root. The display server (root) creates a
+// client's framebuffer, grants it to the client's uid, and both
+// map it at the same VA (USER_SHM_ADDR + slot * 4 MiB) in their
+// own address spaces. Destroy fails EBUSY while another task has
+// it mapped; reap cleanup frees objects whose owner died once
+// the last mapping goes away.
+
+fn shm_slot(pe: usize, slot: usize) -> usize {
+    pe + (PE_SHM + slot * PE_SHM_STRIDE) * 8
+}
+
+fn shm_get(pe: usize, slot: usize, field: usize) -> usize {
+    st_get(pe, PE_SHM + slot * PE_SHM_STRIDE + field)
+}
+
+fn shm_set(pe: usize, slot: usize, field: usize, v: usize) {
+    st_set(pe, PE_SHM + slot * PE_SHM_STRIDE + field, v);
+}
+
+// Validate an object id; returns slot or 99.
+fn shm_validate(pe: usize, id: usize) -> usize {
+    let slot = id % USER_SHM_SLOTS;
+    let gen = id / USER_SHM_SLOTS;
+    if shm_get(pe, slot, 0) != 1 || shm_get(pe, slot, 7) != gen {
+        return 99;
+    }
+    slot
+}
+
+fn shm_perm_ok(sched: usize, pe: usize, slot: usize) -> bool {
+    cur_uid(sched) == 0 || cur_uid(sched) == shm_get(pe, slot, 3)
+}
+
+// Deferred create (main context): allocate + zero the pages.
+fn shm_create_main(
+    sched: usize,
+    pmm: &mut Pmm,
+    caller: usize,
+    size: usize,
+) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 {
+        return ERR_NODEV;
+    }
+    if size == 0 || size > USER_SHM_SLOT_SIZE {
+        return ERR_EINVAL;
+    }
+    let pages = (size + 4095) / 4096;
+    let mut slot: usize = 99;
+    let mut i: usize = 0;
+    while i < USER_SHM_SLOTS {
+        if shm_get(pe, i, 0) == 0 {
+            slot = i;
+            break;
+        }
+        i += 1;
+    }
+    if slot == 99 {
+        return ERR_NOSPC;
+    }
+    let phys = pmm.alloc_pages(pages);
+    if phys == 0 {
+        return ERR_NOSPC;
+    }
+    let mut p: usize = 0;
+    while p < pages {
+        zero_page(phys + p * 4096);
+        p += 1;
+    }
+    let gen = shm_get(pe, slot, 7) + 1;
+    shm_set(pe, slot, 0, 1);
+    shm_set(pe, slot, 1, phys);
+    shm_set(pe, slot, 2, pages);
+    shm_set(pe, slot, 3, ta_get(sched, TA_UID, caller));
+    shm_set(pe, slot, 4, caller + 1);
+    shm_set(pe, slot, 5, 0);
+    shm_set(pe, slot, 6, size);
+    shm_set(pe, slot, 7, gen);
+    (gen * USER_SHM_SLOTS + slot) as i64
+}
+
+// Deferred destroy (main context): free the pages.
+fn shm_destroy_main(sched: usize, pmm: &mut Pmm, caller: usize, id: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 {
+        return ERR_NODEV;
+    }
+    let slot = shm_validate(pe, id);
+    if slot == 99 {
+        return ERR_EINVAL;
+    }
+    let uid = ta_get(sched, TA_UID, caller);
+    if uid != 0 && uid != shm_get(pe, slot, 3) {
+        return ERR_PERM;
+    }
+    let mapped = shm_get(pe, slot, 5);
+    if mapped != 0 && mapped != (1usize << caller) {
+        return ERR_BUSY;
+    }
+    let _f = pmm.free_pages(shm_get(pe, slot, 1), shm_get(pe, slot, 2));
+    shm_set(pe, slot, 0, 0);
+    shm_set(pe, slot, 1, 0);
+    shm_set(pe, slot, 5, 0);
+    0
+}
+
+// SYS_SHM ops (create/destroy handled by the dispatcher deferral):
+// 1 map(id) -> VA, 2 unmap(id), 3 grant(id, uid), 4 info(id, buf).
+fn kern_shm(sched: usize, op: usize, a: usize, b: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 {
+        return ERR_NODEV;
+    }
+    let slot = shm_validate(pe, a);
+    if slot == 99 {
+        return ERR_EINVAL;
+    }
+    let cur = st_get(sched, ST_CURRENT);
+    if op == 1 {
+        if !shm_perm_ok(sched, pe, slot) {
+            return ERR_PERM;
+        }
+        let pml4 = task_pml4(sched, cur);
+        let va = USER_SHM_ADDR + slot * USER_SHM_SLOT_SIZE;
+        let phys = shm_get(pe, slot, 1);
+        let pages = shm_get(pe, slot, 2);
+        let mut i: usize = 0;
+        while i < pages {
+            if !pt_map_in(
+                pml4,
+                va + i * 4096,
+                phys + i * 4096,
+                PTE_PRESENT_WRITE | PTE_USER,
+            ) {
+                return ERR_EIO;
+            }
+            i += 1;
+        }
+        shm_set(pe, slot, 5, shm_get(pe, slot, 5) | (1usize << cur));
+        return va as i64;
+    }
+    if op == 2 {
+        let pml4 = task_pml4(sched, cur);
+        let va = USER_SHM_ADDR + slot * USER_SHM_SLOT_SIZE;
+        let pages = shm_get(pe, slot, 2);
+        let mut i: usize = 0;
+        while i < pages {
+            let _u = pt_unmap_in(pml4, va + i * 4096);
+            i += 1;
+        }
+        shm_set(
+            pe,
+            slot,
+            5,
+            shm_get(pe, slot, 5) & (18446744073709551615usize - (1usize << cur)),
+        );
+        return 0;
+    }
+    if op == 3 {
+        if !shm_perm_ok(sched, pe, slot) {
+            return ERR_PERM;
+        }
+        shm_set(pe, slot, 3, b & 65535);
+        return 0;
+    }
+    if op == 4 {
+        if !user_ptr_ok(sched, b, 32) {
+            return ERR_EFAULT;
+        }
+        write_u64_at(b, shm_get(pe, slot, 6) as u64);
+        write_u64_at(b + 8, shm_get(pe, slot, 3) as u64);
+        write_u64_at(b + 16, shm_get(pe, slot, 5) as u64);
+        write_u64_at(b + 24, (USER_SHM_ADDR + slot * USER_SHM_SLOT_SIZE) as u64);
+        return 0;
+    }
+    ERR_EINVAL
+}
+
+// Reap cleanup (main context, from reap_user_task): release
+// GPU/input claims, drop shm mappings, free shm objects whose
+// owner is gone and whose last mapping just went away. Pipe
+// endpoint cleanup lives with the pipe code (pipe_cleanup_task).
+fn pe_cleanup_task(sched: usize, pmm: &mut Pmm, id: usize) {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 {
+        return;
+    }
+    if st_get(pe, PE_FB_OWNER) == id + 1 {
+        st_set(pe, PE_FB_OWNER, 0);
+    }
+    if st_get(pe, PE_IN_OWNER) == id + 1 {
+        st_set(pe, PE_IN_OWNER, 0);
+    }
+    let mut slot: usize = 0;
+    while slot < USER_SHM_SLOTS {
+        if shm_get(pe, slot, 0) == 1 {
+            let mapped = shm_get(pe, slot, 5)
+                & (18446744073709551615usize - (1usize << id));
+            shm_set(pe, slot, 5, mapped);
+            let owner = shm_get(pe, slot, 4);
+            let owner_gone = owner == 0
+                || st_get(sched, task_word(owner - 1, TASK_STATE)) == TASK_FINISHED;
+            if mapped == 0 && owner_gone {
+                let _f = pmm.free_pages(shm_get(pe, slot, 1), shm_get(pe, slot, 2));
+                shm_set(pe, slot, 0, 0);
+                shm_set(pe, slot, 1, 0);
+            }
+        }
+        slot += 1;
+    }
+    pipe_cleanup_task(sched, id);
+}
+
+
+
+// ---- Phase E: named pipes (SYS_PIPE) + SYS_KILL ----
+// Transport choice (V4.3.md §1.1): the display protocol was
+// designed for TCP 127.0.0.1:5900 with the explicit fallback
+// "the same messages ride a named pipe — framing unchanged".
+// FerOS TCP has no loopback interface (127.0.0.1 would ARP via
+// the gateway), and adding one means teaching the F7 state
+// machine to talk to itself; a named pipe is smaller, has no
+// network exposure, and is sufficient for a local display
+// protocol. Semantics are unix-socket-like: listen(name),
+// connect(name), accept, stream send/recv over two 2048-byte
+// rings per connection, close -> peer sees EOF after draining,
+// send to a closed peer -> EPIPE. Syscalls are non-blocking
+// (EAGAIN); the user-space helpers loop with sleep, which is
+// where blocking lives (the handler cannot sleep — F3 D5).
+
+const ERR_EPIPE: i64 = -32;
+
+fn pipe_chan(pe: usize, ch: usize, field: usize) -> usize {
+    st_get(pe, PE_PIPE + ch * PE_PIPE_STRIDE + field)
+}
+
+fn pipe_chan_set(pe: usize, ch: usize, field: usize, v: usize) {
+    st_set(pe, PE_PIPE + ch * PE_PIPE_STRIDE + field, v);
+}
+
+fn pipe_ep(pe: usize, ep: usize, field: usize) -> usize {
+    st_get(pe, PE_EP + ep * PE_EP_STRIDE + field)
+}
+
+fn pipe_ep_set(pe: usize, ep: usize, field: usize, v: usize) {
+    st_set(pe, PE_EP + ep * PE_EP_STRIDE + field, v);
+}
+
+// Allocate the 8 channel buffer pages (main context, pe_init).
+fn pipe_init(pe: usize, pmm: &mut Pmm) -> bool {
+    let mut ch: usize = 0;
+    while ch < 8 {
+        let buf = pmm.alloc_pages(1);
+        if buf == 0 {
+            return false;
+        }
+        zero_page(buf);
+        pipe_chan_set(pe, ch, 1, buf);
+        ch += 1;
+    }
+    true
+}
+
+// Copy a pipe name from user memory into the name slot for
+// endpoint `ep`; returns length or -1. Names: 1..31 bytes.
+fn pipe_name_copy(sched: usize, pe: usize, ep: usize, ptr: usize) -> i64 {
+    if !user_ptr_ok(sched, ptr, 32) {
+        return -1;
+    }
+    let dst = pe + PE_NAMES + ep * 32;
+    let mut i: usize = 0;
+    while i < 31 {
+        let b = read_u8_at(ptr + i);
+        if b == 0u8 {
+            break;
+        }
+        write_u8_at(dst + i, b);
+        i += 1;
+    }
+    if i == 0 || read_u8_at(ptr + i) != 0u8 {
+        return -1;
+    }
+    write_u8_at(dst + i, 0u8);
+    i as i64
+}
+
+fn pipe_name_eq(pe: usize, ep: usize, ptr: usize, len: usize) -> bool {
+    let src = pe + PE_NAMES + ep * 32;
+    let mut i: usize = 0;
+    while i < len {
+        if read_u8_at(src + i) != read_u8_at(ptr + i) {
+            return false;
+        }
+        i += 1;
+    }
+    read_u8_at(src + len) == 0u8
+}
+
+fn pipe_ep_alloc(pe: usize) -> usize {
+    let mut ep: usize = 0;
+    while ep < 16 {
+        if pipe_ep(pe, ep, 0) == 0 {
+            return ep;
+        }
+        ep += 1;
+    }
+    99
+}
+
+// Close endpoint `ep` (internal; owner checks done by callers).
+fn pipe_close_ep(pe: usize, ep: usize) {
+    let state = pipe_ep(pe, ep, 0);
+    if state == 0 {
+        return;
+    }
+    if state == 1 {
+        // Listener: refuse pending connections (their side0 is
+        // marked closed so the connector sees EOF/EPIPE).
+        let mut ch: usize = 0;
+        while ch < 8 {
+            if pipe_chan(pe, ch, 0) == 3 && pipe_chan(pe, ch, 8) == ep + 1 {
+                pipe_chan_set(pe, ch, 12, 1);
+                if pipe_chan(pe, ch, 13) == 1 {
+                    pipe_chan_set(pe, ch, 0, 0);
+                }
+            }
+            ch += 1;
+        }
+    } else {
+        let ch = pipe_ep(pe, ep, 1);
+        let side = pipe_ep(pe, ep, 2);
+        if side == 0 {
+            pipe_chan_set(pe, ch, 12, 1);
+        } else {
+            pipe_chan_set(pe, ch, 13, 1);
+        }
+        if pipe_chan(pe, ch, 12) == 1 && pipe_chan(pe, ch, 13) == 1 {
+            pipe_chan_set(pe, ch, 0, 0);
+        }
+    }
+    pipe_ep_set(pe, ep, 0, 0);
+}
+
+// Reap cleanup: close every endpoint owned by process `id`.
+fn pipe_cleanup_task(sched: usize, id: usize) {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 {
+        return;
+    }
+    let mut ep: usize = 0;
+    while ep < 16 {
+        if pipe_ep(pe, ep, 0) != 0 && pipe_ep(pe, ep, 3) == id {
+            pipe_close_ep(pe, ep);
+        }
+        ep += 1;
+    }
+}
+
+// SYS_PIPE ops: 0 listen(name), 1 connect(name), 2 accept(ep),
+// 3 send(ep, buf | len<<32) — buf in a, len packed by caller as
+// separate arg: send(ep, buf, len) needs 3 args plus op, so the
+// ABI is pipe(op, a, b) with send/recv packing ep|len<<8 in a
+// and buf in b. 4 recv(ep|len<<8, buf), 5 close(ep).
+fn kern_pipe(sched: usize, op: usize, a: usize, b: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 {
+        return ERR_NODEV;
+    }
+    let cur = st_get(sched, ST_CURRENT);
+    let proc = cur_proc(sched);
+    if op == 0 || op == 1 {
+        // listen / connect by name (a = name pointer).
+        if !user_ptr_ok(sched, a, 32) {
+            return ERR_EFAULT;
+        }
+        let mut nlen: usize = 0;
+        while nlen < 32 && read_u8_at(a + nlen) != 0u8 {
+            nlen += 1;
+        }
+        if nlen == 0 || nlen >= 32 {
+            return ERR_EINVAL;
+        }
+        // Find a listener with this name.
+        let mut listener: usize = 99;
+        let mut ep: usize = 0;
+        while ep < 16 {
+            if pipe_ep(pe, ep, 0) == 1 && pipe_name_eq(pe, ep, a, nlen) {
+                listener = ep;
+                break;
+            }
+            ep += 1;
+        }
+        if op == 0 {
+            if listener != 99 {
+                return ERR_EXIST;
+            }
+            let nep = pipe_ep_alloc(pe);
+            if nep == 99 {
+                return ERR_MFILE;
+            }
+            if pipe_name_copy(sched, pe, nep, a) < 0 {
+                return ERR_EINVAL;
+            }
+            pipe_ep_set(pe, nep, 0, 1);
+            pipe_ep_set(pe, nep, 1, 99);
+            pipe_ep_set(pe, nep, 2, 2);
+            pipe_ep_set(pe, nep, 3, proc);
+            pipe_ep_set(pe, nep, 4, cur_uid(sched));
+            return nep as i64;
+        }
+        // connect
+        if listener == 99 {
+            return ERR_NOENT;
+        }
+        let mut ch: usize = 99;
+        let mut c: usize = 0;
+        while c < 8 {
+            if pipe_chan(pe, c, 0) == 0 {
+                ch = c;
+                break;
+            }
+            c += 1;
+        }
+        if ch == 99 {
+            return ERR_NOSPC;
+        }
+        let nep = pipe_ep_alloc(pe);
+        if nep == 99 {
+            return ERR_MFILE;
+        }
+        pipe_chan_set(pe, ch, 0, 3); // pending accept
+        pipe_chan_set(pe, ch, 2, 0);
+        pipe_chan_set(pe, ch, 3, 0);
+        pipe_chan_set(pe, ch, 4, 0);
+        pipe_chan_set(pe, ch, 5, 0);
+        pipe_chan_set(pe, ch, 6, 0);
+        pipe_chan_set(pe, ch, 7, 0);
+        pipe_chan_set(pe, ch, 8, listener + 1);
+        pipe_chan_set(pe, ch, 9, pipe_ep(pe, listener, 4));
+        pipe_chan_set(pe, ch, 10, 0);
+        pipe_chan_set(pe, ch, 11, proc + 1);
+        pipe_chan_set(pe, ch, 12, 0);
+        pipe_chan_set(pe, ch, 13, 0);
+        pipe_ep_set(pe, nep, 0, 2);
+        pipe_ep_set(pe, nep, 1, ch);
+        pipe_ep_set(pe, nep, 2, 1);
+        pipe_ep_set(pe, nep, 3, proc);
+        pipe_ep_set(pe, nep, 4, cur_uid(sched));
+        return nep as i64;
+    }
+    if op == 2 {
+        // accept(listen_ep) -> new endpoint or EAGAIN.
+        let ep = a;
+        if ep >= 16 || pipe_ep(pe, ep, 0) != 1 || pipe_ep(pe, ep, 3) != proc {
+            return ERR_BADF;
+        }
+        let mut ch: usize = 99;
+        let mut c: usize = 0;
+        while c < 8 {
+            if pipe_chan(pe, c, 0) == 3 && pipe_chan(pe, c, 8) == ep + 1 {
+                ch = c;
+                break;
+            }
+            c += 1;
+        }
+        if ch == 99 {
+            return ERR_EAGAIN;
+        }
+        let nep = pipe_ep_alloc(pe);
+        if nep == 99 {
+            return ERR_MFILE;
+        }
+        pipe_chan_set(pe, ch, 0, 2);
+        pipe_chan_set(pe, ch, 10, proc + 1);
+        pipe_ep_set(pe, nep, 0, 2);
+        pipe_ep_set(pe, nep, 1, ch);
+        pipe_ep_set(pe, nep, 2, 0);
+        pipe_ep_set(pe, nep, 3, proc);
+        pipe_ep_set(pe, nep, 4, cur_uid(sched));
+        return nep as i64;
+    }
+    if op == 5 {
+        let ep = a;
+        if ep >= 16 || pipe_ep(pe, ep, 0) == 0 || pipe_ep(pe, ep, 3) != proc {
+            return ERR_BADF;
+        }
+        pipe_close_ep(pe, ep);
+        return 0;
+    }
+    if op == 3 || op == 4 {
+        let ep = a & 255;
+        let len = (a >> 8) & 65535;
+        if ep >= 16 || pipe_ep(pe, ep, 0) != 2 || pipe_ep(pe, ep, 3) != proc {
+            return ERR_BADF;
+        }
+        if len == 0 || len > 2048 || !user_ptr_ok(sched, b, len) {
+            return ERR_EFAULT;
+        }
+        let ch = pipe_ep(pe, ep, 1);
+        let side = pipe_ep(pe, ep, 2);
+        let buf = pipe_chan(pe, ch, 1);
+        if op == 3 {
+            // send into my ring (ring index = side).
+            let peer_closed = if side == 0 {
+                pipe_chan(pe, ch, 13)
+            } else {
+                pipe_chan(pe, ch, 12)
+            };
+            if peer_closed == 1 {
+                return ERR_EPIPE;
+            }
+            let ring = buf + side * 2048;
+            let head_f = 2usize + side * 3;
+            let count = pipe_chan(pe, ch, head_f + 2);
+            let free = 2048usize - count;
+            if free == 0 {
+                return ERR_EAGAIN;
+            }
+            let mut n = len;
+            if n > free {
+                n = free;
+            }
+            let tail = pipe_chan(pe, ch, head_f + 1);
+            let mut i: usize = 0;
+            while i < n {
+                write_u8_at(ring + (tail + i) % 2048, read_u8_at(b + i));
+                i += 1;
+            }
+            pipe_chan_set(pe, ch, head_f + 1, (tail + n) % 2048);
+            pipe_chan_set(pe, ch, head_f + 2, count + n);
+            return n as i64;
+        }
+        // recv from the peer's ring.
+        let peer = 1usize - side;
+        let ring = buf + peer * 2048;
+        let head_f = 2usize + peer * 3;
+        let count = pipe_chan(pe, ch, head_f + 2);
+        if count == 0 {
+            let peer_closed = if side == 0 {
+                pipe_chan(pe, ch, 13)
+            } else {
+                pipe_chan(pe, ch, 12)
+            };
+            if peer_closed == 1 {
+                return 0; // EOF
+            }
+            return ERR_EAGAIN;
+        }
+        let mut n = len;
+        if n > count {
+            n = count;
+        }
+        let head = pipe_chan(pe, ch, head_f);
+        let mut i: usize = 0;
+        while i < n {
+            write_u8_at(b + i, read_u8_at(ring + (head + i) % 2048));
+            i += 1;
+        }
+        pipe_chan_set(pe, ch, head_f, (head + n) % 2048);
+        pipe_chan_set(pe, ch, head_f + 2, count - n);
+        return n as i64;
+    }
+    ERR_EINVAL
+}
+
+
+// ---- Desktop UI: stdio over a named pipe (SYS_STDIO_PIPE) ----
+// A minimal PTY substitute for the Terminal app: a process may
+// redirect its stdin and/or stdout+stderr to a connected pipe
+// endpoint it owns. TA_STDIO packs stdin ep+1 in the low half
+// and stdout ep+1 in the high half (0 = console). Children
+// created by exec/spawn inherit the redirect, so a shell started
+// with --stdio-pipe passes the terminal to every command it
+// runs. Byte stream only: no line discipline, no window size,
+// no job control. Endpoint ownership is checked when the
+// redirect is set; inherited use by children is trusted (the
+// endpoint belongs to the parent process).
+fn kern_stdio_pipe(sched: usize, op: usize, ep: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 {
+        return ERR_NODEV;
+    }
+    let cur = st_get(sched, ST_CURRENT);
+    if op == 3 {
+        ta_set(sched, TA_STDIO, cur, 0);
+        return 0;
+    }
+    if op > 2 || ep >= 16 || pipe_ep(pe, ep, 0) != 2
+        || pipe_ep(pe, ep, 3) != cur_proc(sched)
+    {
+        return ERR_BADF;
+    }
+    let old = ta_get(sched, TA_STDIO, cur);
+    let mut v = old;
+    if op == 0 || op == 2 {
+        v = (old & 4294901760) | (ep + 1);
+    }
+    if op == 1 || op == 2 {
+        v = (v & 65535) | ((ep + 1) << 16);
+    }
+    ta_set(sched, TA_STDIO, cur, v);
+    0
+}
+
+// Read from the stdin pipe endpoint (ring logic mirrors
+// kern_pipe recv, without the owner check: inherited endpoints
+// belong to the parent). EAGAIN when empty, EPIPE at EOF so
+// read_line can tell a closed terminal from a quiet console.
+fn stdio_read(sched: usize, ep: usize, ptr: usize, len: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 || ep >= 16 || pipe_ep(pe, ep, 0) != 2 {
+        return ERR_EPIPE;
+    }
+    let ch = pipe_ep(pe, ep, 1);
+    let side = pipe_ep(pe, ep, 2);
+    let peer = 1usize - side;
+    let buf = pipe_chan(pe, ch, 1);
+    let ring = buf + peer * 2048;
+    let head_f = 2usize + peer * 3;
+    let count = pipe_chan(pe, ch, head_f + 2);
+    if count == 0 {
+        let peer_closed = if side == 0 {
+            pipe_chan(pe, ch, 13)
+        } else {
+            pipe_chan(pe, ch, 12)
+        };
+        if peer_closed == 1 {
+            return ERR_EPIPE;
+        }
+        return ERR_EAGAIN;
+    }
+    let mut n = len;
+    if n > count {
+        n = count;
+    }
+    let head = pipe_chan(pe, ch, head_f);
+    let mut i: usize = 0;
+    while i < n {
+        write_u8_at(ptr + i, read_u8_at(ring + (head + i) % 2048));
+        i += 1;
+    }
+    pipe_chan_set(pe, ch, head_f, (head + n) % 2048);
+    pipe_chan_set(pe, ch, head_f + 2, count - n);
+    // Group 1 PTY line discipline: echo input when enabled.
+    let cur = st_get(sched, ST_CURRENT);
+    if ta_get(sched, TA_PTY, cur) & 1 == 1 {
+        pty_echo(sched, ptr, n);
+    }
+    n as i64
+}
+
+// Write to the stdout pipe endpoint (mirrors kern_pipe send).
+fn stdio_write(sched: usize, ep: usize, ptr: usize, len: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 || ep >= 16 || pipe_ep(pe, ep, 0) != 2 {
+        return ERR_EPIPE;
+    }
+    let ch = pipe_ep(pe, ep, 1);
+    let side = pipe_ep(pe, ep, 2);
+    let peer_closed = if side == 0 {
+        pipe_chan(pe, ch, 13)
+    } else {
+        pipe_chan(pe, ch, 12)
+    };
+    if peer_closed == 1 {
+        return ERR_EPIPE;
+    }
+    let buf = pipe_chan(pe, ch, 1);
+    let ring = buf + side * 2048;
+    let head_f = 2usize + side * 3;
+    let count = pipe_chan(pe, ch, head_f + 2);
+    let free = 2048usize - count;
+    if free == 0 {
+        return ERR_EAGAIN;
+    }
+    let mut n = len;
+    if n > free {
+        n = free;
+    }
+    let tail = pipe_chan(pe, ch, head_f + 1);
+    let mut i: usize = 0;
+    while i < n {
+        write_u8_at(ring + (tail + i) % 2048, read_u8_at(ptr + i));
+        i += 1;
+    }
+    pipe_chan_set(pe, ch, head_f + 1, (tail + n) % 2048);
+    pipe_chan_set(pe, ch, head_f + 2, count + n);
+    n as i64
+}
+
+// SYS_KILL(task): terminate another task (root or same uid).
+// The victim is marked FINISHED with exit code 137 (128+9); the
+// supervisor / waiter / auto-reaper reaps it as usual, and reap
+// cleanup releases its GPU/input claims, shm mappings and pipe
+// endpoints. Refused for task 0, self, finished tasks, and
+// supervised-service parents are not special-cased (killing a
+// service is exactly how the restart gate works).
+fn kern_kill(sched: usize, target: usize, sig: usize) -> i64 {
+    let cur = st_get(sched, ST_CURRENT);
+    if target == 0 || target >= MAX_TASKS {
+        return ERR_EINVAL;
+    }
+    if target == cur && sig != 19 && sig != 20 && sig != 18 {
+        return ERR_EINVAL; // no self-termination via kill
+    }
+    if st_get(sched, task_word(target, TASK_STATE)) == TASK_FINISHED {
+        return ERR_NOENT;
+    }
+    if cur_uid(sched) != 0
+        && cur_uid(sched) != ta_get(sched, TA_UID, target)
+    {
+        return ERR_PERM;
+    }
+    kern_signal(sched, target, sig)
+}
+
+// Group 1 signals (no user handlers yet — default actions):
+// 0/9/15 terminate (137/143), 2 interrupt (130), 19/20 stop,
+// 18 continue. A stopped task is skipped by the scheduler;
+// serve_wait reports it to the parent as 1000+sig without
+// reaping, which is how the shell's job control works.
+fn kern_signal(sched: usize, target: usize, sig: usize) -> i64 {
+    if target == 0 || target >= MAX_TASKS {
+        return ERR_EINVAL;
+    }
+    let state = st_get(sched, task_word(target, TASK_STATE));
+    if state == TASK_FINISHED {
+        return ERR_NOENT;
+    }
+    if sig == 19 || sig == 20 {
+        if state != TASK_STOPPED {
+            st_set(sched, task_word(target, TASK_STATE), TASK_STOPPED);
+        }
+        return 0;
+    }
+    if sig == 18 {
+        if state == TASK_STOPPED {
+            st_set(sched, task_word(target, TASK_STATE), TASK_READY);
+        }
+        return 0;
+    }
+    let code: usize = if sig == 2 {
+        130
+    } else if sig == 15 {
+        143
+    } else if sig == 0 || sig == 9 {
+        137
+    } else {
+        return ERR_EINVAL;
+    };
+    st_set(sched, task_word(target, TASK_EXIT), code);
+    st_set(sched, task_word(target, TASK_WAKE), st_get(sched, ST_TICKS));
+    st_set(sched, task_word(target, TASK_STATE), TASK_FINISHED);
+    serial_write("kill task=");
+    serial_write_dec(target as u64);
+    serial_write(" sig=");
+    serial_write_dec(sig as u64);
+    serial_write("\r\n");
+    0
+}
+
+// Group 1 PTY (SYS_PTY): line discipline over the stdio pipe
+// (and the serial console). op 1: enable + set window size
+// (arg = cols | rows<<16); op 2: set foreground child
+// (arg = task+1, 0 = none; own child or self only); op 3:
+// get window size (-1 when no PTY); op 4: get foreground;
+// op 5: set child window size (arg=task, arg2=cols|rows<<16).
+fn kern_pty(sched: usize, op: usize, arg: usize, arg2: usize) -> i64 {
+    let cur = st_get(sched, ST_CURRENT);
+    if op == 1 {
+        let cols = arg & 65535;
+        let rows = (arg >> 16) & 65535;
+        ta_set(sched, TA_PTY, cur, 1usize | (cols << 8) | (rows << 24));
+        return 0;
+    }
+    if op == 2 {
+        if arg != 0 {
+            let child = arg - 1;
+            if child >= MAX_TASKS
+                || (child != cur && ta_get(sched, TA_PARENT, child) != cur)
+            {
+                return ERR_PERM;
+            }
+        }
+        ta_set(sched, TA_FG, cur, arg);
+        // Console ownership follows the foreground child (serial
+        // shells only; pipe shells bypass console ownership).
+        // serve_exec hands the console to every child, so a
+        // background job would otherwise keep it and the shell
+        // could never read again: clearing fg reclaims it.
+        if ta_get(sched, TA_STDIO, cur) & 65535 == 0 {
+            if arg != 0 {
+                st_set(sched, ST_CONSOLE_PROC, arg - 1);
+            } else {
+                st_set(sched, ST_CONSOLE_PROC, cur_proc(sched));
+            }
+        }
+        return 0;
+    }
+    if op == 3 {
+        let v = ta_get(sched, TA_PTY, cur);
+        if v & 1 == 0 {
+            return -1;
+        }
+        return (((v >> 8) & 65535) | (((v >> 24) & 65535) << 16)) as i64;
+    }
+    if op == 4 {
+        return ta_get(sched, TA_FG, cur) as i64;
+    }
+    if op == 5 {
+        // Group 2 (SSH window-change): set window size of own
+        // child task (arg = task, arg2 = cols | rows<<16).
+        // Parent or root only; enables line discipline on the
+        // child if it was not already on.
+        if arg >= MAX_TASKS
+            || (arg != cur && ta_get(sched, TA_PARENT, arg) != cur
+                && cur_uid(sched) != 0)
+        {
+            return ERR_PERM;
+        }
+        let cols = arg2 & 65535;
+        let rows = (arg2 >> 16) & 65535;
+        ta_set(sched, TA_PTY, arg, 1usize | (cols << 8) | (rows << 24));
+        return 0;
+    }
+    ERR_EINVAL
+}
+
+// Echo PTY input bytes to the stdout pipe (line discipline):
+// printable + tab as-is, Enter as CRLF, Backspace as BS-SP-BS,
+// control bytes (Ctrl-C/Z/D) never echoed here (pty_poll
+// prints ^C/^Z itself).
+fn pty_echo(sched: usize, ptr: usize, n: usize) {
+    let cur = st_get(sched, ST_CURRENT);
+    let stdio = ta_get(sched, TA_STDIO, cur);
+    let out_ep = (stdio >> 16) & 65535;
+    if out_ep == 0 {
+        // Serial console echo.
+        let mut i: usize = 0;
+        while i < n {
+            let b = read_u8_at(ptr + i);
+            if b == 10u8 || b == 13u8 {
+                serial_write("\r\n");
+            } else if b == 8u8 || b == 127u8 {
+                serial_write_byte(8u8);
+                serial_write_byte(32u8);
+                serial_write_byte(8u8);
+            } else if b >= 32u8 {
+                serial_write_byte(b);
+            }
+            i += 1;
+        }
+        return;
+    }
+    let mut ebuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let ebp: usize = unsafe { (&raw const ebuf[7]) as usize };
+    let mut i: usize = 0;
+    while i < n {
+        let b = read_u8_at(ptr + i);
+        if b == 10u8 || b == 13u8 {
+            write_u8_at(ebp, 13u8);
+            write_u8_at(ebp + 1, 10u8);
+            let _w = stdio_write(sched, out_ep - 1, ebp, 2);
+        } else if b == 8u8 || b == 127u8 {
+            write_u8_at(ebp, 8u8);
+            write_u8_at(ebp + 1, 32u8);
+            write_u8_at(ebp + 2, 8u8);
+            let _w = stdio_write(sched, out_ep - 1, ebp, 3);
+        } else if b >= 32u8 || b == 9u8 {
+            write_u8_at(ebp, b);
+            let _w = stdio_write(sched, out_ep - 1, ebp, 1);
+        }
+        i += 1;
+    }
+}
+
+// Main-loop PTY poll: when a shell has a foreground child,
+// scan its stdin ring (pipe or serial) for Ctrl-C (3) /
+// Ctrl-Z (26). The byte and everything typed before it in
+// this line is discarded, ^C/^Z is echoed, and the child is
+// interrupted/stopped. This is what makes Ctrl-C work while
+// the child never reads stdin (e.g. /bin/burn cpu).
+fn pty_poll(sched: usize) {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    let mut t: usize = 1;
+    while t < MAX_TASKS {
+        let fg = ta_get(sched, TA_FG, t);
+        if fg != 0 && fg - 1 < MAX_TASKS {
+            let child = fg - 1;
+            let stdio = ta_get(sched, TA_STDIO, t);
+            let in_ep = stdio & 65535;
+            let mut sig: usize = 0;
+            if in_ep != 0 && pe != 0 {
+                let ep = in_ep - 1;
+                if ep < 16 && pipe_ep(pe, ep, 0) == 2 {
+                    let ch = pipe_ep(pe, ep, 1);
+                    let side = pipe_ep(pe, ep, 2);
+                    let peer = 1usize - side;
+                    let buf = pipe_chan(pe, ch, 1);
+                    let ring = buf + peer * 2048;
+                    let head_f = 2usize + peer * 3;
+                    let count = pipe_chan(pe, ch, head_f + 2);
+                    let head = pipe_chan(pe, ch, head_f);
+                    let mut i: usize = 0;
+                    while i < count {
+                        let b = read_u8_at(ring + (head + i) % 2048);
+                        if b == 3u8 || b == 26u8 {
+                            sig = if b == 3u8 { 2 } else { 20 };
+                            pipe_chan_set(pe, ch, head_f, (head + i + 1) % 2048);
+                            pipe_chan_set(pe, ch, head_f + 2, count - i - 1);
+                            break;
+                        }
+                        if b == 10u8 {
+                            break; // complete line queued: leave it
+                        }
+                        i += 1;
+                    }
+                }
+            } else if in_ep == 0 && drv != 0 {
+                // Serial console shell.
+                let head = st_get(drv, DRV_SER_HEAD);
+                let tail = st_get(drv, DRV_SER_TAIL);
+                let mut i: usize = 0;
+                while (head + i) % SER_RING_LEN != tail && i < SER_RING_LEN {
+                    let b = read_u8_at(drv + SER_RING_OFF + (head + i) % SER_RING_LEN);
+                    if b == 3u8 || b == 26u8 {
+                        sig = if b == 3u8 { 2 } else { 20 };
+                        st_set(drv, DRV_SER_HEAD, (head + i + 1) % SER_RING_LEN);
+                        break;
+                    }
+                    if b == 10u8 || b == 13u8 {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            if sig != 0 {
+                // Echo ^C / ^Z on the shell's stdout.
+                let mut ebuf: [u64; 2] = [0u64, 0u64];
+                // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+                let ebp: usize = unsafe { (&raw const ebuf[1]) as usize };
+                write_u8_at(ebp, 94u8);
+                write_u8_at(ebp + 1, if sig == 2 { 67u8 } else { 90u8 });
+                write_u8_at(ebp + 2, 13u8);
+                write_u8_at(ebp + 3, 10u8);
+                let out_ep = (stdio >> 16) & 65535;
+                if out_ep != 0 {
+                    let _w = stdio_write(sched, out_ep - 1, ebp, 4);
+                } else {
+                    serial_write("^");
+                    serial_write(if sig == 2 { "C\r\n" } else { "Z\r\n" });
+                }
+                let _s = kern_signal(sched, child, sig);
+                if sig == 2 {
+                    ta_set(sched, TA_FG, t, 0);
+                }
+            }
+        }
+        t += 1;
+    }
+}
+

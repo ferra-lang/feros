@@ -1,0 +1,293 @@
+// ---- Phase E: virtio-input tablet + keyboard reroute ----
+// Mouse choice: virtio-input tablet (absolute coordinates, the
+// same modern transport as the GPU) over a PS/2 mouse — absolute
+// positioning matches QEMU monitor injection and a compositor
+// cursor exactly, with no relative-motion accumulation drift.
+// Keyboard stays PS/2 (F3/F4 driver); while a task owns input
+// (the display server), kern_read leaves the keyboard ring for
+// SYS_INPUT poll instead of the shell — serial input still goes
+// to the shell, so the console is never fully captured.
+// Events are polled (used-ring), like every FerOS driver: 32
+// event buffers are pre-posted on the event queue and recycled
+// as they complete. No IRQ routing is needed.
+
+const IN_BUFS: usize = 32; // pre-posted event buffers
+
+// Is this virtio-input device a tablet (EV_ABS with X+Y)? Reads
+// the device-config select/subsell/size/union window.
+fn input_is_tablet(cfg: usize) -> bool {
+    if cfg == 0 {
+        return false;
+    }
+    write_u8_at(cfg, 17u8); // VIRTIO_INPUT_CFG_EV_BITS
+    write_u8_at(cfg + 1, 3u8); // EV_ABS
+    if read_u8_at(cfg + 2) == 0u8 {
+        return false;
+    }
+    // ABS_X (bit 0) and ABS_Y (bit 1) in the first bitmap byte.
+    read_u8_at(cfg + 8) & 3u8 == 3u8
+}
+
+// Post event buffer `i` (descriptor i) on the event queue.
+fn input_post(pe: usize, i: usize) {
+    let desc = st_get(pe, PE_IN_DESC);
+    let bufs = st_get(pe, PE_IN_BUFS);
+    write_u64_at(desc + i * 16, (bufs + i * 8) as u64);
+    write_u32_at(desc + i * 16 + 8, 8u32);
+    write_u16_at(desc + i * 16 + 12, 2u16); // WRITE (device writes)
+    write_u16_at(desc + i * 16 + 14, 0u16);
+    let notify = st_get(pe, PE_IN_NOTIFY)
+        + st_get(pe, PE_IN_QNOTIFY_OFF) * st_get(pe, PE_IN_NOTIFY_MULT);
+    virtio_publish(
+        pe,
+        st_get(pe, PE_IN_AVAIL),
+        st_get(pe, PE_IN_QSIZE),
+        PE_IN_AVAIL_IDX,
+        i,
+        notify,
+        0,
+    );
+}
+
+fn input_init(pe: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    // Several virtio-input devices may exist (tablet + keyboard);
+    // pick the first tablet.
+    let mut skip: usize = 0;
+    let mut found: usize = 32;
+    let mut common: usize = 0;
+    let mut notify: usize = 0;
+    let mut mult: usize = 0;
+    while skip < 4 {
+        let dev = virtio_modern_find(4178u32, skip); // 0x1052
+        if dev >= 32 {
+            break;
+        }
+        let scratch = pmm.alloc_pages(1);
+        if scratch == 0 {
+            return false;
+        }
+        zero_page(scratch);
+        if virtio_caps(dev, pt, &mut *pmm, scratch)
+            && input_is_tablet(st_get(scratch, 2))
+        {
+            found = dev;
+            common = st_get(scratch, 0);
+            notify = st_get(scratch, 1);
+            mult = st_get(scratch, 3);
+            break;
+        }
+        skip += 1;
+    }
+    if found >= 32 {
+        return false;
+    }
+    if !virtio_modern_handshake(common) {
+        return false;
+    }
+    let scratch = pmm.alloc_pages(1);
+    if scratch == 0 {
+        return false;
+    }
+    zero_page(scratch);
+    if !virtio_queue_setup(common, 0, &mut *pmm, scratch) {
+        return false; // event queue
+    }
+    let qdesc = st_get(scratch, 0);
+    let qavail = st_get(scratch, 1);
+    let qused = st_get(scratch, 2);
+    let qsize = st_get(scratch, 3);
+    let qnotify = st_get(scratch, 4);
+    if !virtio_queue_setup(common, 1, &mut *pmm, scratch + 64) {
+        return false; // status queue (LEDs; never submitted to)
+    }
+    let bufs = pmm.alloc_pages(1);
+    if bufs == 0 || qsize < IN_BUFS {
+        return false;
+    }
+    zero_page(bufs);
+    st_set(pe, PE_IN_COMMON, common);
+    st_set(pe, PE_IN_NOTIFY, notify);
+    st_set(pe, PE_IN_NOTIFY_MULT, mult);
+    st_set(pe, PE_IN_DESC, qdesc);
+    st_set(pe, PE_IN_AVAIL, qavail);
+    st_set(pe, PE_IN_USED, qused);
+    st_set(pe, PE_IN_QSIZE, qsize);
+    st_set(pe, PE_IN_QNOTIFY_OFF, qnotify);
+    st_set(pe, PE_IN_BUFS, bufs);
+    st_set(pe, PE_IN_DEV, found);
+    st_set(pe, PE_IN_X, 16384); // centre until first event
+    st_set(pe, PE_IN_Y, 16384);
+    write_u8_at(common + 20, 15u8); // DRIVER_OK
+    let mut i: usize = 0;
+    while i < IN_BUFS {
+        input_post(pe, i);
+        i += 1;
+    }
+    st_set(pe, PE_IN_OK, 1);
+    true
+}
+
+// 1 when a live task owns input (keyboard reroute is active).
+fn input_owned(sched: usize, drv: usize) -> bool {
+    let pe = pe_state(drv);
+    if pe == 0 {
+        return false;
+    }
+    let owner = st_get(pe, PE_IN_OWNER);
+    owner != 0
+        && st_get(sched, task_word(owner - 1, TASK_STATE)) != TASK_FINISHED
+}
+
+// SYS_INPUT ops: 0 claim (root; one owner, finished owner is
+// stealable), 1 poll (buf, max_records) -> record count, each
+// record 4 words {kind, x, y, buttons}: kind 1 move (x,y in
+// framebuffer pixels), 2 button down, 3 button up, 4 key
+// (x = ASCII byte from the PS/2 ring), 2 release, 3 info.
+// Non-blocking: 0 records when nothing happened; the display
+// server sleeps 10 ms between polls.
+fn kern_input(sched: usize, op: usize, a: usize, b: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 {
+        return ERR_NODEV;
+    }
+    let cur = st_get(sched, ST_CURRENT);
+    if op == 3 {
+        if !user_ptr_ok(sched, a, 32) {
+            return ERR_EFAULT;
+        }
+        write_u64_at(a, st_get(pe, PE_IN_OK) as u64);
+        write_u64_at(a + 8, st_get(pe, PE_IN_EVENTS) as u64);
+        write_u64_at(a + 16, st_get(pe, PE_IN_KBD_EVENTS) as u64);
+        write_u64_at(a + 24, st_get(pe, PE_IN_OWNER) as u64);
+        return 0;
+    }
+    if op == 0 {
+        if cur_uid(sched) != 0 {
+            return ERR_PERM;
+        }
+        let owner = st_get(pe, PE_IN_OWNER);
+        if owner != 0 && owner - 1 != cur && input_owned(sched, drv) {
+            return ERR_BUSY;
+        }
+        st_set(pe, PE_IN_OWNER, cur + 1);
+        return 0;
+    }
+    if op == 2 {
+        if st_get(pe, PE_IN_OWNER) == cur + 1 {
+            st_set(pe, PE_IN_OWNER, 0);
+            return 0;
+        }
+        return ERR_PERM;
+    }
+    if op != 1 {
+        return ERR_EINVAL;
+    }
+    if st_get(pe, PE_IN_OWNER) != cur + 1 {
+        return ERR_PERM;
+    }
+    if b == 0 || b > 64 || !user_ptr_ok(sched, a, b * 32) {
+        return ERR_EFAULT;
+    }
+    let mut n: usize = 0;
+    // Group 4: USB HID mouse records.
+    usb_poll(drv);
+    n = n + usb_drain_records(drv, a, b, n);
+    // Tablet events from the used ring.
+    if st_get(pe, PE_IN_OK) == 1 {
+        let used = st_get(pe, PE_IN_USED);
+        let qsize = st_get(pe, PE_IN_QSIZE);
+        loop {
+            let seen = st_get(pe, PE_IN_USED_SEEN);
+            let uidx = read_u16_at(used + 2) as usize;
+            if uidx == seen % 65536 {
+                break;
+            }
+            let slot = seen % qsize;
+            let desc_id = read_u32_at(used + 4 + slot * 8) as usize;
+            st_set(pe, PE_IN_USED_SEEN, seen + 1);
+            if desc_id < IN_BUFS {
+                let ev = st_get(pe, PE_IN_BUFS) + desc_id * 8;
+                let etype = read_u16_at(ev) as usize;
+                let code = read_u16_at(ev + 2) as usize;
+                let value = read_u32_at(ev + 4) as usize;
+                let mut kind: usize = 0;
+                if etype == 3 {
+                    // EV_ABS: X (0) / Y (1), 0..32767.
+                    if code == 0 {
+                        st_set(pe, PE_IN_X, value & 32767);
+                    } else if code == 1 {
+                        st_set(pe, PE_IN_Y, value & 32767);
+                    }
+                    kind = 1;
+                } else if etype == 2 {
+                    // EV_REL (a mouse instead of a tablet):
+                    // accumulate into the absolute position.
+                    // value is a signed delta in a u32.
+                    let delta = if value >= 2147483648 {
+                        0usize - (4294967296usize - value)
+                    } else {
+                        value
+                    };
+                    if code == 0 {
+                        let v = st_get(pe, PE_IN_X) + delta * 32;
+                        st_set(pe, PE_IN_X, if v > 32767 { 32767 } else { v });
+                    } else if code == 1 {
+                        let v = st_get(pe, PE_IN_Y) + delta * 32;
+                        st_set(pe, PE_IN_Y, if v > 32767 { 32767 } else { v });
+                    }
+                    kind = 1;
+                } else if etype == 1 && code >= 272 && code <= 274 {
+                    // EV_KEY BTN_LEFT/RIGHT/MIDDLE.
+                    let bit = 1usize << (code - 272);
+                    if value == 1 {
+                        st_set(pe, PE_IN_BUTTONS, st_get(pe, PE_IN_BUTTONS) | bit);
+                        kind = 2;
+                    } else if value == 0 {
+                        st_set(
+                            pe,
+                            PE_IN_BUTTONS,
+                            st_get(pe, PE_IN_BUTTONS) & (18446744073709551615usize - bit),
+                        );
+                        kind = 3;
+                    }
+                }
+                if kind != 0 && n < b {
+                    let rec = a + n * 32;
+                    write_u64_at(rec, kind as u64);
+                    write_u64_at(
+                        rec + 8,
+                        (st_get(pe, PE_IN_X) * st_get(pe, PE_GPU_VW) / 32768) as u64,
+                    );
+                    write_u64_at(
+                        rec + 16,
+                        (st_get(pe, PE_IN_Y) * st_get(pe, PE_GPU_VH) / 32768) as u64,
+                    );
+                    write_u64_at(rec + 24, st_get(pe, PE_IN_BUTTONS) as u64);
+                    n += 1;
+                    st_set(pe, PE_IN_EVENTS, st_get(pe, PE_IN_EVENTS) + 1);
+                }
+                input_post(pe, desc_id);
+            }
+            if n >= b {
+                break;
+            }
+        }
+    }
+    // PS/2 keyboard bytes rerouted to the input owner.
+    while n < b {
+        let k = kbd_pop(drv);
+        if k < 0 {
+            break;
+        }
+        let rec = a + n * 32;
+        write_u64_at(rec, 4u64);
+        write_u64_at(rec + 8, k as u64);
+        write_u64_at(rec + 16, 0u64);
+        write_u64_at(rec + 24, st_get(pe, PE_IN_BUTTONS) as u64);
+        n += 1;
+        st_set(pe, PE_IN_KBD_EVENTS, st_get(pe, PE_IN_KBD_EVENTS) + 1);
+    }
+    n as i64
+}
+

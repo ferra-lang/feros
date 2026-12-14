@@ -1,0 +1,169 @@
+// ---- F5: devfs (/dev — console, serial, disk) ----
+
+// Does the `rel_len` bytes at `rel` equal the string `want`?
+fn name_eq(rel: usize, rel_len: usize, want: &str) -> bool {
+    if rel_len != want.len() as usize {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < rel_len {
+        if read_u8_at(rel + i) != want[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Open a devfs node: "console" and "serial" are the same console
+// device (id 0), "disk" is the raw virtio-blk device (id 1).
+// Returns an fd, or a negative errno.
+fn vfs_dev_open(vfs: usize, mount: usize, rel: usize, rel_len: usize, flags: usize) -> i64 {
+    if rel_len == 0 {
+        return ERR_ISDIR;
+    }
+    let mut dev: usize = 999;
+    if name_eq(rel, rel_len, "console") || name_eq(rel, rel_len, "serial") {
+        dev = 0;
+    } else if name_eq(rel, rel_len, "disk") {
+        dev = 1;
+    } else {
+        return ERR_NOENT;
+    }
+    if dev == 1 {
+        // Phase C: raw disk access bypasses every file
+        // permission, so it is root-only.
+        if st_get(vfs, VFS_CUR_UID) != 0 {
+            return ERR_PERM;
+        }
+        let drv = st_get(vfs, VFS_DRV);
+        if drv == 0 || st_get(drv, DRV_BLK_OK) != 1 {
+            return ERR_NODEV;
+        }
+    }
+    let fd = vfs_fd_alloc(vfs, mount, dev, flags);
+    if fd < 0 {
+        return ERR_MFILE;
+    }
+    fd
+}
+
+// Read from a devfs fd (fd table index `i`). Console: drain the
+// keyboard ring, then the serial ring (the F4 kern_read path).
+// Disk: sector-aligned raw reads at the fd offset.
+fn vfs_dev_read(vfs: usize, i: usize, buf: usize, len: usize) -> i64 {
+    let e = VFS_FDS + i * VFS_FD_STRIDE;
+    let dev = st_get(vfs, e + VFS_FD_HANDLE);
+    if dev == 0 {
+        let drv = st_get(vfs, VFS_DRV);
+        if drv == 0 {
+            return 0;
+        }
+        let mut n: usize = 0;
+        while n < len {
+            let k = kbd_pop(drv);
+            if k >= 0 {
+                write_u8_at(buf + n, k as u8);
+                n += 1;
+            } else {
+                let s = serial_pop(drv);
+                if s >= 0 {
+                    write_u8_at(buf + n, s as u8);
+                    n += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        n as i64
+    } else {
+        let off = st_get(vfs, e + VFS_FD_OFF);
+        if off % FS_SECTOR != 0 || len % FS_SECTOR != 0 {
+            return ERR_EINVAL;
+        }
+        let drv = st_get(vfs, VFS_DRV);
+        let mut done: usize = 0;
+        while done < len {
+            let mut count = (len - done) / FS_SECTOR;
+            if count > BLK_MAX_SECTORS {
+                count = BLK_MAX_SECTORS;
+            }
+            if !blk_rw(drv, false, (off + done) / FS_SECTOR, count) {
+                if done == 0 {
+                    return ERR_EIO;
+                }
+                break;
+            }
+            let data = st_get(drv, DRV_BLK_BUF) + 16;
+            let mut j: usize = 0;
+            while j < count * FS_SECTOR {
+                write_u8_at(buf + done + j, read_u8_at(data + j));
+                j += 1;
+            }
+            done += count * FS_SECTOR;
+        }
+        st_set(vfs, e + VFS_FD_OFF, off + done);
+        done as i64
+    }
+}
+
+// Write to a devfs fd (fd table index `i`). Console: one byte at
+// a time to the serial port. Disk: sector-aligned raw writes.
+fn vfs_dev_write(vfs: usize, i: usize, buf: usize, len: usize) -> i64 {
+    let e = VFS_FDS + i * VFS_FD_STRIDE;
+    let dev = st_get(vfs, e + VFS_FD_HANDLE);
+    if dev == 0 {
+        let mut n: usize = 0;
+        while n < len {
+            serial_write_byte(read_u8_at(buf + n));
+            n += 1;
+        }
+        n as i64
+    } else {
+        let off = st_get(vfs, e + VFS_FD_OFF);
+        if off % FS_SECTOR != 0 || len % FS_SECTOR != 0 {
+            return ERR_EINVAL;
+        }
+        let drv = st_get(vfs, VFS_DRV);
+        let mut done: usize = 0;
+        while done < len {
+            let mut count = (len - done) / FS_SECTOR;
+            if count > BLK_MAX_SECTORS {
+                count = BLK_MAX_SECTORS;
+            }
+            let data = st_get(drv, DRV_BLK_BUF) + 16;
+            let mut j: usize = 0;
+            while j < count * FS_SECTOR {
+                write_u8_at(data + j, read_u8_at(buf + done + j));
+                j += 1;
+            }
+            if !blk_rw(drv, true, (off + done) / FS_SECTOR, count) {
+                if done == 0 {
+                    return ERR_EIO;
+                }
+                break;
+            }
+            done += count * FS_SECTOR;
+        }
+        st_set(vfs, e + VFS_FD_OFF, off + done);
+        done as i64
+    }
+}
+
+// List /dev itself: the device names, one per line. A subpath of
+// /dev is not a directory.
+fn vfs_dev_list(vfs: usize, rel: usize, rel_len: usize, buf: usize, buf_len: usize) -> i64 {
+    let _rel = rel;
+    if rel_len != 0 {
+        return ERR_NOENT;
+    }
+    let _vfs = vfs;
+    let names = "console\ndisk\nserial\n";
+    let mut done: usize = 0;
+    while done < names.len() as usize && done < buf_len {
+        write_u8_at(buf + done, names[done] as u8);
+        done += 1;
+    }
+    done as i64
+}
+

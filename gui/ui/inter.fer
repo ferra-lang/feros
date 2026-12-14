@@ -451,13 +451,13 @@ fn inter_draw_glyph(
     let fb_b = (fg & 255u32) as i32;
     let mut row = 0;
     while row < gh {
-        let py = baseline + by + row;
+        let py = baseline + by + row + fb.oy;
         if py >= fb.cy && py < fb.cy + fb.ch {
             let mut col = 0;
             while col < gw {
                 let a = peek(alpha_base, (off + row * gw + col) as usize) as i32;
                 if a > 0 {
-                    let px = x + bx + col;
+                    let px = x + bx + col + fb.ox;
                     if px >= fb.cx && px < fb.cx + fb.cw {
                         let idx = py * fb.w + px;
                         if a == 255 {

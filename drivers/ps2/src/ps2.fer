@@ -1,0 +1,370 @@
+// ---- F4: PS/2 keyboard driver (8042 controller) ----
+// init: enable the keyboard (0xAE), then read the controller
+// command byte (0x20), set bit 0 (keyboard interrupt enable)
+// and clear bit 4 (keyboard disable), and write it back
+// (0x60). Returns false when the controller never answers.
+// interrupt: drain the output buffer; every scancode goes
+// through kbd_decode. read: kbd_pop (the decoded ASCII ring).
+
+fn kbd_wait_input_empty() -> bool {
+    // Wait for the 8042 input buffer to empty (status bit 1
+    // clear) so a command byte may be written. Bounded: a
+    // controller that never empties fails the init instead of
+    // hanging the boot.
+    let mut n = 0;
+    while n < 10000 {
+        if inb(KBD_STATUS) & 2u8 == 0u8 {
+            return true;
+        }
+        n += 1;
+    }
+    false
+}
+
+fn kbd_wait_output_full() -> bool {
+    // Wait for the 8042 output buffer to fill (status bit 0
+    // set) so a reply byte may be read. Bounded, as above.
+    let mut n = 0;
+    while n < 10000 {
+        if inb(KBD_STATUS) & 1u8 != 0u8 {
+            return true;
+        }
+        n += 1;
+    }
+    false
+}
+
+fn kbd_drain_output() {
+    let mut n = 0;
+    while n < 100 {
+        if inb(KBD_STATUS) & 1u8 == 0u8 {
+            break;
+        }
+        let _b = inb(KBD_DATA);
+        n += 1;
+    }
+}
+
+fn kbd_read_cmd() -> u8 {
+    if !kbd_wait_input_empty() {
+        return 0u8;
+    }
+    outb(KBD_STATUS, 32u8); // 0x20: read command byte
+    if !kbd_wait_output_full() {
+        return 0u8;
+    }
+    inb(KBD_DATA)
+}
+
+fn kbd_init(drv: usize) -> bool {
+    kbd_drain_output();
+    if !kbd_wait_input_empty() {
+        return false;
+    }
+    outb(KBD_STATUS, 174u8); // 0xAE: enable keyboard
+    let mut cmd = kbd_read_cmd();
+    cmd = cmd | 1u8; // bit 0: keyboard interrupt enable
+    cmd = cmd & 239u8; // clear bit 4: keyboard disable
+    if !kbd_wait_input_empty() {
+        return false;
+    }
+    outb(KBD_STATUS, 96u8); // 0x60: write command byte
+    if !kbd_wait_input_empty() {
+        return false;
+    }
+    outb(KBD_DATA, cmd);
+    // Verify: read the command byte back and check the IRQ bit.
+    let back = kbd_read_cmd();
+    kbd_drain_output();
+    back & 1u8 != 0u8
+}
+
+fn kbd_interrupt(drv: usize) {
+    let mut n = 0;
+    while n < 16 {
+        if inb(KBD_STATUS) & 1u8 == 0u8 {
+            break;
+        }
+        let sc = inb(KBD_DATA);
+        kbd_decode(drv, sc);
+        n += 1;
+    }
+}
+
+// Scancode set 1 -> ASCII. Letters are lowercase in the table;
+// uppercase when caps XOR shift. Digits and punctuation take
+// their shifted variant when shift is held. Returns 0 for a
+// scancode with no ASCII mapping (function keys, arrows, ...).
+fn kbd_map(sc: u8, shift: bool, caps: bool) -> u8 {
+    let mut base: u8 = 0;
+    if sc == 16u8 {
+        base = 'q' as u8;
+    } else if sc == 17u8 {
+        base = 'w' as u8;
+    } else if sc == 18u8 {
+        base = 'e' as u8;
+    } else if sc == 19u8 {
+        base = 'r' as u8;
+    } else if sc == 20u8 {
+        base = 't' as u8;
+    } else if sc == 21u8 {
+        base = 'y' as u8;
+    } else if sc == 22u8 {
+        base = 'u' as u8;
+    } else if sc == 23u8 {
+        base = 'i' as u8;
+    } else if sc == 24u8 {
+        base = 'o' as u8;
+    } else if sc == 25u8 {
+        base = 'p' as u8;
+    } else if sc == 30u8 {
+        base = 'a' as u8;
+    } else if sc == 31u8 {
+        base = 's' as u8;
+    } else if sc == 32u8 {
+        base = 'd' as u8;
+    } else if sc == 33u8 {
+        base = 'f' as u8;
+    } else if sc == 34u8 {
+        base = 'g' as u8;
+    } else if sc == 35u8 {
+        base = 'h' as u8;
+    } else if sc == 36u8 {
+        base = 'j' as u8;
+    } else if sc == 37u8 {
+        base = 'k' as u8;
+    } else if sc == 38u8 {
+        base = 'l' as u8;
+    } else if sc == 44u8 {
+        base = 'z' as u8;
+    } else if sc == 45u8 {
+        base = 'x' as u8;
+    } else if sc == 46u8 {
+        base = 'c' as u8;
+    } else if sc == 47u8 {
+        base = 'v' as u8;
+    } else if sc == 48u8 {
+        base = 'b' as u8;
+    } else if sc == 49u8 {
+        base = 'n' as u8;
+    } else if sc == 50u8 {
+        base = 'm' as u8;
+    }
+    if base != 0u8 {
+        if caps != shift {
+            return base - 32u8;
+        }
+        return base;
+    }
+    if shift {
+        if sc == 2u8 {
+            return '!' as u8;
+        } else if sc == 3u8 {
+            return '@' as u8;
+        } else if sc == 4u8 {
+            return '#' as u8;
+        } else if sc == 5u8 {
+            return '$' as u8;
+        } else if sc == 6u8 {
+            return '%' as u8;
+        } else if sc == 7u8 {
+            return '^' as u8;
+        } else if sc == 8u8 {
+            return '&' as u8;
+        } else if sc == 9u8 {
+            return '*' as u8;
+        } else if sc == 10u8 {
+            return '(' as u8;
+        } else if sc == 11u8 {
+            return ')' as u8;
+        } else if sc == 12u8 {
+            return '_' as u8;
+        } else if sc == 13u8 {
+            return '+' as u8;
+        } else if sc == 26u8 {
+            return '{' as u8;
+        } else if sc == 27u8 {
+            return '}' as u8;
+        } else if sc == 39u8 {
+            return ':' as u8;
+        } else if sc == 40u8 {
+            return '"' as u8;
+        } else if sc == 41u8 {
+            return '~' as u8;
+        } else if sc == 43u8 {
+            return '|' as u8;
+        } else if sc == 51u8 {
+            return '<' as u8;
+        } else if sc == 52u8 {
+            return '>' as u8;
+        } else if sc == 53u8 {
+            return '?' as u8;
+        }
+    }
+    if sc == 2u8 {
+        return '1' as u8;
+    } else if sc == 3u8 {
+        return '2' as u8;
+    } else if sc == 4u8 {
+        return '3' as u8;
+    } else if sc == 5u8 {
+        return '4' as u8;
+    } else if sc == 6u8 {
+        return '5' as u8;
+    } else if sc == 7u8 {
+        return '6' as u8;
+    } else if sc == 8u8 {
+        return '7' as u8;
+    } else if sc == 9u8 {
+        return '8' as u8;
+    } else if sc == 10u8 {
+        return '9' as u8;
+    } else if sc == 11u8 {
+        return '0' as u8;
+    } else if sc == 12u8 {
+        return '-' as u8;
+    } else if sc == 13u8 {
+        return '=' as u8;
+    } else if sc == 26u8 {
+        return '[' as u8;
+    } else if sc == 27u8 {
+        return ']' as u8;
+    } else if sc == 39u8 {
+        return ';' as u8;
+    } else if sc == 40u8 {
+        return '\'' as u8;
+    } else if sc == 41u8 {
+        return '`' as u8;
+    } else if sc == 43u8 {
+        return '\\' as u8;
+    } else if sc == 51u8 {
+        return ',' as u8;
+    } else if sc == 52u8 {
+        return '.' as u8;
+    } else if sc == 53u8 {
+        return '/' as u8;
+    } else if sc == 57u8 {
+        return ' ' as u8;
+    } else if sc == 28u8 {
+        return 10u8; // Enter -> newline
+    } else if sc == 14u8 {
+        return 8u8; // Backspace
+    } else if sc == 15u8 {
+        if shift {
+            return KEY_SHIFT_TAB as u8;
+        }
+        return 9u8; // Tab
+    } else if sc == 1u8 {
+        return 27u8; // Esc
+    }
+    0u8
+}
+
+// Decode one scancode set 1 byte into the keyboard ring.
+// 0xE0 starts an extended sequence: arrows, PageUp/PageDown,
+// Home/End and Delete map to the KEY_* codes above (Desktop UI
+// keyboard navigation); other extended keys are ignored. A
+// break code (high bit set) only releases shift; other releases
+// are ignored. A make code for shift or caps lock updates the
+// modifier state; any other make code maps to ASCII and is
+// queued (0 = no mapping).
+fn kbd_decode(drv: usize, sc: u8) {
+    if st_get(drv, DRV_KBD_EXT) == 1 {
+        st_set(drv, DRV_KBD_EXT, 0);
+        if sc & 128u8 != 0u8 {
+            if sc == 157u8 {
+                st_set(drv, DRV_KBD_CTRL, 0); // right Ctrl release
+            }
+            return; // extended break code
+        }
+        if sc == 29u8 {
+            st_set(drv, DRV_KBD_CTRL, 1); // right Ctrl
+            return;
+        }
+        let mut code: usize = 0;
+        if sc == 72u8 {
+            code = KEY_UP;
+        } else if sc == 80u8 {
+            code = KEY_DOWN;
+        } else if sc == 75u8 {
+            code = KEY_LEFT;
+        } else if sc == 77u8 {
+            code = KEY_RIGHT;
+        } else if sc == 73u8 {
+            code = KEY_PAGE_UP;
+        } else if sc == 81u8 {
+            code = KEY_PAGE_DOWN;
+        } else if sc == 71u8 {
+            code = KEY_HOME;
+        } else if sc == 79u8 {
+            code = KEY_END;
+        } else if sc == 83u8 {
+            code = KEY_DELETE;
+        } else if sc == 28u8 {
+            code = 10; // keypad Enter
+        }
+        if code != 0 {
+            kbd_push(drv, code as u8);
+        }
+        return;
+    }
+    if sc == 224u8 {
+        st_set(drv, DRV_KBD_EXT, 1);
+        return;
+    }
+    if sc & 128u8 != 0u8 {
+        let code = sc & 127u8;
+        if code == 42u8 || code == 54u8 {
+            st_set(drv, DRV_KBD_SHIFT, 0);
+        }
+        if code == 29u8 {
+            st_set(drv, DRV_KBD_CTRL, 0);
+        }
+        return;
+    }
+    if sc == 42u8 || sc == 54u8 {
+        st_set(drv, DRV_KBD_SHIFT, 1);
+        return;
+    }
+    if sc == 29u8 {
+        st_set(drv, DRV_KBD_CTRL, 1); // left Ctrl
+        return;
+    }
+    if sc == 67u8 {
+        kbd_push(drv, KEY_F9 as u8);
+        return;
+    }
+    if sc == 68u8 {
+        kbd_push(drv, KEY_F10 as u8);
+        return;
+    }
+    if sc == 58u8 {
+        let caps = st_get(drv, DRV_KBD_CAPS);
+        if caps == 0 {
+            st_set(drv, DRV_KBD_CAPS, 1);
+        } else {
+            st_set(drv, DRV_KBD_CAPS, 0);
+        }
+        return;
+    }
+    let shift = st_get(drv, DRV_KBD_SHIFT) == 1;
+    let caps = st_get(drv, DRV_KBD_CAPS) == 1;
+    let a = kbd_map(sc, shift, caps);
+    if a != 0u8 {
+        // Group 1: Ctrl+letter -> control code 1..26 (Ctrl-C
+        // interrupt, Ctrl-Z suspend, Ctrl-V paste, ...);
+        // Ctrl+Space is the alternate input-method toggle.
+        if st_get(drv, DRV_KBD_CTRL) == 1 {
+            if a == 32u8 {
+                kbd_push(drv, KEY_CTRL_SPACE as u8);
+                return;
+            }
+            if (a >= 97u8 && a <= 122u8) || (a >= 65u8 && a <= 90u8) {
+                kbd_push(drv, a & 31u8);
+                return;
+            }
+        }
+        kbd_push(drv, a);
+    }
+}
+

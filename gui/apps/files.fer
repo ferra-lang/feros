@@ -61,6 +61,7 @@ fn files_load(
         fs(a, F_FILES_STATE, 4);
         fs(a, F_FILES_COUNT, 0);
         fs(a, F_MODAL_RETURN, fg(a, F_FOCUS));
+        fs(a, F_MODAL_MSG, 0);
         fs(a, F_MODAL, 1);
     fs(a, F_FORCE, 1);
         fs(a, F_FOCUS, C_MODAL_OK);
@@ -186,7 +187,8 @@ fn files_open_selected(
     }
     let sel = fg(a, F_FILES_SEL);
     if entry_type(a, sel) != 2 {
-        return; // file: footer shows metadata; no viewer yet
+        files_edit_selected(a);
+        return;
     }
     let line = a + B_LINE + 256;
     let mut off = buf_put_buf(
@@ -238,209 +240,357 @@ fn nav_label(nav: usize) -> &str {
 }
 
 fn draw_files(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
-    // Title: Files - <dir>
     let title = a + B_LINE;
     let mut off = buf_put_str(title, 0, "Files - ");
-    off = buf_put_buf(title, off, a + B_FILES_DIR, buf_len(a + B_FILES_DIR));
-    draw_window_frame(a, &mut *fb, font, theme, title, "");
-    let wx = win_x(a);
-    let wy = win_y(a);
+    if fg(a, F_FILES_MODE) == 1 {
+        off = buf_put_buf(
+            title,
+            off,
+            a + B_EDIT_PATH,
+            buf_len(a + B_EDIT_PATH),
+        );
+        if fg(a, F_EDIT_DIRTY) == 1 {
+            off = buf_put_str(title, off, " *");
+        }
+    } else {
+        off = buf_put_buf(title, off, a + B_FILES_DIR, buf_len(a + B_FILES_DIR));
+    }
+    draw_window_frame(a, &mut *fb, font, theme, 1, title, "");
+    let wx = app_geo(a, 1, 0) as i32;
+    let wy = app_geo(a, 1, 1) as i32;
+    let ww = app_geo(a, 1, 2) as i32;
+    let wh = app_geo(a, 1, 3) as i32;
     inter_text_sz(&mut *fb, font, wx + 16, wy + 44, "Path:", theme.text_fg, 1);
     draw_input(a, &mut *fb, font, theme, C_FILES_PATH, a + B_FILES_PATH, false);
     draw_button(a, &mut *fb, font, theme, C_FILES_OPEN, "Open", 1);
-    // Navigation pane.
-    let nr = ctrl_rect(a, C_FILES_NAV);
-    fb_fill_rect(&mut *fb, rect_x(nr), rect_y(nr), 160, 452, theme.list_bg);
-    fb_rect(&mut *fb, rect_x(nr), rect_y(nr), 160, 452, theme.input_border);
-    if fg(a, F_FOCUS) == C_FILES_NAV {
-        fb_rect(
-            &mut *fb,
-            rect_x(nr) + 1,
-            rect_y(nr) + 1,
-            158,
-            450,
-            rgb(255, 255, 255),
-        );
-    }
-    let mut nav: usize = 0;
-    while nav < 5 {
-        let ry = rect_y(nr) + (nav as i32) * 18;
-        if fg(a, F_FILES_NAV) == nav {
-            fb_fill_rect(&mut *fb, rect_x(nr) + 1, ry, 158, 18, theme.list_highlight);
-            fb_fill_rect(&mut *fb, rect_x(nr) + 1, ry, 3, 18, theme.accent);
+    if fg(a, F_FILES_MODE) == 1 {
+        // Text editor area (Inter, UTF-8/Vietnamese).
+        let r = ctrl_rect(a, C_EDIT_AREA);
+        fb_fill_rect(&mut *fb, rect_x(r), rect_y(r), rect_w(r), rect_h(r), theme.input_bg);
+        fb_rect(&mut *fb, rect_x(r), rect_y(r), rect_w(r), rect_h(r), theme.input_border);
+        if fg(a, F_FOCUS) == C_EDIT_AREA {
+            fb_rect(
+                &mut *fb,
+                rect_x(r) + 1,
+                rect_y(r) + 1,
+                rect_w(r) - 2,
+                rect_h(r) - 2,
+                rgb(255, 255, 255),
+            );
         }
-        inter_text_sz(
-            &mut *fb,
+        // Draw lines from the end backwards so the cursor
+        // (at the end) is always visible: count lines, skip
+        // to the last screenful.
+        let buf = a + B_LIST_RAW;
+        let len = fg(a, F_EDIT_LEN);
+        let max_rows = ((rect_h(r) - 16) / 18) as usize;
+        let mut lines: usize = 1;
+        let mut i: usize = 0;
+        while i < len {
+            if peek(buf, i) == 10u8 {
+                lines += 1;
+            }
+            i += 1;
+        }
+        let skip = if lines > max_rows { lines - max_rows } else { 0 };
+        let mut line_no: usize = 0;
+        let mut start: usize = 0;
+        i = 0;
+        loop {
+            if i >= len || peek(buf, i) == 10u8 {
+                if line_no >= skip {
+                    let row = line_no - skip;
+                    // Temporarily NUL-terminate the line.
+                    let saved = peek(buf, i);
+                    poke(buf, i, 0u8);
+                    draw_buf(
+                        &mut *fb,
+                        font,
+                        rect_x(r) + 8,
+                        rect_y(r) + 12 + (row as i32) * 18,
+                        buf + start,
+                        rect_w(r) - 16,
+                        theme.text_fg,
+                        1,
+                    );
+                    poke(buf, i, saved);
+                }
+                line_no += 1;
+                start = i + 1;
+                if i >= len {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        // Cursor at end of last line.
+        let crow = if lines - 1 >= skip { lines - 1 - skip } else { 0 };
+        let mut last_start = len;
+        while last_start > 0 && peek(buf, last_start - 1) != 10u8 {
+            last_start -= 1;
+        }
+        let saved2 = peek(buf, len);
+        poke(buf, len, 0u8);
+        let cw = inter_buf_width(
             font,
-            rect_x(nr) + 12,
-            ry + 5,
-            nav_label(nav),
-            theme.list_fg,
-            1,
+            INTER_BODY,
+            buf + last_start,
+            (len - last_start) as i32,
         );
-        nav += 1;
-    }
-    // Entry list with Name/Type header.
-    let lr = ctrl_rect(a, C_FILES_LIST);
-    fb_fill_rect(&mut *fb, rect_x(lr), rect_y(lr) - 24, 576, 24, theme.input_bg);
-    fb_rect(&mut *fb, rect_x(lr), rect_y(lr) - 24, 576, 24, theme.input_border);
-    inter_text_sz(&mut *fb, font, rect_x(lr) + 8, rect_y(lr) - 16, "Name", theme.text_fg, 1);
-    inter_text_sz(
-        &mut *fb,
-        font,
-        rect_x(lr) + 440,
-        rect_y(lr) - 16,
-        "Type",
-        theme.text_fg,
-        1,
-    );
-    inter_text_sz(
-        &mut *fb,
-        font,
-        rect_x(lr) + 504,
-        rect_y(lr) - 16,
-        "Size",
-        theme.text_fg,
-        1,
-    );
-    fb_fill_rect(&mut *fb, rect_x(lr), rect_y(lr), 576, 392, theme.list_bg);
-    fb_rect(&mut *fb, rect_x(lr), rect_y(lr), 576, 392, theme.input_border);
-    if fg(a, F_FOCUS) == C_FILES_LIST {
-        fb_rect(
+        poke(buf, len, saved2);
+        fb_fill_rect(
             &mut *fb,
-            rect_x(lr) + 1,
-            rect_y(lr) + 1,
-            574,
-            390,
-            rgb(255, 255, 255),
-        );
-    }
-    let state = fg(a, F_FILES_STATE);
-    if state == 1 {
-        inter_text_sz(
-            &mut *fb,
-            font,
-            rect_x(lr) + 8,
-            rect_y(lr) + 8,
-            "Loading...",
-            theme.text_fg,
-            1,
-        );
-    } else if state == 3 {
-        inter_text_sz(
-            &mut *fb,
-            font,
-            rect_x(lr) + 8,
-            rect_y(lr) + 8,
-            "This folder is empty",
-            theme.title_fg_unfocused,
-            1,
-        );
-    } else if state == 4 {
-        inter_text_sz(
-            &mut *fb,
-            font,
-            rect_x(lr) + 8,
-            rect_y(lr) + 8,
-            "Cannot open this folder",
+            rect_x(r) + 8 + cw,
+            rect_y(r) + 6 + (crow as i32) * 18,
+            2,
+            14,
             theme.accent,
-            1,
         );
     } else {
-        let count = fg(a, F_FILES_COUNT);
-        let scroll = fg(a, F_FILES_SCROLL);
-        let mut row: usize = 0;
-        while row < 21 && scroll + row < count {
-            let idx = scroll + row;
-            let ry = rect_y(lr) + (row as i32) * 18;
-            if fg(a, F_FILES_SEL) == idx {
-                fb_fill_rect(
-                    &mut *fb,
-                    rect_x(lr) + 1,
-                    ry,
-                    566,
-                    18,
-                    theme.list_highlight,
-                );
+        // Navigation pane.
+        let nr = ctrl_rect(a, C_FILES_NAV);
+        fb_fill_rect(&mut *fb, rect_x(nr), rect_y(nr), 160, rect_h(nr), theme.list_bg);
+        fb_rect(&mut *fb, rect_x(nr), rect_y(nr), 160, rect_h(nr), theme.input_border);
+        if fg(a, F_FOCUS) == C_FILES_NAV {
+            fb_rect(
+                &mut *fb,
+                rect_x(nr) + 1,
+                rect_y(nr) + 1,
+                158,
+                rect_h(nr) - 2,
+                rgb(255, 255, 255),
+            );
+        }
+        let mut nav: usize = 0;
+        while nav < 5 {
+            let ry = rect_y(nr) + (nav as i32) * 18;
+            if fg(a, F_FILES_NAV) == nav {
+                fb_fill_rect(&mut *fb, rect_x(nr) + 1, ry, 158, 18, theme.list_highlight);
+                fb_fill_rect(&mut *fb, rect_x(nr) + 1, ry, 3, 18, theme.accent);
             }
-            if entry_type(a, idx) == 2 {
-                draw_icon(a, &mut *fb, IC_FOLDER, rect_x(lr) + 8, ry + 1);
-            } else {
-                draw_icon(a, &mut *fb, IC_TEXT, rect_x(lr) + 8, ry + 1);
-            }
-            draw_buf(
+            inter_text_sz(
                 &mut *fb,
                 font,
-                rect_x(lr) + 32,
+                rect_x(nr) + 12,
                 ry + 5,
-                entry_name(a, idx),
-                400,
+                nav_label(nav),
                 theme.list_fg,
                 1,
             );
-            if entry_type(a, idx) == 2 {
-                inter_text_sz(
-                    &mut *fb,
-                    font,
-                    rect_x(lr) + 440,
-                    ry + 5,
-                    "DIR",
-                    theme.title_fg_unfocused,
-                    1,
-                );
-            } else {
-                inter_text_sz(
-                    &mut *fb,
-                    font,
-                    rect_x(lr) + 440,
-                    ry + 5,
-                    "FILE",
-                    theme.title_fg_unfocused,
-                    1,
-                );
-                let sb = a + B_LINE + 384;
-                let _n = put_num(sb, 0, entry_size(a, idx));
+            nav += 1;
+        }
+        // Entry list.
+        let lr = ctrl_rect(a, C_FILES_LIST);
+        fb_fill_rect(&mut *fb, rect_x(lr), rect_y(lr) - 24, rect_w(lr), 24, theme.input_bg);
+        fb_rect(&mut *fb, rect_x(lr), rect_y(lr) - 24, rect_w(lr), 24, theme.input_border);
+        inter_text_sz(&mut *fb, font, rect_x(lr) + 8, rect_y(lr) - 16, "Name", theme.text_fg, 1);
+        inter_text_sz(
+            &mut *fb,
+            font,
+            rect_x(lr) + rect_w(lr) - 136,
+            rect_y(lr) - 16,
+            "Type",
+            theme.text_fg,
+            1,
+        );
+        inter_text_sz(
+            &mut *fb,
+            font,
+            rect_x(lr) + rect_w(lr) - 72,
+            rect_y(lr) - 16,
+            "Size",
+            theme.text_fg,
+            1,
+        );
+        fb_fill_rect(&mut *fb, rect_x(lr), rect_y(lr), rect_w(lr), rect_h(lr), theme.list_bg);
+        fb_rect(&mut *fb, rect_x(lr), rect_y(lr), rect_w(lr), rect_h(lr), theme.input_border);
+        if fg(a, F_FOCUS) == C_FILES_LIST {
+            fb_rect(
+                &mut *fb,
+                rect_x(lr) + 1,
+                rect_y(lr) + 1,
+                rect_w(lr) - 2,
+                rect_h(lr) - 2,
+                rgb(255, 255, 255),
+            );
+        }
+        let state = fg(a, F_FILES_STATE);
+        if state == 1 {
+            inter_text_sz(&mut *fb, font, rect_x(lr) + 8, rect_y(lr) + 8, "Loading...", theme.text_fg, 1);
+        } else if state == 3 {
+            inter_text_sz(
+                &mut *fb,
+                font,
+                rect_x(lr) + 8,
+                rect_y(lr) + 8,
+                "This folder is empty",
+                theme.title_fg_unfocused,
+                1,
+            );
+        } else if state == 4 {
+            inter_text_sz(
+                &mut *fb,
+                font,
+                rect_x(lr) + 8,
+                rect_y(lr) + 8,
+                "Cannot open this folder",
+                theme.accent,
+                1,
+            );
+        } else {
+            let count = fg(a, F_FILES_COUNT);
+            let scroll = fg(a, F_FILES_SCROLL);
+            let rows = (rect_h(lr) / 18) as usize;
+            let mut row: usize = 0;
+            while row < rows && scroll + row < count {
+                let idx = scroll + row;
+                let ry = rect_y(lr) + (row as i32) * 18;
+                if fg(a, F_FILES_SEL) == idx {
+                    fb_fill_rect(
+                        &mut *fb,
+                        rect_x(lr) + 1,
+                        ry,
+                        rect_w(lr) - 10,
+                        18,
+                        theme.list_highlight,
+                    );
+                }
+                if entry_type(a, idx) == 2 {
+                    draw_icon(a, &mut *fb, IC_FOLDER, rect_x(lr) + 8, ry + 1);
+                } else {
+                    draw_icon(a, &mut *fb, IC_TEXT, rect_x(lr) + 8, ry + 1);
+                }
                 draw_buf(
                     &mut *fb,
                     font,
-                    rect_x(lr) + 504,
+                    rect_x(lr) + 32,
                     ry + 5,
-                    sb,
-                    64,
-                    theme.title_fg_unfocused,
+                    entry_name(a, idx),
+                    rect_w(lr) - 180,
+                    theme.list_fg,
                     1,
                 );
+                if entry_type(a, idx) == 2 {
+                    inter_text_sz(
+                        &mut *fb,
+                        font,
+                        rect_x(lr) + rect_w(lr) - 136,
+                        ry + 5,
+                        "DIR",
+                        theme.title_fg_unfocused,
+                        1,
+                    );
+                } else {
+                    inter_text_sz(
+                        &mut *fb,
+                        font,
+                        rect_x(lr) + rect_w(lr) - 136,
+                        ry + 5,
+                        "FILE",
+                        theme.title_fg_unfocused,
+                        1,
+                    );
+                    let sb = a + B_LINE + 384;
+                    let _n = put_num(sb, 0, entry_size(a, idx));
+                    draw_buf(
+                        &mut *fb,
+                        font,
+                        rect_x(lr) + rect_w(lr) - 72,
+                        ry + 5,
+                        sb,
+                        64,
+                        theme.title_fg_unfocused,
+                        1,
+                    );
+                }
+                row += 1;
             }
-            row += 1;
+            draw_scrollbar(
+                &mut *fb,
+                theme,
+                rect_x(lr) + rect_w(lr) - 8,
+                rect_y(lr),
+                rect_h(lr),
+                count,
+                rows,
+                scroll,
+            );
         }
-        draw_scrollbar(
+        // Footer metadata.
+        let foot = a + B_LINE;
+        let mut foff = put_num(foot, 0, fg(a, F_FILES_COUNT));
+        foff = buf_put_str(foot, foff, " items");
+        if fg(a, F_FILES_COUNT) > 0 && state == 2 {
+            let sel = fg(a, F_FILES_SEL);
+            foff = buf_put_str(foot, foff, "   ");
+            foff = buf_put_buf(foot, foff, entry_name(a, sel), buf_len(entry_name(a, sel)));
+            if entry_type(a, sel) == 2 {
+                foff = buf_put_str(foot, foff, "/");
+            } else {
+                foff = buf_put_str(foot, foff, "  ");
+                foff = put_num(foot, foff, entry_size(a, sel));
+                foff = buf_put_str(foot, foff, " bytes");
+            }
+        }
+        draw_buf(
             &mut *fb,
-            theme,
-            rect_x(lr) + 568,
-            rect_y(lr),
-            392,
-            count,
-            21,
-            scroll,
+            font,
+            wx + 192,
+            wy + wh - 56,
+            foot,
+            ww - 220,
+            theme.title_fg_unfocused,
+            1,
         );
     }
-    // Footer: item count + selected entry metadata.
-    let foot = a + B_LINE;
-    let mut off = put_num(foot, 0, fg(a, F_FILES_COUNT));
-    off = buf_put_str(foot, off, " items");
-    if fg(a, F_FILES_COUNT) > 0 && state == 2 {
-        let sel = fg(a, F_FILES_SEL);
-        off = buf_put_str(foot, off, "   ");
-        off = buf_put_buf(foot, off, entry_name(a, sel), buf_len(entry_name(a, sel)));
-        if entry_type(a, sel) == 2 {
-            off = buf_put_str(foot, off, "/");
-        } else {
-            off = buf_put_str(foot, off, "  ");
-            off = put_num(foot, off, entry_size(a, sel));
-            off = buf_put_str(foot, off, " bytes");
-        }
+    // Toolbar.
+    draw_button(a, &mut *fb, font, theme, C_FILES_NEW, "New", 1);
+    draw_button(a, &mut *fb, font, theme, C_FILES_FOLDER, "Folder", 1);
+    draw_button(a, &mut *fb, font, theme, C_FILES_RENAME, "Rename", 1);
+    draw_button(a, &mut *fb, font, theme, C_FILES_DELETE, "Delete", 1);
+    if fg(a, F_FILES_MODE) == 1 {
+        draw_button(a, &mut *fb, font, theme, C_FILES_EDIT, "Save", 1);
+    } else {
+        draw_button(a, &mut *fb, font, theme, C_FILES_EDIT, "Edit", 1);
     }
-    draw_buf(&mut *fb, font, wx + 192, wy + 516, foot, 560, theme.title_fg_unfocused, 1);
+    draw_button(a, &mut *fb, font, theme, C_FILES_COPY, "Copy", 1);
+    draw_button(a, &mut *fb, font, theme, C_FILES_PASTE, "Paste", 1);
+    // Prompt dialog.
+    if fg(a, F_FILES_MODE) >= 2 {
+        let dx = wx + ww / 2 - 180;
+        let dy = wy + wh / 2 - 70;
+        fb_fill_rect(&mut *fb, dx, dy, 360, 140, theme.window_bg);
+        fb_rect(&mut *fb, dx, dy, 360, 140, theme.accent);
+        fb_rect(&mut *fb, dx + 1, dy + 1, 358, 138, theme.accent);
+        let mode = fg(a, F_FILES_MODE);
+        let label = if mode == 2 {
+            "New file name:"
+        } else if mode == 3 {
+            "New folder name:"
+        } else if mode == 4 {
+            "Rename to:"
+        } else {
+            "Delete selected item?"
+        };
+        inter_text_sz(&mut *fb, font, dx + 20, dy + 20, label, theme.text_fg, 1);
+        if mode != 5 {
+            draw_input(a, &mut *fb, font, theme, C_PROMPT_INPUT, a + B_PROMPT, false);
+        } else if fg(a, F_FILES_COUNT) > 0 {
+            let sel = fg(a, F_FILES_SEL);
+            draw_buf(
+                &mut *fb,
+                font,
+                dx + 20,
+                dy + 50,
+                entry_name(a, sel),
+                320,
+                theme.accent,
+                1,
+            );
+        }
+        draw_button(a, &mut *fb, font, theme, C_PROMPT_OK, "OK", 1);
+        draw_button(a, &mut *fb, font, theme, C_PROMPT_CANCEL, "Cancel", 1);
+    }
 }
 
 fn files_ensure_sel_visible(a: usize) {
@@ -449,9 +599,256 @@ fn files_ensure_sel_visible(a: usize) {
     if sel < scroll {
         scroll = sel;
     }
-    if sel >= scroll + 21 {
-        scroll = sel - 20;
+    let rows = ((app_geo(a, 1, 3) - 168) / 18) as usize;
+    if rows > 0 && sel >= scroll + rows {
+        scroll = sel - rows + 1;
     }
     fs(a, F_FILES_SCROLL, scroll);
 }
 
+
+
+// ---- Group 1: create / rename / delete + text editor ----
+
+fn files_selected_path(a: usize, out: usize) -> bool {
+    if fg(a, F_FILES_COUNT) == 0 {
+        return false;
+    }
+    let sel = fg(a, F_FILES_SEL);
+    let mut off = buf_put_buf(
+        out,
+        0,
+        a + B_FILES_DIR,
+        buf_len(a + B_FILES_DIR),
+    );
+    if off == 0 || peek(out, off - 1) != 47u8 {
+        poke(out, off, 47u8);
+        off += 1;
+        poke(out, off, 0u8);
+    }
+    off = buf_put_buf(
+        out,
+        off,
+        entry_name(a, sel),
+        buf_len(entry_name(a, sel)),
+    );
+    true
+}
+
+fn files_prompt(a: usize, mode: usize) {
+    if (mode == 4 || mode == 5) && fg(a, F_FILES_COUNT) == 0 {
+        return;
+    }
+    fs(a, F_FILES_MODE, mode);
+    zero_buf(a + B_PROMPT, 128);
+    if mode == 4 {
+        let sel = fg(a, F_FILES_SEL);
+        let _n = buf_put_buf(
+            a + B_PROMPT,
+            0,
+            entry_name(a, sel),
+            buf_len(entry_name(a, sel)),
+        );
+    }
+    fs(a, F_FOCUS, C_PROMPT_INPUT);
+    fs(a, F_FORCE, 1);
+}
+
+fn files_prompt_ok(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    win: usize,
+) {
+    let mode = fg(a, F_FILES_MODE);
+    let dir = a + B_LINE + 256;
+    let _d = buf_put_buf(dir, 0, a + B_FILES_DIR, buf_len(a + B_FILES_DIR));
+    let mut r: i64 = -1;
+    if mode == 5 {
+        let path = a + B_LINE;
+        if files_selected_path(a, path) {
+            r = sys_call(SYS_UNLINK, path, 0, 0);
+            let mut tries: usize = 0;
+            while r == -11 && tries < 50 {
+                sleep_ms(20);
+                r = sys_call(SYS_UNLINK, path, 0, 0);
+                tries += 1;
+            }
+        }
+        print_str("desktop: files delete r=");
+        print_i64(r);
+        print_str("\r\n");
+    } else if buf_len(a + B_PROMPT) > 0 {
+        // Reject path separators in a bare name.
+        let mut bad = false;
+        let mut i: usize = 0;
+        while i < buf_len(a + B_PROMPT) {
+            if peek(a + B_PROMPT, i) == 47u8 {
+                bad = true;
+            }
+            i += 1;
+        }
+        if !bad {
+            let path = a + B_LINE;
+            let mut off = buf_put_buf(
+                path,
+                0,
+                a + B_FILES_DIR,
+                buf_len(a + B_FILES_DIR),
+            );
+            if off == 0 || peek(path, off - 1) != 47u8 {
+                poke(path, off, 47u8);
+                off += 1;
+                poke(path, off, 0u8);
+            }
+            off = buf_put_buf(
+                path,
+                off,
+                a + B_PROMPT,
+                buf_len(a + B_PROMPT),
+            );
+            if mode == 2 {
+                let fd = sys_call(
+                    SYS_OPEN,
+                    path,
+                    OPEN_WRITE | OPEN_CREAT,
+                    420,
+                );
+                if fd >= 0 {
+                    let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+                    r = 0;
+                } else {
+                    r = fd;
+                }
+                print_str("desktop: files create r=");
+                print_i64(r);
+                print_str("\r\n");
+            } else if mode == 3 {
+                r = sys_call(SYS_MKDIR, path, 0, 0);
+                print_str("desktop: files mkdir r=");
+                print_i64(r);
+                print_str("\r\n");
+            } else if mode == 4 {
+                let old = a + B_TEMP;
+                if files_selected_path(a, old) {
+                    r = sys_call(SYS_RENAME, old, path, 0);
+                    let mut tries: usize = 0;
+                    while r == -11 && tries < 50 {
+                        sleep_ms(20);
+                        r = sys_call(SYS_RENAME, old, path, 0);
+                        tries += 1;
+                    }
+                }
+                print_str("desktop: files rename r=");
+                print_i64(r);
+                print_str("\r\n");
+            }
+        }
+    }
+    fs(a, F_FILES_MODE, 0);
+    fs(a, F_FOCUS, C_FILES_LIST);
+    files_load(a, &mut *fb, font, theme, win, dir);
+    pinned_load(a);
+}
+
+fn files_edit_open(a: usize, path: usize) {
+    // Refuse files larger than the editor buffer instead of
+    // silently truncating them on save.
+    let st = a + B_TEMP;
+    if sys_call(SYS_STAT, path, st, 0) >= 0
+        && read_u64(st + 24) > 8000
+    {
+        print_str("desktop: editor refuses large file\r\n");
+        fs(a, F_MODAL_MSG, 1);
+        fs(a, F_MODAL, 1);
+        fs(a, F_FORCE, 1);
+        return;
+    }
+    let _p = buf_put_buf(a + B_EDIT_PATH, 0, path, buf_len(path));
+    let n = read_file_buf(path, a + B_LIST_RAW, 8000);
+    if n < 0 {
+        print_str("desktop: editor cannot open ");
+        print_buf(path, buf_len(path));
+        print_str("\r\n");
+        return;
+    }
+    fs(a, F_EDIT_LEN, n as usize);
+    poke(a + B_LIST_RAW, n as usize, 0u8);
+    fs(a, F_EDIT_DIRTY, 0);
+    fs(a, F_FILES_MODE, 1);
+    fs(a, F_FOCUS, C_EDIT_AREA);
+    fs(a, F_FORCE, 1);
+    print_str("desktop: editor opened ");
+    print_buf(path, buf_len(path));
+    print_str(" len=");
+    print_num(n as usize);
+    print_str("\r\n");
+}
+
+fn files_edit_selected(a: usize) {
+    let path = a + B_LINE + 256;
+    if files_selected_path(a, path) {
+        files_edit_open(a, path);
+    }
+}
+
+fn files_edit_save(a: usize) {
+    if fg(a, F_FILES_MODE) != 1 {
+        return;
+    }
+    let r = write_file_buf(
+        a + B_EDIT_PATH,
+        a + B_LIST_RAW,
+        fg(a, F_EDIT_LEN),
+        420,
+    );
+    if r >= 0 {
+        fs(a, F_EDIT_DIRTY, 0);
+    }
+    print_str("desktop: editor saved ");
+    print_buf(a + B_EDIT_PATH, buf_len(a + B_EDIT_PATH));
+    print_str(" r=");
+    print_i64(r);
+    print_str("\r\n");
+}
+
+fn files_edit_key(a: usize, key_in: usize) {
+    let mut key = key_in;
+    let buf = a + B_LIST_RAW;
+    let mut len = fg(a, F_EDIT_LEN);
+    if key == 8 || key == 127 {
+        if len > 0 {
+            len -= 1;
+            while len > 0 && peek(buf, len) >= 128u8
+                && peek(buf, len) < 192u8
+            {
+                len -= 1;
+            }
+            fs(a, F_EDIT_LEN, len);
+            poke(buf, len, 0u8);
+            fs(a, F_EDIT_DIRTY, 1);
+        }
+        return;
+    }
+    if key == 10 || key == 13 {
+        if len < 8000 {
+            poke(buf, len, 10u8);
+            fs(a, F_EDIT_LEN, len + 1);
+            poke(buf, len + 1, 0u8);
+            fs(a, F_EDIT_DIRTY, 1);
+        }
+        return;
+    }
+    if key == 9 {
+        key = 32;
+    }
+    if key >= 32 && key < 127 {
+        // IME composes at the end of the buffer.
+        poke(buf, len, 0u8);
+        if ime_key(a, buf, 8000, key) {
+            fs(a, F_EDIT_LEN, buf_len(buf));
+            fs(a, F_EDIT_DIRTY, 1);
+        }
+    }
+}

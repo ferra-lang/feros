@@ -1,0 +1,268 @@
+// ---- F4: virtio-blk driver (PCI + legacy virtio) ----
+// PCI discovery: scan bus 0 for the virtio-blk legacy PCI id
+// (vendor 0x1AF4, device 0x1001) and read its I/O BAR. The
+// virtqueue is the legacy layout (descriptor table, available
+// ring, 4096-aligned used ring) with one queue (index 0).
+// Completion is POLLED, not interrupt-driven: the driver
+// watches the used-ring index after notifying the device.
+// (The device's legacy INTx line is read from PCI config for
+// information, but stays masked at the PIC; a polled wait is
+// simpler here and QEMU completes requests in microseconds.
+// An interrupt-driven completion would need the PCI IRQ
+// routed and a wait queue for blocked tasks — later work.)
+// init: PCI scan, virtio status handshake, queue + request
+// buffer allocation, capacity read. read/write: blk_rw.
+// interrupt: none (polled).
+
+fn pci_read(bus: usize, dev: usize, func: usize, off: u16) -> u32 {
+    let addr = 2147483648u32
+        | ((bus as u32) << 16)
+        | ((dev as u32) << 11)
+        | ((func as u32) << 8)
+        | ((off as u32) & 252u32);
+    outl(PCI_ADDR, addr);
+    inl(PCI_DATA)
+}
+
+fn pci_write(bus: usize, dev: usize, func: usize, off: u16, v: u32) {
+    let addr = 2147483648u32
+        | ((bus as u32) << 16)
+        | ((dev as u32) << 11)
+        | ((func as u32) << 8)
+        | ((off as u32) & 252u32);
+    outl(PCI_ADDR, addr);
+    outl(PCI_DATA, v);
+}
+
+// Virtqueue geometry, computed from the queue size the device
+// reports (legacy virtio): the descriptor table is qsize*16
+// bytes; the available ring (flags + idx + qsize ids +
+// used_event) follows it; the used ring (flags + idx +
+// qsize entries of 8 bytes + avail_event) follows the
+// available ring, aligned up to 4096.
+fn blk_avail_off(qsize: usize) -> usize {
+    qsize * 16
+}
+
+fn blk_used_off(qsize: usize) -> usize {
+    let end = qsize * 16 + 6 + qsize * 2;
+    (end + 4095) & PAGE_MASK
+}
+
+fn blk_queue_pages(qsize: usize) -> usize {
+    let total = blk_used_off(qsize) + 6 + qsize * 8 + 2;
+    (total + 4095) / 4096
+}
+
+fn blk_init(drv: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    // PCI scan: bus 0, devices 0..31, function 0.
+    let mut base: usize = 0;
+    let mut irq: usize = 0;
+    let mut found: usize = 32;
+    let mut dev: usize = 0;
+    while dev < 32 {
+        let id = pci_read(0, dev, 0, 0);
+        if (id & 65535u32) == 6900u32 && (id >> 16) == 4097u32 {
+            // vendor 0x1AF4 = 6900, device 0x1001 = 4097
+            let bar0 = pci_read(0, dev, 0, 16);
+            if bar0 & 1u32 != 0u32 {
+                base = (bar0 & 4294967292u32) as usize;
+                irq = (pci_read(0, dev, 0, 60) & 255u32) as usize;
+                found = dev;
+            }
+            break;
+        }
+        dev += 1;
+    }
+    if base == 0 {
+        // Group 4: no virtio-blk — fall back to real-hardware
+        // storage (AHCI/SATA, then NVMe) behind the same
+        // blk_rw contract.
+        if ahci_init(drv, &mut *pmm, pt) {
+            return true;
+        }
+        return nvme_init(drv, &mut *pmm, pt);
+    }
+    // Enable I/O space access on the device (PCI command bit 0).
+    let cmd = pci_read(0, found, 0, 4);
+    pci_write(0, found, 0, 4, cmd | 1u32);
+    // Legacy virtio registers (BAR0 + offset): features 0,
+    // guest features 4, queue address 8, queue size 12, queue
+    // select 14, queue notify 16, status 18, ISR status 19,
+    // device config 20.
+    outb((base + 18) as u16, 0u8); // reset
+    outb((base + 18) as u16, 1u8); // ACKNOWLEDGE
+    outb((base + 18) as u16, 3u8); // ACKNOWLEDGE | DRIVER
+    let _feat = inl((base + 0) as u16); // device features (unused)
+    outl((base + 4) as u16, 0u32); // guest features: none
+    outb((base + 18) as u16, 11u8); // ACK | DRIVER | FEATURES_OK
+    if inb((base + 18) as u16) & 8u8 == 0u8 {
+        return false; // device rejected the feature set
+    }
+    outw((base + 14) as u16, 0u16); // queue select 0
+    let qsize = inw((base + 12) as u16) as usize;
+    if qsize == 0 || qsize > 256 {
+        return false;
+    }
+    // Virtqueue: the descriptor table is qsize*16 bytes, the
+    // available ring follows it immediately, and the used ring
+    // follows the available ring aligned to 4096 (legacy
+    // virtio). The offsets depend on the queue size the device
+    // reports — they must be computed, not assumed (a 256-entry
+    // queue has a 4096-byte descriptor table, not 2048).
+    let qpages = blk_queue_pages(qsize);
+    let qpage = pmm.alloc_pages(qpages);
+    if qpage == 0 {
+        return false;
+    }
+    let mut zp: usize = 0;
+    while zp < qpages {
+        zero_page(qpage + zp * 4096);
+        zp += 1;
+    }
+    outl((base + 8) as u16, (qpage / 4096) as u32); // queue address = page frame number
+    // Request buffer: 2 pages. Header at +0 (16 bytes), data
+    // at +16 (up to 8 sectors = 4096 bytes), status at +4112.
+    let bpage = pmm.alloc_pages(2);
+    if bpage == 0 {
+        return false;
+    }
+    zero_page(bpage);
+    zero_page(bpage + 4096);
+    outb((base + 18) as u16, 15u8); // ACK | DRIVER | FEATURES_OK | DRIVER_OK
+    // Capacity (sectors) from the device config area.
+    let cap_lo = inl((base + 20) as u16) as u64;
+    let cap_hi = inl((base + 24) as u16) as u64;
+    let cap = cap_lo | (cap_hi << 32);
+    if cap == 0u64 {
+        return false;
+    }
+    st_set(drv, DRV_BLK_BASE, base);
+    st_set(drv, DRV_BLK_QSIZE, qsize);
+    st_set(drv, DRV_BLK_QUEUE, qpage);
+    st_set(drv, DRV_BLK_BUF, bpage);
+    st_set(drv, DRV_BLK_CAP, cap as usize);
+    st_set(drv, DRV_BLK_OK, 1);
+    st_set(drv, DRV_BLK_IRQ, irq);
+    st_set(drv, DRV_BLK_USED, 0);
+    st_set(drv, DRV_BLK_AVAIL, 0);
+    true
+}
+
+// One virtio-blk request: read (is_write = false) or write
+// (true) `count` sectors starting at `lba`, through the
+// preallocated request buffer (header + data + status). The
+// descriptor chain is 0: header (device reads), 1: data
+// (device writes on read, reads on write), 2: status (device
+// writes). Polled completion: the used-ring index advances
+// after the queue notify. Returns false on a bad range, a
+// timeout, or a non-zero status byte. No allocation, so it is
+// safe to call from the syscall handler; the poll deadline is
+// an iteration count, not a tick count, because the tick
+// counter does not advance while interrupts are disabled in
+// the handler.
+fn blk_rw(drv: usize, is_write: bool, lba: usize, count: usize) -> bool {
+    if st_get(drv, DRV_BLK_OK) != 1 {
+        return false;
+    }
+    // Group 4 backends share the range contract below.
+    let kind = st_get(drv, DRV_BLK_KIND);
+    if kind != 0 {
+        let cap0 = st_get(drv, DRV_BLK_CAP);
+        if count == 0 || count > BLK_MAX_SECTORS || lba + count > cap0 {
+            return false;
+        }
+        if kind == 1 {
+            return ahci_rw(drv, is_write, lba, count);
+        }
+        return nvme_rw(drv, is_write, lba, count);
+    }
+    let cap = st_get(drv, DRV_BLK_CAP);
+    if count == 0 || count > BLK_MAX_SECTORS || lba + count > cap {
+        return false;
+    }
+    let base = st_get(drv, DRV_BLK_BASE);
+    let qsize = st_get(drv, DRV_BLK_QSIZE);
+    let qpage = st_get(drv, DRV_BLK_QUEUE);
+    let bpage = st_get(drv, DRV_BLK_BUF);
+    let hdr = bpage;
+    let data = bpage + 16;
+    let status = bpage + 4112;
+    // Request header: type (0 = read, 1 = write), reserved 0,
+    // sector (u64).
+    if is_write {
+        write_u32_at(hdr, 1u32);
+    } else {
+        write_u32_at(hdr, 0u32);
+    }
+    write_u32_at(hdr + 4, 0u32);
+    write_u64_at(hdr + 8, lba as u64);
+    write_u8_at(status, 255u8);
+    // Descriptors (16 bytes each: addr u64, len u32, flags
+    // u16, next u16). Flags: 1 = NEXT, 2 = WRITE (device writes).
+    let d0 = qpage;
+    write_u64_at(d0, hdr as u64);
+    write_u32_at(d0 + 8, 16u32);
+    write_u16_at(d0 + 12, 1u16);
+    write_u16_at(d0 + 14, 1u16);
+    let d1 = qpage + 16;
+    write_u64_at(d1, data as u64);
+    write_u32_at(d1 + 8, (count * BLK_SECTOR) as u32);
+    if is_write {
+        write_u16_at(d1 + 12, 1u16); // NEXT only: device reads
+    } else {
+        write_u16_at(d1 + 12, 3u16); // NEXT | WRITE: device writes
+    }
+    write_u16_at(d1 + 14, 2u16);
+    let d2 = qpage + 32;
+    write_u64_at(d2, status as u64);
+    write_u32_at(d2 + 8, 1u32);
+    write_u16_at(d2 + 12, 2u16); // WRITE only, no NEXT
+    write_u16_at(d2 + 14, 0u16);
+    // Available ring at qpage + qsize*16: flags u16, idx u16,
+    // ring u16[], used_event u16. Publish the chain head (0),
+    // then the index — the index write is what the device
+    // watches (x86 stores are ordered, so the ring entry is
+    // visible before the index).
+    let avail = qpage + blk_avail_off(qsize);
+    let idx = st_get(drv, DRV_BLK_AVAIL);
+    write_u16_at(avail + 4 + (idx % qsize) * 2, 0u16);
+    write_u16_at(avail + 2, ((idx + 1) % 65536) as u16);
+    st_set(drv, DRV_BLK_AVAIL, idx + 1);
+    // Notify queue 0.
+    outw((base + 16) as u16, 0u16);
+    // Poll the used ring (flags u16, idx u16 at its start) for
+    // the index to advance. The deadline is an iteration count,
+    // not a tick count, because the tick counter does not advance
+    // while interrupts are disabled in the handler. F5: raised
+    // from 1,000,000 to 50,000,000 (~100 ms of vCPU time) — the
+    // old deadline was the F4 flake: under host scheduling
+    // jitter QEMU's IOThread occasionally took longer than ~3 ms
+    // to complete a request, so blk_rw reported a timeout and
+    // the user disk round-trip failed (see F5.md). A timeout is
+    // counted in DRV_BLK_TIMEOUTS so a later run can tell a
+    // timeout from a device error.
+    let used = qpage + blk_used_off(qsize);
+    let seen = st_get(drv, DRV_BLK_USED);
+    let mut n: usize = 0;
+    while read_u16_at(used + 2) as usize == seen {
+        n += 1;
+        if n > 50000000 {
+            st_set(drv, DRV_BLK_TIMEOUTS, st_get(drv, DRV_BLK_TIMEOUTS) + 1);
+            return false;
+        }
+    }
+    st_set(drv, DRV_BLK_USED, read_u16_at(used + 2) as usize);
+    // F5: high-water mark of the poll loop, for the flake
+    // diagnosis (F5.md): a max above 1,000,000 proves a request
+    // once took longer than the old deadline.
+    if n > st_get(drv, DRV_BLK_MAXPOLL) {
+        st_set(drv, DRV_BLK_MAXPOLL, n);
+    }
+    // Acknowledge the device interrupt status (reading ISR
+    // status clears it; the IRQ line stays masked at the PIC,
+    // so the device interrupt never reaches the CPU).
+    let _isr = inb((base + 19) as u16);
+    read_u8_at(status) == 0u8
+}
+

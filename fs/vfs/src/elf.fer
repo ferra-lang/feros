@@ -1,0 +1,293 @@
+// ---- F5: ELF loader (minimal; the shell in F6 builds on it) ----
+// Loads the ELF64 file at the kernel path `kpath` and spawns it
+// as a ring-3 task. The program must be built with the FerOS
+// user convention (user/hello/hello.ld): one PT_LOAD range starting at
+// USER_LOAD_BASE, a 64 KiB stack inside .bss, and a 1 MiB heap
+// above the image top. The loader maps [base, image_top + 1 MiB)
+// as fresh zeroed user pages (the image top comes from the
+// program headers; no symbol table is read), copies each
+// PT_LOAD's file bytes into place, and spawns the task at
+// e_entry — the program's generated _start then sets its own
+// stack pointer and calls main. The mapped range is recorded in
+// ST_LOAD_BASE/ST_LOAD_PAGES so main can reap it. Returns the
+// task id, or 0 on failure (not an ELF, out of the load region,
+// no free task slot). A failure part-way through mapping leaks
+// the pages mapped so far; in practice the PMM has thousands of
+// free pages, so this does not trigger in the test.
+fn elf_load(vfs: usize, sched: usize, pmm: &mut Pmm, pt: &PageTables, kpath: usize, klen: usize) -> usize {
+    elf_load_ex(vfs, sched, pmm, pt, kpath, klen, 0, 0, 0, 0, 0, 0)
+}
+
+// Phase C: load with identity, log redirect and argv. argv_buf
+// points at argc NUL-terminated strings packed back to back in
+// kernel memory (0 when argc is 0); they are copied into the new
+// process's private argv page. svc is the service index + 1 when
+// init supervises this process, else 0. The caller holds the FS
+// lock (or runs before any FS user task exists). Returns the task
+// id, or 0 on failure; on failure every allocated page is freed.
+fn elf_load_ex(
+    vfs: usize,
+    sched: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+    kpath: usize,
+    klen: usize,
+    uid: usize,
+    gid: usize,
+    logfd: usize,
+    argv_buf: usize,
+    argc: usize,
+    svc: usize,
+) -> usize {
+    if !vfs_resolve(vfs, kpath, klen) {
+        return 0;
+    }
+    let mount = st_get(vfs, VFS_RES_MOUNT);
+    let mkind = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_KIND);
+    if mkind == 2 {
+        return 0;
+    }
+    let fs = st_get(vfs, VFS_MOUNTS + mount * VFS_MOUNT_STRIDE + VFS_MOUNT_FS);
+    let rel = st_get(vfs, VFS_RES_REL);
+    let rel_len = st_get(vfs, VFS_RES_RELLEN);
+    let ino = vfs_walk(vfs, fs, rel, rel_len);
+    if ino < 0 {
+        return 0;
+    }
+    if st_get(vfs, VFS_RES_ISDIR) == 1 {
+        return 0;
+    }
+    // Phase C: execute permission for the identity it will run as.
+    if !fs_perm_ok(fs, ino as usize, uid, gid, 1) {
+        return 0;
+    }
+    let mut hdr: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let hp: usize = unsafe { (&raw const hdr[0]) as usize };
+    if fs_read(fs, ino as usize, 0, hp, 64) != 64 {
+        return 0;
+    }
+    if read_u8_at(hp + 0) != 127u8
+        || read_u8_at(hp + 1) != 69u8
+        || read_u8_at(hp + 2) != 76u8
+        || read_u8_at(hp + 3) != 70u8
+    {
+        return 0;
+    }
+    if read_u8_at(hp + 4) != 2u8 || read_u8_at(hp + 5) != 1u8 || read_u8_at(hp + 6) != 1u8 {
+        return 0;
+    }
+    let etype = read_u16_at(hp + 16) as usize;
+    if etype != 2 && etype != 3 {
+        return 0;
+    }
+    if read_u16_at(hp + 18) != 62u16 {
+        return 0;
+    }
+    let entry = read_u64_at(hp + 24) as usize;
+    let phoff = read_u64_at(hp + 32) as usize;
+    let phentsize = read_u16_at(hp + 54) as usize;
+    let phnum = read_u16_at(hp + 56) as usize;
+    if phentsize != 56 || phnum == 0 || phnum > 9 {
+        return 0;
+    }
+    let mut phb: [u64; 64] = [
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ];
+    let pp: usize = unsafe { (&raw const phb[0]) as usize };
+    if fs_read(fs, ino as usize, phoff, pp, phnum * 56) != (phnum * 56) as i64 {
+        return 0;
+    }
+    let mut base: usize = 0;
+    let mut top: usize = 0;
+    let mut i: usize = 0;
+    while i < phnum {
+        let ph = pp + i * 56;
+        if read_u32_at(ph + 0) == 1u32 {
+            let va = read_u64_at(ph + 16) as usize;
+            let memsz = read_u64_at(ph + 40) as usize;
+            if va & 4095 != 0 {
+                return 0;
+            }
+            if base == 0 || va < base {
+                base = va;
+            }
+            if va + memsz > top {
+                top = va + memsz;
+            }
+        }
+        i += 1;
+    }
+    if base == 0 || top <= base {
+        return 0;
+    }
+    // Phase D: a PT_NOTE "FerOS" type 1 carries the requested
+    // heap size (u64 bytes) for Vec-heavy crypto programs;
+    // default USER_HEAP_SIZE, capped at USER_HEAP_MAX.
+    let mut heap_size = USER_HEAP_SIZE;
+    i = 0;
+    while i < phnum {
+        let ph = pp + i * 56;
+        if read_u32_at(ph + 0) == 4u32 {
+            let noff = read_u64_at(ph + 8) as usize;
+            let nfsz = read_u64_at(ph + 32) as usize;
+            if nfsz >= 28 && nfsz <= 4096 {
+                let mut nbuf: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+                let nbp: usize = unsafe { (&raw const nbuf[0]) as usize };
+                if fs_read(fs, ino as usize, noff, nbp, 28) == 28 {
+                    if read_u32_at(nbp) == 6u32 && read_u32_at(nbp + 4) == 8u32
+                        && read_u32_at(nbp + 8) == 1u32
+                        && read_u8_at(nbp + 12) == 70u8
+                    {
+                        let want = read_u64_at(nbp + 20) as usize;
+                        if want > heap_size && want <= USER_HEAP_MAX {
+                            heap_size = want;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if base < USER_LOAD_BASE || top + heap_size > USER_LOAD_BASE + USER_LOAD_SIZE {
+        return 0;
+    }
+    if entry < base || entry >= top {
+        return 0;
+    }
+    // Phase C: private address space + page list.
+    let list = pmm.alloc_pages(32);
+    if list == 0 {
+        return 0;
+    }
+    let mut lz: usize = 0;
+    while lz < 32 {
+        zero_page(list + lz * 4096);
+        lz += 1;
+    }
+    let pml4 = pt_clone(&mut *pmm, pt.pml4, list);
+    if pml4 == 0 {
+        free_loadlist(&mut *pmm, list);
+        return 0;
+    }
+    let map_base = base & PAGE_MASK;
+    let map_top = (top + heap_size + 4095) & PAGE_MASK;
+    let img_first = st_get(list, 0); // list index of first image page
+    let mut va = map_base;
+    let mut ok = true;
+    while va < map_top {
+        let pg = pmm.alloc_pages(1);
+        if pg == 0 || !loadlist_add(list, pg) {
+            ok = false;
+            break;
+        }
+        zero_page(pg);
+        if !pt_map_in(pml4, va, pg, PTE_PRESENT_WRITE | PTE_USER) {
+            ok = false;
+            break;
+        }
+        va += 4096;
+    }
+    // Copy PT_LOAD bytes into the physical pages directly (main
+    // runs on the kernel tables, where the load VA is not this
+    // process's image).
+    i = 0;
+    while ok && i < phnum {
+        let ph = pp + i * 56;
+        if read_u32_at(ph + 0) == 1u32 {
+            let off = read_u64_at(ph + 8) as usize;
+            let fva = read_u64_at(ph + 16) as usize;
+            let filesz = read_u64_at(ph + 32) as usize;
+            let mut done: usize = 0;
+            while done < filesz {
+                let page_idx = (fva + done - map_base) / 4096;
+                let phys = st_get(list, img_first + page_idx + 1);
+                let page_off = (fva + done) & 4095;
+                let mut chunk = 4096usize - page_off;
+                if chunk > filesz - done {
+                    chunk = filesz - done;
+                }
+                if fs_read(fs, ino as usize, off + done, phys + page_off, chunk)
+                    != chunk as i64
+                {
+                    ok = false;
+                    break;
+                }
+                done += chunk;
+            }
+        }
+        i += 1;
+    }
+    // Private argv page.
+    if ok {
+        let apg = pmm.alloc_pages(1);
+        if apg == 0 || !loadlist_add(list, apg) {
+            ok = false;
+        } else {
+            zero_page(apg);
+            if !pt_map_in(pml4, USER_ARGV_ADDR, apg, PTE_PRESENT_WRITE | PTE_USER) {
+                ok = false;
+            } else {
+                write_u64_at(apg, argc as u64);
+                let mut src = argv_buf;
+                let mut str_off: usize = argc * 8 + 8;
+                let mut a: usize = 0;
+                while a < argc {
+                    write_u64_at(apg + 8 + a * 8, (USER_ARGV_ADDR + str_off) as u64);
+                    let mut j: usize = 0;
+                    loop {
+                        let b = read_u8_at(src + j);
+                        write_u8_at(apg + str_off + j, b);
+                        j += 1;
+                        if b == 0u8 || j >= 64 {
+                            break;
+                        }
+                    }
+                    str_off += j;
+                    src += j;
+                    a += 1;
+                }
+            }
+        }
+    }
+    if !ok {
+        free_loadlist(&mut *pmm, list);
+        return 0;
+    }
+    let id = sched_spawn_user_ex(
+        sched, &mut *pmm, pt, entry, pml4, uid, gid, 999, logfd, list,
+    );
+    if id == 0 {
+        free_loadlist(&mut *pmm, list);
+        return 0;
+    }
+    ta_set(sched, TA_LOADLIST, id, list);
+    task_set_cmd(sched, id, kpath, klen);
+    ta_set(sched, TA_SVC, id, svc);
+    sched_publish(sched, id);
+    st_set(sched, ST_LOAD_BASE, map_base);
+    st_set(sched, ST_LOAD_PAGES, st_get(list, 0) + 32);
+    id
+}
+
+// Free every page on a load list plus the list itself (2 pages).
+// Returns the number of pages freed.
+fn free_loadlist(pmm: &mut Pmm, list: usize) -> usize {
+    let n = st_get(list, 0);
+    let mut freed: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let phys = st_get(list, i + 1);
+        if phys != 0 && pmm.free_pages(phys, 1) {
+            freed += 1;
+        }
+        i += 1;
+    }
+    if pmm.free_pages(list, 32) {
+        freed += 32;
+    }
+    freed
+}
+

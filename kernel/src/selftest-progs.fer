@@ -1,0 +1,881 @@
+// ---- F2: test tasks ----
+
+fn task_a_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, task_a", out("rax") v);
+    }
+    v
+}
+
+fn task_b_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, task_b", out("rax") v);
+    }
+    v
+}
+
+fn task_c_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, task_c", out("rax") v);
+    }
+    v
+}
+
+// Task A: prints 'A' 10 times, yielding after each print, so the
+// scheduler must interleave it with B and C to make progress.
+fn task_a(id: usize) {
+    let mut i = 0;
+    while i < 10 {
+        serial_write_byte(65u8);
+        task_note_print(id);
+        task_yield();
+        i += 1;
+    }
+}
+
+// Task B: same shape as A, printing 'B'.
+fn task_b(id: usize) {
+    let mut i = 0;
+    while i < 10 {
+        serial_write_byte(66u8);
+        task_note_print(id);
+        task_yield();
+        i += 1;
+    }
+}
+
+// Task C: 10 interleaved prints like A and B, then the sleep
+// test — sleep 100 ms, measure the tick delta, print an 11th
+// 'C' after waking (proving it was rescheduled after sleeping).
+fn task_c(id: usize) {
+    let mut i = 0;
+    while i < 10 {
+        serial_write_byte(67u8);
+        task_note_print(id);
+        task_yield();
+        i += 1;
+    }
+    let sched = sched_addr();
+    let t0 = st_get(sched, ST_TICKS);
+    task_sleep(id, 100);
+    let t1 = st_get(sched, ST_TICKS);
+    st_set(sched, task_word(id, TASK_SLEEP), t1 - t0);
+    serial_write_byte(67u8);
+    task_note_print(id);
+}
+
+// ---- F3: user-space syscall wrappers + test programs ----
+// These functions run in RING 3 (on a user stack, with user
+// page mappings). They must only call other user-marked code
+// (the wrappers below) and inline asm: any call into a kernel
+// function would fault on its supervisor-only page, and any
+// string literal would live in .rodata (also supervisor-only).
+// Syscall buffers are built packed on the user stack with
+// poke/poke8: Ferra stores [u8; N] elements as 8-byte slots, so
+// a byte-array literal is NOT a packed byte buffer. The kernel
+// marks the whole address range of these functions
+// user-executable with pt_set_user_code before spawning the
+// first user task (see main).
+
+// The one syscall primitive: `int 0x80` with the number in rax
+// and args in rdi/rsi/rdx; the return value comes back in rax
+// (the stub restores it from the saved context, see do_syscall).
+// The result is moved out through rcx: rax is both an input (the
+// number) and the output, and asm! rejects one register for two
+// operands (F2 quirk 3).
+fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    let mut ret: i64 = 0;
+    // SAFETY: software interrupt to the kernel's own IDT gate; no user-controlled vector.
+    unsafe {
+        asm!("int 128\nmov {4}, rax", in("rax") nr, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") ret);
+    }
+    ret
+}
+
+fn sys_write(fd: usize, ptr: usize, len: usize) -> i64 {
+    sys_call(SYS_WRITE, fd, ptr, len)
+}
+
+fn sys_read(fd: usize, ptr: usize, len: usize) -> i64 {
+    sys_call(SYS_READ, fd, ptr, len)
+}
+
+fn sys_exit(code: usize) -> i64 {
+    sys_call(SYS_EXIT, code, 0, 0)
+}
+
+fn sys_spawn(entry: usize) -> i64 {
+    sys_call(SYS_SPAWN, entry, 0, 0)
+}
+
+fn sys_yield() -> i64 {
+    sys_call(SYS_YIELD, 0, 0, 0)
+}
+
+fn sys_sleep(ms: usize) -> i64 {
+    sys_call(SYS_SLEEP, ms, 0, 0)
+}
+
+fn sys_disk_read(lba: usize, ptr: usize, count: usize) -> i64 {
+    sys_call(SYS_DISK_READ, lba, ptr, count)
+}
+
+fn sys_disk_write(lba: usize, ptr: usize, count: usize) -> i64 {
+    sys_call(SYS_DISK_WRITE, lba, ptr, count)
+}
+
+// F5: file syscalls. The path is a NUL-terminated user string;
+// the mode argument is accepted and ignored.
+fn sys_open(ptr: usize, flags: usize, mode: usize) -> i64 {
+    sys_call(SYS_OPEN, ptr, flags, mode)
+}
+
+fn sys_close(fd: usize) -> i64 {
+    sys_call(SYS_CLOSE, fd, 0, 0)
+}
+
+fn sys_mkdir(ptr: usize) -> i64 {
+    sys_call(SYS_MKDIR, ptr, 0, 0)
+}
+
+fn sys_list(ptr: usize, buf: usize, buf_len: usize) -> i64 {
+    sys_call(SYS_LIST, ptr, buf, buf_len)
+}
+
+// Write one byte / one packed 8-byte chunk (little-endian) into
+// a user stack buffer. Used to build syscall message buffers.
+fn poke(p: usize, i: usize, v: u8) {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe {
+        (p as *mut u8).offset(i as isize).write(v);
+    }
+}
+
+fn poke8(p: usize, i: usize, v: u64) {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe {
+        (p as *mut u64).offset((i / 8) as isize).write(v);
+    }
+}
+
+// Read CS: must be the user code selector (0x23 = 35) in ring 3.
+fn user_cs() -> usize {
+    let mut cs: usize = 0;
+    // SAFETY: reads CS to verify the ring-3 test program's privilege level; no state change.
+    unsafe {
+        asm!("mov {0}, cs", out("rax") cs);
+    }
+    cs
+}
+
+fn user_prog_a_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, user_prog_a", out("rax") v);
+    }
+    v
+}
+
+fn user_prog_b_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, user_prog_b", out("rax") v);
+    }
+    v
+}
+
+fn user_prog_c_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, user_prog_c", out("rax") v);
+    }
+    v
+}
+
+fn user_prog_priv_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, user_prog_priv", out("rax") v);
+    }
+    v
+}
+
+fn sys_call_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_call", out("rax") v);
+    }
+    v
+}
+
+fn sys_write_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_write", out("rax") v);
+    }
+    v
+}
+
+fn sys_read_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_read", out("rax") v);
+    }
+    v
+}
+
+fn sys_exit_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_exit", out("rax") v);
+    }
+    v
+}
+
+fn sys_spawn_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_spawn", out("rax") v);
+    }
+    v
+}
+
+fn sys_yield_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_yield", out("rax") v);
+    }
+    v
+}
+
+fn sys_sleep_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_sleep", out("rax") v);
+    }
+    v
+}
+
+fn sys_disk_read_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_disk_read", out("rax") v);
+    }
+    v
+}
+
+fn sys_disk_write_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_disk_write", out("rax") v);
+    }
+    v
+}
+
+fn sys_open_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_open", out("rax") v);
+    }
+    v
+}
+
+fn sys_close_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_close", out("rax") v);
+    }
+    v
+}
+
+fn sys_mkdir_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_mkdir", out("rax") v);
+    }
+    v
+}
+
+fn sys_list_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sys_list", out("rax") v);
+    }
+    v
+}
+
+fn user_prog_file_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, user_prog_file", out("rax") v);
+    }
+    v
+}
+
+fn file_print_fail_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, file_print_fail", out("rax") v);
+    }
+    v
+}
+
+fn user_prog_disk_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, user_prog_disk", out("rax") v);
+    }
+    v
+}
+
+fn disk_print_fail_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, disk_print_fail", out("rax") v);
+    }
+    v
+}
+
+// F4 user helper: print "USER DISK FAIL" into the caller's
+// buffer (which the disk test no longer needs at that point).
+fn disk_print_fail(bp: usize) {
+    poke(bp, 0, 'U' as u8);
+    poke(bp, 1, 'S' as u8);
+    poke(bp, 2, 'E' as u8);
+    poke(bp, 3, 'R' as u8);
+    poke(bp, 4, ' ' as u8);
+    poke(bp, 5, 'D' as u8);
+    poke(bp, 6, 'I' as u8);
+    poke(bp, 7, 'S' as u8);
+    poke(bp, 8, 'K' as u8);
+    poke(bp, 9, ' ' as u8);
+    poke(bp, 10, 'F' as u8);
+    poke(bp, 11, 'A' as u8);
+    poke(bp, 12, 'I' as u8);
+    poke(bp, 13, 'L' as u8);
+    poke(bp, 14, 13u8);
+    poke(bp, 15, 10u8);
+    sys_write(1, bp, 16);
+}
+
+fn user_cs_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, user_cs", out("rax") v);
+    }
+    v
+}
+
+fn poke_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, poke", out("rax") v);
+    }
+    v
+}
+
+fn poke8_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, poke8", out("rax") v);
+    }
+    v
+}
+
+// User program A: proves ring 3 (CS == 0x23), writes via the
+// write syscall, proves a bad user pointer is rejected (both an
+// unmapped address and a kernel address must return -14), and
+// proves read returns 0 with no input waiting. Exits 0.
+fn user_prog_a(id: usize) {
+    let _id = id;
+    let mut buf: [u8; 32] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let bp: usize = unsafe { (&raw const buf[31]) as usize };
+    if user_cs() == USER_CS {
+        poke8(bp, 0, 5917801517439865685u64);
+        poke8(bp, 8, 957946345464221257u64);
+        poke(bp, 16, 10u8);
+        sys_write(1, bp, 17);
+    } else {
+        poke8(bp, 0, 5917801517439865685u64);
+        poke8(bp, 8, 5278577342368140873u64);
+        poke(bp, 16, 76u8);
+        poke(bp, 17, 13u8);
+        poke(bp, 18, 10u8);
+        sys_write(1, bp, 19);
+        sys_exit(1);
+    }
+        poke8(bp, 0, 5197225577060586325u64);
+        poke(bp, 8, 69u8);
+        poke(bp, 9, 76u8);
+        poke(bp, 10, 76u8);
+        poke(bp, 11, 79u8);
+        poke(bp, 12, 13u8);
+        poke(bp, 13, 10u8);
+        sys_write(1, bp, 14);
+    if sys_write(1, 1342177280, 5) == ERR_EFAULT {
+        poke8(bp, 0, 4764880012833018709u64);
+        poke8(bp, 8, 5426591613978690625u64);
+        poke(bp, 16, 13u8);
+        poke(bp, 17, 10u8);
+        sys_write(1, bp, 18);
+    } else {
+        poke8(bp, 0, 4764880012833018709u64);
+        poke8(bp, 8, 4703482398809015361u64);
+        poke(bp, 16, 73u8);
+        poke(bp, 17, 76u8);
+        poke(bp, 18, 13u8);
+        poke(bp, 19, 10u8);
+        sys_write(1, bp, 20);
+        sys_exit(1);
+    }
+    if sys_write(1, 1048576, 5) == ERR_EFAULT {
+        poke8(bp, 0, 4764880012833018709u64);
+        poke8(bp, 8, 5426591613978690625u64);
+        poke(bp, 16, 13u8);
+        poke(bp, 17, 10u8);
+        sys_write(1, bp, 18);
+    } else {
+        poke8(bp, 0, 4764880012833018709u64);
+        poke8(bp, 8, 4703482398809015361u64);
+        poke(bp, 16, 73u8);
+        poke(bp, 17, 76u8);
+        poke(bp, 18, 13u8);
+        poke(bp, 19, 10u8);
+        sys_write(1, bp, 20);
+        sys_exit(1);
+    }
+    if sys_read(0, bp, 4) == 0 {
+        poke8(bp, 0, 5917801517439865685u64);
+        poke8(bp, 8, 957946345413689669u64);
+        poke(bp, 16, 10u8);
+        sys_write(1, bp, 17);
+    } else {
+        poke8(bp, 0, 5917801517439865685u64);
+        poke8(bp, 8, 5278577342317609285u64);
+        poke(bp, 16, 76u8);
+        poke(bp, 17, 13u8);
+        poke(bp, 18, 10u8);
+        sys_write(1, bp, 19);
+        sys_exit(1);
+    }
+    sys_exit(0);
+}
+
+// User program B: proves ring 3, writes, yields and sleeps via
+// syscalls, and spawns user program C via the spawn syscall.
+// Exits 0.
+fn user_prog_b(id: usize) {
+    let _id = id;
+    let mut buf: [u8; 32] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let bp: usize = unsafe { (&raw const buf[31]) as usize };
+    if user_cs() == USER_CS {
+        poke8(bp, 0, 5917802616951493461u64);
+        poke8(bp, 8, 957946345464221257u64);
+        poke(bp, 16, 10u8);
+        sys_write(1, bp, 17);
+    } else {
+        poke8(bp, 0, 5917802616951493461u64);
+        poke8(bp, 8, 5278577342368140873u64);
+        poke(bp, 16, 76u8);
+        poke(bp, 17, 13u8);
+        poke(bp, 18, 10u8);
+        sys_write(1, bp, 19);
+        sys_exit(1);
+    }
+        poke8(bp, 0, 5197226676572214101u64);
+        poke(bp, 8, 69u8);
+        poke(bp, 9, 76u8);
+        poke(bp, 10, 76u8);
+        poke(bp, 11, 79u8);
+        poke(bp, 12, 13u8);
+        poke(bp, 13, 10u8);
+        sys_write(1, bp, 14);
+    if sys_yield() == 0 {
+        poke8(bp, 0, 6422205775216989013u64);
+        poke8(bp, 8, 957946345749759305u64);
+        poke(bp, 16, 10u8);
+        sys_write(1, bp, 17);
+    } else {
+        poke8(bp, 0, 6422205775216989013u64);
+        poke8(bp, 8, 5278577342653678921u64);
+        poke(bp, 16, 76u8);
+        poke(bp, 17, 13u8);
+        poke(bp, 18, 10u8);
+        sys_write(1, bp, 19);
+        sys_exit(1);
+    }
+    let child = sys_spawn(user_prog_c_addr());
+    if child > 0 {
+        poke8(bp, 0, 5989860210989421397u64);
+        poke8(bp, 8, 957946345918251344u64);
+        poke(bp, 16, 10u8);
+        sys_write(1, bp, 17);
+    } else {
+        poke8(bp, 0, 5989860210989421397u64);
+        poke8(bp, 8, 5278577342822170960u64);
+        poke(bp, 16, 76u8);
+        poke(bp, 17, 13u8);
+        poke(bp, 18, 10u8);
+        sys_write(1, bp, 19);
+        sys_exit(1);
+    }
+    if sys_sleep(200) == 0 {
+        poke8(bp, 0, 5989860210989421397u64);
+        poke8(bp, 8, 957946345950627148u64);
+        poke(bp, 16, 10u8);
+        sys_write(1, bp, 17);
+    } else {
+        poke8(bp, 0, 5989860210989421397u64);
+        poke8(bp, 8, 5278577342854546764u64);
+        poke(bp, 16, 76u8);
+        poke(bp, 17, 13u8);
+        poke(bp, 18, 10u8);
+        sys_write(1, bp, 19);
+        sys_exit(1);
+    }
+    sys_exit(0);
+}
+
+// User program C (spawned by B): proves ring 3, writes, exits 0.
+fn user_prog_c(id: usize) {
+    let _id = id;
+    let mut buf: [u8; 32] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let bp: usize = unsafe { (&raw const buf[31]) as usize };
+    if user_cs() == USER_CS {
+        poke8(bp, 0, 5917803716463121237u64);
+        poke8(bp, 8, 957946345464221257u64);
+        poke(bp, 16, 10u8);
+        sys_write(1, bp, 17);
+    } else {
+        poke8(bp, 0, 5917803716463121237u64);
+        poke8(bp, 8, 5278577342368140873u64);
+        poke(bp, 16, 76u8);
+        poke(bp, 17, 13u8);
+        poke(bp, 18, 10u8);
+        sys_write(1, bp, 19);
+        sys_exit(1);
+    }
+        poke8(bp, 0, 5197227776083841877u64);
+        poke(bp, 8, 69u8);
+        poke(bp, 9, 76u8);
+        poke(bp, 10, 76u8);
+        poke(bp, 11, 79u8);
+        poke(bp, 12, 13u8);
+        poke(bp, 13, 10u8);
+        sys_write(1, bp, 14);
+    sys_exit(0);
+}
+
+// User program "priv": executes cli, a privileged instruction.
+// In ring 3 with IOPL 0 this faults (#GP, vector 13) and the
+// kernel kills the task; the code below must never run.
+fn user_prog_priv(id: usize) {
+    let _id = id;
+    let mut buf: [u8; 32] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let bp: usize = unsafe { (&raw const buf[31]) as usize };
+    // SAFETY: ring-0 cli; interrupt/halt state is kernel-managed here.
+    unsafe {
+        asm!("cli");
+    }
+    // Unreachable when the fault fires: cli in ring 3 faults
+    // (#GP, vector 13) and the kernel kills this task.
+        poke8(bp, 0, 5283373412608463701u64);
+        poke8(bp, 8, 724318992587956310u64);
+        sys_write(1, bp, 16);
+    sys_exit(1);
+}
+
+// Read one byte from a user stack buffer (the counterpart of
+// poke: sys_read fills the buffer, the program reads it back).
+fn peek(p: usize) -> u8 {
+    // SAFETY: raw physical/MMIO access; callers guarantee addr is a mapped kernel, device, or translated user address (x86-64 tolerates the unaligned cases).
+    unsafe { (p as *const u8).read() }
+}
+
+fn peek_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, peek", out("rax") v);
+    }
+    v
+}
+
+fn user_prog_kbd_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, user_prog_kbd", out("rax") v);
+    }
+    v
+}
+
+// F4 user program: wait for one console key — keyboard via the
+// PS/2 driver, or serial via the serial driver — print it and
+// exit 0. Times out after 40 x 50 ms = 2 s with exit 2
+// ("KBD NOKEY"), so a boot without a monitor sendkey still
+// finishes and the live-key test is a SKIP, not a hang.
+fn user_prog_kbd(id: usize) {
+    let _id = id;
+    let mut buf: [u8; 32] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let bp: usize = unsafe { (&raw const buf[31]) as usize };
+    poke(bp, 0, 'K' as u8);
+    poke(bp, 1, 'B' as u8);
+    poke(bp, 2, 'D' as u8);
+    poke(bp, 3, ' ' as u8);
+    poke(bp, 4, 'W' as u8);
+    poke(bp, 5, 'A' as u8);
+    poke(bp, 6, 'I' as u8);
+    poke(bp, 7, 'T' as u8);
+    poke(bp, 8, 13u8);
+    poke(bp, 9, 10u8);
+    sys_write(1, bp, 10);
+    let mut tries = 0;
+    while tries < 40 {
+        if sys_read(0, bp, 1) == 1 {
+            let key = peek(bp);
+            poke(bp, 0, 'K' as u8);
+            poke(bp, 1, 'B' as u8);
+            poke(bp, 2, 'D' as u8);
+            poke(bp, 3, ' ' as u8);
+            poke(bp, 4, 'K' as u8);
+            poke(bp, 5, 'E' as u8);
+            poke(bp, 6, 'Y' as u8);
+            poke(bp, 7, ' ' as u8);
+            poke(bp, 8, key);
+            poke(bp, 9, 13u8);
+            poke(bp, 10, 10u8);
+            sys_write(1, bp, 11);
+            sys_exit(0);
+        }
+        sys_sleep(50);
+        tries += 1;
+    }
+    poke(bp, 0, 'K' as u8);
+    poke(bp, 1, 'B' as u8);
+    poke(bp, 2, 'D' as u8);
+    poke(bp, 3, ' ' as u8);
+    poke(bp, 4, 'N' as u8);
+    poke(bp, 5, 'O' as u8);
+    poke(bp, 6, 'K' as u8);
+    poke(bp, 7, 'E' as u8);
+    poke(bp, 8, 'Y' as u8);
+    poke(bp, 9, 13u8);
+    poke(bp, 10, 10u8);
+    sys_write(1, bp, 11);
+    sys_exit(2);
+}
+
+// F4 user program: write a known pattern to disk sector 17
+// through the disk syscalls, read it back, compare all 512
+// bytes, and print the result. Exits 0 on a byte-identical
+// round-trip, 1 on any failure (bad syscall return or a
+// mismatched byte). The buffer is a [u64; 64] array: 512 packed
+// bytes in one explicit literal (Ferra has no [x; N] repeat
+// syntax, F1.md quirk 4). A [u8; 512] literal does NOT work:
+// Ferra stores [u8; N] elements as 8-byte slots and
+// initialises each through a temporary, so it emits a ~13 KiB
+// stack frame that overflows the 8 KiB user stack (first boot:
+// #PF in the guard page).
+fn user_prog_disk(id: usize) {
+    let _id = id;
+    let mut buf: [u64; 64] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let bp: usize = unsafe { (&raw const buf[63]) as usize };
+    let mut i: usize = 0;
+    while i < 512 {
+        poke(bp, i, ((i * 11 + 5) % 256) as u8);
+        i += 1;
+    }
+    if sys_disk_write(17, bp, 1) != 1 {
+        disk_print_fail(bp);
+        sys_exit(1);
+    }
+    i = 0;
+    while i < 512 {
+        poke(bp, i, 0u8);
+        i += 1;
+    }
+    if sys_disk_read(17, bp, 1) != 1 {
+        disk_print_fail(bp);
+        sys_exit(1);
+    }
+    i = 0;
+    while i < 512 {
+        if peek(bp + i) != ((i * 11 + 5) % 256) as u8 {
+            disk_print_fail(bp);
+            sys_exit(1);
+        }
+        i += 1;
+    }
+    poke(bp, 0, 'U' as u8);
+    poke(bp, 1, 'S' as u8);
+    poke(bp, 2, 'E' as u8);
+    poke(bp, 3, 'R' as u8);
+    poke(bp, 4, ' ' as u8);
+    poke(bp, 5, 'D' as u8);
+    poke(bp, 6, 'I' as u8);
+    poke(bp, 7, 'S' as u8);
+    poke(bp, 8, 'K' as u8);
+    poke(bp, 9, ' ' as u8);
+    poke(bp, 10, 'O' as u8);
+    poke(bp, 11, 'K' as u8);
+    poke(bp, 12, 13u8);
+    poke(bp, 13, 10u8);
+    sys_write(1, bp, 14);
+    sys_exit(0);
+}
+
+// F5 user helper: print "USER FILE FAIL" into the caller's
+// buffer (which the file test no longer needs at that point).
+fn file_print_fail(bp: usize) {
+    poke(bp, 0, 'U' as u8);
+    poke(bp, 1, 'S' as u8);
+    poke(bp, 2, 'E' as u8);
+    poke(bp, 3, 'R' as u8);
+    poke(bp, 4, ' ' as u8);
+    poke(bp, 5, 'F' as u8);
+    poke(bp, 6, 'I' as u8);
+    poke(bp, 7, 'L' as u8);
+    poke(bp, 8, 'E' as u8);
+    poke(bp, 9, ' ' as u8);
+    poke(bp, 10, 'F' as u8);
+    poke(bp, 11, 'A' as u8);
+    poke(bp, 12, 'I' as u8);
+    poke(bp, 13, 'L' as u8);
+    poke(bp, 14, 13u8);
+    poke(bp, 15, 10u8);
+    sys_write(1, bp, 16);
+}
+
+// F5 user program: file syscalls round-trip on /tmp (ramdisk).
+// Creates /tmp/filetest.txt, writes 256 pattern bytes, closes,
+// reopens, reads it back byte for byte, and checks EOF. Prints
+// "USER FILE OK\r\n" (or "USER FILE FAIL\r\n") and exits 0 (1).
+fn user_prog_file(id: usize) {
+    let _id = id;
+    let mut buf: [u64; 64] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let bp: usize = unsafe { (&raw const buf[63]) as usize };
+    let mut path: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let pp: usize = unsafe { (&raw const path[3]) as usize };
+    poke(pp, 0, '/' as u8);
+    poke(pp, 1, 't' as u8);
+    poke(pp, 2, 'm' as u8);
+    poke(pp, 3, 'p' as u8);
+    poke(pp, 4, '/' as u8);
+    poke(pp, 5, 'f' as u8);
+    poke(pp, 6, 'i' as u8);
+    poke(pp, 7, 'l' as u8);
+    poke(pp, 8, 'e' as u8);
+    poke(pp, 9, 't' as u8);
+    poke(pp, 10, 'e' as u8);
+    poke(pp, 11, 's' as u8);
+    poke(pp, 12, 't' as u8);
+    poke(pp, 13, '.' as u8);
+    poke(pp, 14, 't' as u8);
+    poke(pp, 15, 'x' as u8);
+    poke(pp, 16, 't' as u8);
+    poke(pp, 17, 0u8);
+    let mut i: usize = 0;
+    while i < 256 {
+        poke(bp, i, ((i * 11 + 5) % 256) as u8);
+        i += 1;
+    }
+    let fd = sys_open(pp, OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC, 0);
+    if fd < 0 {
+        file_print_fail(bp);
+        sys_exit(1);
+    }
+    if sys_write(fd as usize, bp, 256) != 256 {
+        file_print_fail(bp);
+        sys_exit(1);
+    }
+    if sys_close(fd as usize) != 0 {
+        file_print_fail(bp);
+        sys_exit(1);
+    }
+    let fd2 = sys_open(pp, OPEN_READ, 0);
+    if fd2 < 0 {
+        file_print_fail(bp);
+        sys_exit(1);
+    }
+    i = 0;
+    while i < 256 {
+        poke(bp, i, 0u8);
+        i += 1;
+    }
+    if sys_read(fd2 as usize, bp, 256) != 256 {
+        file_print_fail(bp);
+        sys_exit(1);
+    }
+    i = 0;
+    while i < 256 {
+        if peek(bp + i) != ((i * 11 + 5) % 256) as u8 {
+            file_print_fail(bp);
+            sys_exit(1);
+        }
+        i += 1;
+    }
+    if sys_read(fd2 as usize, bp, 256) != 0 {
+        file_print_fail(bp);
+        sys_exit(1);
+    }
+    if sys_close(fd2 as usize) != 0 {
+        file_print_fail(bp);
+        sys_exit(1);
+    }
+    poke(bp, 0, 'U' as u8);
+    poke(bp, 1, 'S' as u8);
+    poke(bp, 2, 'E' as u8);
+    poke(bp, 3, 'R' as u8);
+    poke(bp, 4, ' ' as u8);
+    poke(bp, 5, 'F' as u8);
+    poke(bp, 6, 'I' as u8);
+    poke(bp, 7, 'L' as u8);
+    poke(bp, 8, 'E' as u8);
+    poke(bp, 9, ' ' as u8);
+    poke(bp, 10, 'O' as u8);
+    poke(bp, 11, 'K' as u8);
+    poke(bp, 12, 13u8);
+    poke(bp, 13, 10u8);
+    sys_write(1, bp, 14);
+    sys_exit(0);
+}
+

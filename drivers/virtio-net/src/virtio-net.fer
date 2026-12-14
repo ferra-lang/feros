@@ -1,0 +1,211 @@
+// ---- F7: virtio-net driver (FEROS.md §7.1 interface) ----
+
+// init: PCI discovery, legacy virtio handshake, two virtqueues
+// (0 = RX, 1 = TX), 32 pre-filled RX buffers, one TX staging
+// page, per-socket RX/TX buffer pages. Polled completion, like
+// virtio-blk (F4 D5): the INTx line is read and reported but
+// stays masked at the PIC — RX is drained by net_poll from the
+// main loop and the socket syscalls, so no IRQ routing is
+// needed. Returns false when no virtio-net device is present.
+fn net_init(drv: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    let mut base: usize = 0;
+    let mut irq: usize = 0;
+    let mut found: usize = 32;
+    let mut dev: usize = 0;
+    while dev < 32 {
+        let id = pci_read(0, dev, 0, 0);
+        if (id & 65535u32) == 6900u32 && (id >> 16) == 4096u32 {
+            // vendor 0x1AF4 = 6900, device 0x1000 = 4096
+            let bar0 = pci_read(0, dev, 0, 16);
+            if bar0 & 1u32 != 0u32 {
+                base = (bar0 & 4294967292u32) as usize;
+                irq = (pci_read(0, dev, 0, 60) & 255u32) as usize;
+                found = dev;
+            }
+            break;
+        }
+        dev += 1;
+    }
+    if base == 0 {
+        // Group 4: no virtio-net — fall back to Intel e1000
+        // behind the same stack contract.
+        return e1000_init(drv, &mut *pmm, pt);
+    }
+    let cmd = pci_read(0, found, 0, 4);
+    pci_write(0, found, 0, 4, cmd | 1u32);
+    outb((base + 18) as u16, 0u8); // reset
+    outb((base + 18) as u16, 1u8); // ACKNOWLEDGE
+    outb((base + 18) as u16, 3u8); // ACKNOWLEDGE | DRIVER
+    let _feat = inl((base + 0) as u16); // device features (unused: none negotiated)
+    outl((base + 4) as u16, 0u32); // guest features: none
+    outb((base + 18) as u16, 11u8); // ACK | DRIVER | FEATURES_OK
+    if inb((base + 18) as u16) & 8u8 == 0u8 {
+        return false;
+    }
+    // Queue 0 (RX).
+    outw((base + 14) as u16, 0u16);
+    let qsize_rx = inw((base + 12) as u16) as usize;
+    if qsize_rx == 0 || qsize_rx > 256 {
+        return false;
+    }
+    let qpages_rx = blk_queue_pages(qsize_rx);
+    let qpage_rx = pmm.alloc_pages(qpages_rx);
+    if qpage_rx == 0 {
+        return false;
+    }
+    let mut zp: usize = 0;
+    while zp < qpages_rx {
+        zero_page(qpage_rx + zp * 4096);
+        zp += 1;
+    }
+    outl((base + 8) as u16, (qpage_rx / 4096) as u32);
+    // Queue 1 (TX).
+    outw((base + 14) as u16, 1u16);
+    let qsize_tx = inw((base + 12) as u16) as usize;
+    if qsize_tx == 0 || qsize_tx > 256 {
+        return false;
+    }
+    let qpages_tx = blk_queue_pages(qsize_tx);
+    let qpage_tx = pmm.alloc_pages(qpages_tx);
+    if qpage_tx == 0 {
+        return false;
+    }
+    zp = 0;
+    while zp < qpages_tx {
+        zero_page(qpage_tx + zp * 4096);
+        zp += 1;
+    }
+    outl((base + 8) as u16, (qpage_tx / 4096) as u32);
+    // RX buffers: 32 x 2048 bytes (16 contiguous pages; Phase
+    // A, was 8). Each buffer holds a 10-byte virtio-net
+    // header + the frame.
+    let rxbufs = pmm.alloc_pages(16);
+    if rxbufs == 0 {
+        return false;
+    }
+    zp = 0;
+    while zp < 16 {
+        zero_page(rxbufs + zp * 4096);
+        zp += 1;
+    }
+    // TX staging page (one Ethernet frame at a time).
+    let txbuf = pmm.alloc_pages(1);
+    if txbuf == 0 {
+        return false;
+    }
+    zero_page(txbuf);
+    // Per-socket buffers: 8 sockets x 2 pages (RX page, TX page).
+    let sockbufs = pmm.alloc_pages(16);
+    if sockbufs == 0 {
+        return false;
+    }
+    zp = 0;
+    while zp < 16 {
+        zero_page(sockbufs + zp * 4096);
+        zp += 1;
+    }
+    // Fill the RX descriptors and publish 32 available entries.
+    let mut i: usize = 0;
+    while i < NET_RX_BUFS {
+        let d = qpage_rx + i * 16;
+        write_u64_at(d, (rxbufs + i * 2048) as u64);
+        write_u32_at(d + 8, 2048u32);
+        write_u16_at(d + 12, 2u16); // WRITE: the device fills it
+        write_u16_at(d + 14, 0u16);
+        i += 1;
+    }
+    let avail_rx = qpage_rx + blk_avail_off(qsize_rx);
+    write_u16_at(avail_rx, 0u16);
+    write_u16_at(avail_rx + 2, NET_RX_BUFS as u16);
+    i = 0;
+    while i < NET_RX_BUFS {
+        write_u16_at(avail_rx + 4 + i * 2, i as u16);
+        i += 1;
+    }
+    outb((base + 18) as u16, 15u8); // ACK | DRIVER | FEATURES_OK | DRIVER_OK
+    // MAC from the device config area (BAR + 20, 6 bytes);
+    // link status is the u16 at config + 6, bit 0.
+    let m0 = inb((base + 20) as u16);
+    let m1 = inb((base + 21) as u16);
+    let m2 = inb((base + 22) as u16);
+    let m3 = inb((base + 23) as u16);
+    let m4 = inb((base + 24) as u16);
+    let m5 = inb((base + 25) as u16);
+    let link = (inw((base + 26) as u16) & 1u16) as usize;
+    st_set(drv, DRV_NET_BASE, base);
+    st_set(drv, DRV_NET_QSIZE_RX, qsize_rx);
+    st_set(drv, DRV_NET_Q_RX, qpage_rx);
+    st_set(drv, DRV_NET_QSIZE_TX, qsize_tx);
+    st_set(drv, DRV_NET_Q_TX, qpage_tx);
+    st_set(drv, DRV_NET_RXBUFS, rxbufs);
+    st_set(drv, DRV_NET_TXBUF, txbuf);
+    st_set(drv, DRV_NET_SOCKBUFS, sockbufs);
+    st_set(drv, DRV_NET_RX_AVAIL, NET_RX_BUFS);
+    st_set(drv, DRV_NET_RX_USED, 0);
+    st_set(drv, DRV_NET_TX_AVAIL, 0);
+    st_set(drv, DRV_NET_TX_USED, 0);
+    net_finish_init(
+        drv,
+        &mut *pmm,
+        sockbufs,
+        net_mac_pack(m0, m1, m2, m3, m4, m5),
+        link,
+        irq,
+    );
+    true
+}
+
+
+// Shared NIC finish-init (virtio-net and e1000): Phase D
+// state page, MAC/link publication, socket slots.
+fn net_finish_init(
+    drv: usize,
+    pmm: &mut Pmm,
+    sockbufs: usize,
+    mac: u64,
+    link: usize,
+    irq: usize,
+) {
+    // Phase D state page: dynamic IPv4 config (static defaults
+    // until DHCP), ban list, neighbor cache, RNG state, and
+    // the IPv6 link-local address (fe80::/64 + EUI-64 of MAC).
+    let pd = pmm.alloc_pages(1);
+    if pd != 0 {
+        zero_page(pd);
+        st_set(drv, DRV_PD, pd);
+        st_set(pd, PD_IP, NET_IP);
+        st_set(pd, PD_GW, NET_GW);
+        st_set(pd, PD_MASK, NET_MASK);
+        st_set(pd, PD_DNS, 167772675); // 10.0.2.3 static default nameserver
+        st_set(pd, PD_V6_HI, 18338657682652659712usize); // fe80:: high bits
+        let eui = (((mac & 255) ^ 2) as usize) << 56
+            | (((mac >> 8) & 255) as usize) << 48
+            | (((mac >> 16) & 255) as usize) << 40
+            | 255usize << 32
+            | 254usize << 24
+            | (((mac >> 24) & 255) as usize) << 16
+            | (((mac >> 32) & 255) as usize) << 8
+            | (((mac >> 40) & 255) as usize);
+        st_set(pd, PD_V6_LO, eui);
+    }
+    st_set(drv, DRV_NET_MAC_LO, mac as usize);
+    st_set(drv, DRV_NET_OK, 1);
+    st_set(drv, DRV_NET_IRQ, irq);
+    st_set(drv, DRV_NET_LINK, link);
+    st_set(drv, DRV_NET_SEQ, 10000);
+    // Socket slots: CLOSED, ports 0, buffers preassigned.
+    let mut i: usize = 0;
+    while i < NET_MAX_SOCKS {
+        sk_set(drv, i, SK_STATE, TCP_CLOSED);
+        sk_set(drv, i, SK_TYPE, 0);
+        sk_set(drv, i, SK_LPORT, 0);
+        sk_set(drv, i, SK_RX_BUF, sockbufs + i * 2 * 4096);
+        sk_set(drv, i, SK_TX_BUF, sockbufs + (i * 2 + 1) * 4096);
+        sk_set(drv, i, SK_RX_LEN, 0);
+        sk_set(drv, i, SK_RX_OFF, 0);
+        sk_set(drv, i, SK_TX_LEN, 0);
+        sk_set(drv, i, SK_PARENT, NET_MAX_SOCKS);
+        sk_set(drv, i, SK_FAMILY, AF_INET);
+        i += 1;
+    }
+}

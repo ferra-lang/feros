@@ -1,0 +1,65 @@
+# FerOS Dev edition template (custom editions, see
+# docs/EDITIONS.md). The heaviest template: the full Server
+# package set plus the Desktop GUI packages, the crashy test
+# daemon and /bin/mkimage, so a dev system can assemble its
+# own disk image on-device (docs/SELFBUILD.md). Copy and
+# customise with:
+#   python3 tools/edition.py new dev my.toml
+#   python3 tools/edition.py remove my.toml desktop gui-apps
+#   ./scripts/build.sh my.toml
+
+[edition]
+name = "dev"
+description = "FerOS Dev: Server + Desktop + mkimage self-build tool"
+
+[kernel]
+modules = [
+    "serial",
+    "timer",
+    "keyboard",
+    "virtio-blk",
+    "ferfs",
+    "vfs",
+    "virtio-net",
+    "networking",
+    "virtio-gpu",
+]
+
+[packages]
+include = [
+    "shell",
+    "hello",
+    "args",
+    "nettest",
+    "dnstest",
+    "netlisten",
+    "httpd",
+    "sh",
+    "login",
+    "useradd",
+    "passwd",
+    "setup",
+    "ferra-pkg",
+    "fw",
+    "cron",
+    "dhcp",
+    "resolve",
+    "v6test",
+    "httpsd",
+    "sshd",
+    "fail2ban",
+    "cryptotest",
+    "acme",
+    "top",
+    "burn",
+    "service",
+    "crashy",
+    "mkimage",
+    "guitest",
+    "display-server",
+    "desktop",
+    "gui-apps",
+]
+
+[services]
+httpd_autostart = true

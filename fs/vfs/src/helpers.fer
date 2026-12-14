@@ -1,0 +1,354 @@
+// ---- F5: kernel-side helpers (boot-time FHS creation, tests, reaping) ----
+
+// Copy a kernel string path into the VFS path buffer. Returns
+// its length.
+fn vfs_path_copy(vfs: usize, path: &str) -> usize {
+    let kbuf = vfs + VFS_PATH_OFF;
+    let mut i: usize = 0;
+    while i < path.len() as usize {
+        write_u8_at(kbuf + i, path[i] as u8);
+        i += 1;
+    }
+    path.len() as usize
+}
+
+// mkdir a kernel string path. Returns 0, or a negative errno.
+fn vfs_mkdir_str(vfs: usize, path: &str) -> i64 {
+    let len = vfs_path_copy(vfs, path);
+    vfs_mkdir(vfs, vfs + VFS_PATH_OFF, len)
+}
+
+// mkdir, treating "already exists" as success (boot-time FHS
+// creation runs on every boot, including reboots).
+fn vfs_mkdir_ok(vfs: usize, path: &str) -> bool {
+    let r = vfs_mkdir_str(vfs, path);
+    r == 0 || r == ERR_EXIST
+}
+
+// Write a kernel string to a file (create/truncate). Returns
+// bytes written, or a negative errno. The content is copied
+// into a 64-byte stack buffer first.
+fn vfs_write_str(vfs: usize, path: &str, content: &str) -> i64 {
+    if content.len() as usize > 64 {
+        return ERR_EINVAL;
+    }
+    let len = vfs_path_copy(vfs, path);
+    let fd = vfs_open(vfs, vfs + VFS_PATH_OFF, len, OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC);
+    if fd < 0 {
+        return fd;
+    }
+    let mut cbuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let cbp: usize = unsafe { (&raw const cbuf[0]) as usize };
+    let mut j: usize = 0;
+    while j < content.len() as usize {
+        write_u8_at(cbp + j, content[j] as u8);
+        j += 1;
+    }
+    let n = vfs_write_fd(vfs, fd as usize, cbp, content.len() as usize);
+    vfs_close_fd(vfs, fd as usize);
+    n
+}
+
+// Read a file into the caller's buffer. Returns bytes read, or
+// a negative errno.
+fn vfs_read_file(vfs: usize, path: &str, buf: usize, buf_len: usize) -> i64 {
+    let len = vfs_path_copy(vfs, path);
+    let fd = vfs_open(vfs, vfs + VFS_PATH_OFF, len, OPEN_READ);
+    if fd < 0 {
+        return fd;
+    }
+    let n = vfs_read_fd(vfs, fd as usize, buf, buf_len);
+    vfs_close_fd(vfs, fd as usize);
+    n
+}
+
+// Does the file at `path` exist (and open for reading)?
+fn vfs_exists(vfs: usize, path: &str) -> bool {
+    let len = vfs_path_copy(vfs, path);
+    let fd = vfs_open(vfs, vfs + VFS_PATH_OFF, len, OPEN_READ);
+    if fd < 0 {
+        return false;
+    }
+    vfs_close_fd(vfs, fd as usize);
+    true
+}
+
+// Kernel-side round-trip test for one file: write `len` pattern
+// bytes (byte i = (i*seed_a + seed_b) % 256), close, reopen,
+// read back, compare. Returns true on a byte-identical
+// round-trip. Uses the caller's scratch buffer `buf` (len bytes).
+fn vfs_roundtrip(vfs: usize, path: &str, buf: usize, len: usize, seed_a: usize, seed_b: usize) -> bool {
+    let klen = vfs_path_copy(vfs, path);
+    let fd = vfs_open(vfs, vfs + VFS_PATH_OFF, klen, OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC);
+    if fd < 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        write_u8_at(buf + i, ((i * seed_a + seed_b) % 256) as u8);
+        i += 1;
+    }
+    if vfs_write_fd(vfs, fd as usize, buf, len) != len as i64 {
+        vfs_close_fd(vfs, fd as usize);
+        return false;
+    }
+    if vfs_close_fd(vfs, fd as usize) != 0 {
+        return false;
+    }
+    let klen2 = vfs_path_copy(vfs, path);
+    let fd2 = vfs_open(vfs, vfs + VFS_PATH_OFF, klen2, OPEN_READ);
+    if fd2 < 0 {
+        return false;
+    }
+    i = 0;
+    while i < len {
+        write_u8_at(buf + i, 0u8);
+        i += 1;
+    }
+    if vfs_read_fd(vfs, fd2 as usize, buf, len) != len as i64 {
+        vfs_close_fd(vfs, fd2 as usize);
+        return false;
+    }
+    i = 0;
+    while i < len {
+        if read_u8_at(buf + i) != ((i * seed_a + seed_b) % 256) as u8 {
+            vfs_close_fd(vfs, fd2 as usize);
+            return false;
+        }
+        i += 1;
+    }
+    vfs_close_fd(vfs, fd2 as usize) == 0
+}
+
+// Does the list output at `buf` (`len` bytes, "name\n" lines)
+// contain a line exactly equal to `name`?
+fn list_has(buf: usize, len: usize, name: &str) -> bool {
+    let mut i: usize = 0;
+    while i < len {
+        let mut j = i;
+        while j < len && read_u8_at(buf + j) != 10u8 {
+            j += 1;
+        }
+        let line_len = j - i;
+        if line_len == name.len() as usize {
+            let mut ok = true;
+            let mut k: usize = 0;
+            while k < line_len {
+                if read_u8_at(buf + i + k) != name[k] as u8 {
+                    ok = false;
+                    break;
+                }
+                k += 1;
+            }
+            if ok {
+                return true;
+            }
+        }
+        i = j + 1;
+    }
+    false
+}
+
+// Do the `len` bytes at `buf` equal the string `s`?
+fn buf_eq_str(buf: usize, len: usize, s: &str) -> bool {
+    if len != s.len() as usize {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        if read_u8_at(buf + i) != s[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Reap a finished user task: free its kernel stack pages and
+// its user stack pages (unmapping the user-mapped ones first
+// from its own tables), close its process's fds/sockets when it
+// owned the process, and clear the slot's stack fields. Returns
+// the number of pages freed. The task must already be FINISHED.
+// The ELF image / page tables are freed separately by
+// reap_loaded_pages (threads share them with their process).
+fn reap_user_task(sched: usize, pmm: &mut Pmm, pt: &PageTables, id: usize) -> usize {
+    pe_cleanup_task(sched, &mut *pmm, id);
+    let mut freed: usize = 0;
+    let ubase = st_get(sched, task_word(id, TASK_USTACK));
+    if ubase != 0 {
+        let pml4 = ta_get(sched, TA_PML4, id);
+        let mut i: usize = 1;
+        while i < TASK_STACK_PAGES {
+            if pml4 == 0 {
+                pt_unmap(pt, ubase + i * 4096);
+            } else {
+                pt_unmap_in(pml4, ubase + i * 4096);
+            }
+            i += 1;
+        }
+        // Restore the kernel identity mapping of the guard
+        // page before freeing: spawn unmapped it, and the next
+        // PMM allocation of that frame would fault on zeroing.
+        let _g1 = pt_map(pt, &mut *pmm, ubase, ubase, PTE_PRESENT_WRITE);
+        if pmm.free_pages(ubase, TASK_STACK_PAGES) {
+            freed += TASK_STACK_PAGES;
+        }
+        st_set(sched, task_word(id, TASK_USTACK), 0);
+    }
+    let kbase = st_get(sched, task_word(id, TASK_STACK));
+    if kbase != 0 {
+        let _g2 = pt_map(pt, &mut *pmm, kbase, kbase, PTE_PRESENT_WRITE);
+        if pmm.free_pages(kbase, TASK_KSTACK_PAGES) {
+            freed += TASK_KSTACK_PAGES;
+        }
+        st_set(sched, task_word(id, TASK_STACK), 0);
+    }
+    // Process owner exit: close its fds and sockets so a
+    // restarted daemon does not leak either table. (Threads of
+    // the process may still be finishing; their socket/fd use
+    // after this point fails cleanly instead of corrupting.)
+    if ta_get(sched, TA_PROC, id) == id {
+        let vfs = st_get(sched, ST_VFS);
+        if vfs != 0 {
+            while !vfs_lock_acquire_main(vfs) {
+                halt_once();
+            }
+            vfs_close_proc_fds(vfs, id);
+            vfs_lock_release(vfs);
+        }
+        let drv = st_get(sched, ST_DRV);
+        if drv != 0 {
+            let mut si: usize = 0;
+            while si < NET_MAX_SOCKS {
+                if sk_get(drv, si, SK_OWNER) == id + 1 {
+                    net_sock_free(drv, si);
+                }
+                si += 1;
+            }
+        }
+    }
+    freed
+}
+
+// Phase C: free a finished process's ELF image pages, argv page
+// and cloned page tables (its load list). Deferred (returns 0)
+// while another task still shares the address space — a daemon's
+// handler threads must finish first; reap_finished_tasks retries
+// every main-loop pass. Clears TA_LOADLIST/TA_PML4 on success.
+fn reap_loaded_pages(sched: usize, pmm: &mut Pmm, pt: &PageTables, id: usize) -> usize {
+    let _pt = pt;
+    let list = ta_get(sched, TA_LOADLIST, id);
+    if list == 0 {
+        return 0;
+    }
+    let pml4 = ta_get(sched, TA_PML4, id);
+    let mut i: usize = 1;
+    while i < MAX_TASKS {
+        if i != id
+            && ta_get(sched, TA_PML4, i) == pml4
+            && pml4 != 0
+            && st_get(sched, task_word(i, TASK_STATE)) != TASK_FINISHED
+        {
+            return 0;
+        }
+        i += 1;
+    }
+    let freed = free_loadlist(&mut *pmm, list);
+    ta_set(sched, TA_LOADLIST, id, 0);
+    ta_set(sched, TA_PML4, id, 0);
+    freed
+}
+
+fn isr_stub_addr(v: usize) -> usize {
+    let mut base: usize = 0;
+    unsafe {
+        asm!("lea {0}, isr_0", out("rax") base);
+    }
+    let mut idx = v;
+    if v == SYSCALL_VECTOR {
+        idx = 48;
+    }
+    if v == YIELD_VECTOR {
+        idx = 49;
+    }
+    if v == 240usize {
+        idx = 50;
+    }
+    if v == 255usize {
+        idx = 51;
+    }
+    base + idx * 16
+}
+
+fn idt_set_entry(idt: usize, vec: usize, handler: usize) {
+    // 64-bit interrupt gate: offset low | selector 0x08 (kernel
+    // code) | IST 0 | type 0x8E (present, DPL 0, interrupt gate,
+    // which clears IF on entry) | offset mid | offset high.
+    idt_set_entry_type(idt, vec, handler, 142u64)
+}
+
+// Same, with an explicit type byte: 0xEE (238) is a present DPL-3
+// interrupt gate, so ring-3 code may invoke that vector (F3:
+// the syscall vector 128). All other entries stay DPL 0.
+fn idt_set_entry_type(idt: usize, vec: usize, handler: usize, typ: u64) {
+    let off = handler as u64;
+    let low = (off & 65535u64)
+        | (8u64 << 16)
+        | (typ << 40)
+        | (((off >> 16) & 65535u64) << 48);
+    let high = off >> 32;
+    write_u64_at(idt + vec * 16, low);
+    write_u64_at(idt + vec * 16 + 8, high);
+}
+
+// Build the IDT (one PMM page, 256 entries of 16 bytes) and load
+// it. Entries are filled for vectors 0-47 (CPU exceptions +
+// remapped PIC IRQs), 128 (syscall, DPL 3 so ring-3 code may use
+// it) and 129 (yield); the rest stay zero (not present), so an
+// unexpected vector faults as #GP instead of jumping somewhere
+// wild. Returns the IDT page address, or 0.
+fn idt_init(pmm: &mut Pmm, heap: &mut Heap) -> usize {
+    let idt = pmm.alloc_pages(1);
+    if idt == 0 {
+        return 0;
+    }
+    zero_page(idt);
+    let mut v: usize = 0;
+    while v < 48 {
+        idt_set_entry(idt, v, isr_stub_addr(v));
+        v += 1;
+    }
+    idt_set_entry_type(idt, SYSCALL_VECTOR, isr_stub_addr(SYSCALL_VECTOR), 238u64);
+    idt_set_entry(idt, YIELD_VECTOR, isr_stub_addr(YIELD_VECTOR));
+    // Group 3 SMP: LAPIC IPI wake (240) + spurious (255).
+    idt_set_entry(idt, 240, isr_stub_addr(240));
+    idt_set_entry(idt, 255, isr_stub_addr(255));
+    // Load the IDT: the 10-byte descriptor (limit u16, base u64)
+    // is built in a 16-byte heap scratch block (leaked: it is a
+    // boot-time allocation, 16 bytes, never freed).
+    let desc = heap_alloc(heap, pmm, 16);
+    if desc == 0 {
+        return 0;
+    }
+    write_u16_at(desc, 4095);
+    write_u64_at(desc + 2, idt as u64);
+    unsafe {
+        asm!("lidt [{0}]", in("rax") desc);
+    }
+    idt
+}
+
+// Read back one IDT entry and check it against the handler
+// address: offset low/mid/high must match, type byte must be
+// 0x8E, selector must be 0x08.
+fn idt_entry_ok(idt: usize, vec: usize, handler: usize) -> bool {
+    let low = read_u64_at(idt + vec * 16);
+    let high = read_u64_at(idt + vec * 16 + 8);
+    let off = handler as u64;
+    (low & 65535u64) == (off & 65535u64)
+        && ((low >> 16) & 65535u64) == 8u64
+        && ((low >> 40) & 255u64) == 142u64
+        && ((low >> 48) & 65535u64) == ((off >> 16) & 65535u64)
+        && high == (off >> 32)
+}
+

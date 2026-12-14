@@ -1,0 +1,910 @@
+// ---- Phase E: modern virtio transport + virtio-gpu ----
+// virtio-gpu (device type 16) and virtio-input (type 18) have no
+// legacy PCI interface: QEMU presents them as modern-only devices
+// (PCI ids 0x1050 / 0x1052, vendor 0x1AF4). The driver therefore
+// speaks the virtio 1.0 PCI transport: vendor-specific PCI
+// capabilities point at MMIO regions (common config, notify, ISR,
+// device config) inside the device BARs. The BAR pages are mapped
+// into the kernel page tables (supervisor, cache-disabled) at
+// init; per-process clones copy the PML4 entries above 1 GiB, so
+// the syscall handler can reach the MMIO from any process context.
+// Completion is polled, like blk/net: one synchronous request at a
+// time on the GPU control queue, descriptor slots 0..n-1 reused.
+//
+// GPU step 1 only (FEROS.md §12.2.1): one 2D resource
+// (1024x768, B8G8R8X8 — memory bytes B,G,R,X, i.e. a u32 pixel
+// 0x00RRGGBB, the ui package's XRGB8888), one scanout, CPU-drawn
+// backing store in ordinary RAM, transfer+flush of damaged rects.
+// No 3D, no virgl, no hardware cursor (the display server draws a
+// software cursor), no CUDA (§12.2.4).
+
+fn pe_state(drv: usize) -> usize {
+    if drv == 0 {
+        return 0;
+    }
+    st_get(drv, DRV_PE)
+}
+
+// Find a modern virtio PCI device by device id (0x1050 gpu,
+// 0x1052 input). `skip` skips that many matches (several input
+// devices). Returns the PCI device slot, or 32 when absent.
+fn virtio_modern_find(dev_id: u32, skip: usize) -> usize {
+    let mut seen: usize = 0;
+    let mut dev: usize = 0;
+    while dev < 32 {
+        let id = pci_read(0, dev, 0, 0);
+        if (id & 65535u32) == 6900u32 && (id >> 16) == dev_id {
+            if seen == skip {
+                return dev;
+            }
+            seen += 1;
+        }
+        dev += 1;
+    }
+    32
+}
+
+// Map the MMIO pages covering [phys, phys+len) into the kernel
+// tables at virt == phys, supervisor RW + cache-disable (PCD).
+// Already-identity-mapped RAM pages get the PCD leaf rewritten;
+// that is fine for a BAR (it is not RAM the PMM hands out).
+fn mmio_map(pt: &PageTables, pmm: &mut Pmm, phys: usize, len: usize) -> bool {
+    if phys == 0 || len == 0 {
+        return false;
+    }
+    let mut page = phys & PAGE_MASK;
+    let end = phys + len;
+    while page < end {
+        if !pt_map(pt, &mut *pmm, page, page, PTE_PRESENT_WRITE | 16) {
+            return false;
+        }
+        page += 4096;
+    }
+    true
+}
+
+// Parse the virtio PCI capabilities of device `dev`. Writes
+// common/notify/device-config MMIO addresses and the notify
+// multiplier into out[0..4] (a word buffer). Returns false when a
+// required capability is missing or its BAR is an I/O BAR.
+fn virtio_caps(
+    dev: usize,
+    pt: &PageTables,
+    pmm: &mut Pmm,
+    out: usize,
+) -> bool {
+    // Enable memory-space access + bus mastering (DMA).
+    let cmd = pci_read(0, dev, 0, 4);
+    pci_write(0, dev, 0, 4, cmd | 6u32);
+    // Capability list head at config offset 0x34 (status bit 4).
+    let status = pci_read(0, dev, 0, 4) >> 16;
+    if status & 16u32 == 0u32 {
+        return false;
+    }
+    let mut cap = (pci_read(0, dev, 0, 52) & 255u32) as usize;
+    let mut guard: usize = 0;
+    while cap != 0 && guard < 48 {
+        guard += 1;
+        let w0 = pci_read(0, dev, 0, cap as u16);
+        let cap_id = w0 & 255u32;
+        let next = ((w0 >> 8) & 255u32) as usize;
+        if cap_id == 9u32 {
+            // Vendor-specific: cfg_type, bar, offset, length.
+            let cfg_type = (w0 >> 24) & 255u32;
+            let w1 = pci_read(0, dev, 0, (cap + 4) as u16);
+            let bar_idx = (w1 & 255u32) as usize;
+            let off = pci_read(0, dev, 0, (cap + 8) as u16) as usize;
+            let len = pci_read(0, dev, 0, (cap + 12) as u16) as usize;
+            if bar_idx < 6 && len != 0 {
+                let bar_lo = pci_read(0, dev, 0, (16usize + bar_idx * 4) as u16);
+                if bar_lo & 1u32 == 0u32 {
+                    // Memory BAR; 64-bit when type bits == 2.
+                    let mut base = (bar_lo & 4294967280u32) as usize;
+                    if (bar_lo >> 1) & 3u32 == 2u32 && bar_idx < 5 {
+                        let hi = pci_read(
+                            0,
+                            dev,
+                            0,
+                            (16usize + (bar_idx + 1) * 4) as u16,
+                        ) as usize;
+                        base = base | (hi << 32);
+                    }
+                    let addr = base + off;
+                    if mmio_map(pt, &mut *pmm, addr, len) {
+                        if cfg_type == 1u32 {
+                            st_set(out, 0, addr); // common config
+                        } else if cfg_type == 2u32 {
+                            st_set(out, 1, addr); // notify
+                            let mult = pci_read(
+                                0,
+                                dev,
+                                0,
+                                (cap + 16) as u16,
+                            ) as usize;
+                            st_set(out, 3, mult);
+                        } else if cfg_type == 4u32 {
+                            st_set(out, 2, addr); // device config
+                        }
+                    }
+                }
+            }
+        }
+        cap = next;
+    }
+    st_get(out, 0) != 0 && st_get(out, 1) != 0
+}
+
+// Modern virtio handshake up to FEATURES_OK. Accepts only
+// VIRTIO_F_VERSION_1 (feature bit 32); every device-specific
+// feature stays off (no virgl/blob for gpu, no config for input
+// beyond the static device-config reads).
+fn virtio_modern_handshake(common: usize) -> bool {
+    write_u8_at(common + 20, 0u8); // device_status = reset
+    let mut n: usize = 0;
+    while read_u8_at(common + 20) != 0u8 {
+        n += 1;
+        if n > 1000000 {
+            return false;
+        }
+    }
+    write_u8_at(common + 20, 1u8); // ACKNOWLEDGE
+    write_u8_at(common + 20, 3u8); // + DRIVER
+    // Driver features: select 1, bit 0 = VERSION_1; select 0 = 0.
+    write_u32_at(common + 8, 1u32);
+    write_u32_at(common + 12, 1u32);
+    write_u32_at(common + 8, 0u32);
+    write_u32_at(common + 12, 0u32);
+    write_u8_at(common + 20, 11u8); // + FEATURES_OK
+    read_u8_at(common + 20) & 8u8 != 0u8
+}
+
+// Set up one virtqueue (modern split ring): allocate desc/avail/
+// used pages, program the common config, enable the queue.
+// Stores desc/avail/used/qsize/notify_off into out[0..5].
+// qsize is capped at 64 (one page of descriptors).
+fn virtio_queue_setup(
+    common: usize,
+    qidx: usize,
+    pmm: &mut Pmm,
+    out: usize,
+) -> bool {
+    write_u16_at(common + 22, qidx as u16); // queue_select
+    let max_q = read_u16_at(common + 24) as usize; // queue_size
+    if max_q == 0 {
+        return false;
+    }
+    let mut qsize = max_q;
+    if qsize > 64 {
+        qsize = 64;
+    }
+    write_u16_at(common + 24, qsize as u16);
+    let desc = pmm.alloc_pages(1);
+    let avail = pmm.alloc_pages(1);
+    let used = pmm.alloc_pages(1);
+    if desc == 0 || avail == 0 || used == 0 {
+        return false;
+    }
+    zero_page(desc);
+    zero_page(avail);
+    zero_page(used);
+    write_u64_at(common + 32, desc as u64); // queue_desc
+    write_u64_at(common + 40, avail as u64); // queue_avail
+    write_u64_at(common + 48, used as u64); // queue_used
+    write_u16_at(common + 26, 65535u16); // queue_msix_vector = NO_VECTOR
+    let notify_off = read_u16_at(common + 30) as usize;
+    write_u16_at(common + 28, 1u16); // queue_enable
+    st_set(out, 0, desc);
+    st_set(out, 1, avail);
+    st_set(out, 2, used);
+    st_set(out, 3, qsize);
+    st_set(out, 4, notify_off);
+    true
+}
+
+// Publish descriptor chain head `head` on a queue and notify.
+// avail_idx word in the PE state is advanced by the caller-visible
+// index stored at pe+idx_word.
+fn virtio_publish(
+    pe: usize,
+    avail: usize,
+    qsize: usize,
+    idx_word: usize,
+    head: usize,
+    notify_addr: usize,
+    qidx: usize,
+) {
+    let idx = st_get(pe, idx_word);
+    write_u16_at(avail + 4 + (idx % qsize) * 2, head as u16);
+    // Index write last: x86 store ordering makes the ring entry
+    // visible before the index the device watches (blk precedent).
+    write_u16_at(avail + 2, ((idx + 1) % 65536) as u16);
+    st_set(pe, idx_word, idx + 1);
+    write_u16_at(notify_addr, qidx as u16);
+}
+
+// One synchronous GPU control command: cmd (device reads) ->
+// resp (device writes). Polled used-ring completion with the blk
+// iteration deadline. Returns the response type, or 0 on timeout.
+// Queue fields for the current device: device 1 (second
+// virtio-gpu) stores them at field+100.
+fn gpu_qget(pe: usize, field: usize) -> usize {
+    st_get(pe, field + st_get(pe, PE_GPU_CURDEV) * 100)
+}
+fn gpu_qset(pe: usize, field: usize, v: usize) {
+    st_set(pe, field + st_get(pe, PE_GPU_CURDEV) * 100, v);
+}
+
+fn gpu_cmd(pe: usize, cmd_len: usize, resp_len: usize) -> usize {
+    let desc = gpu_qget(pe, PE_GPU_DESC);
+    let cmd = gpu_qget(pe, PE_GPU_CMD);
+    let resp = gpu_qget(pe, PE_GPU_RESP);
+    write_u32_at(resp, 0u32);
+    // Descriptor 0: command (read), 1: response (write).
+    write_u64_at(desc, cmd as u64);
+    write_u32_at(desc + 8, cmd_len as u32);
+    write_u16_at(desc + 12, 1u16); // NEXT
+    write_u16_at(desc + 14, 1u16);
+    write_u64_at(desc + 16, resp as u64);
+    write_u32_at(desc + 24, resp_len as u32);
+    write_u16_at(desc + 28, 2u16); // WRITE
+    write_u16_at(desc + 30, 0u16);
+    let notify = gpu_qget(pe, PE_GPU_NOTIFY)
+        + gpu_qget(pe, PE_GPU_QNOTIFY_OFF) * gpu_qget(pe, PE_GPU_NOTIFY_MULT);
+    virtio_publish(
+        pe,
+        gpu_qget(pe, PE_GPU_AVAIL),
+        gpu_qget(pe, PE_GPU_QSIZE),
+        PE_GPU_AVAIL_IDX + st_get(pe, PE_GPU_CURDEV) * 100,
+        0,
+        notify,
+        0,
+    );
+    let used = gpu_qget(pe, PE_GPU_USED);
+    let seen = gpu_qget(pe, PE_GPU_USED_SEEN);
+    let mut n: usize = 0;
+    while read_u16_at(used + 2) as usize == seen % 65536 {
+        n += 1;
+        if n > 50000000 {
+            return 0;
+        }
+    }
+    gpu_qset(pe, PE_GPU_USED_SEEN, seen + 1);
+    read_u32_at(resp) as usize
+}
+
+// Fill the command header (type, flags, fence, ctx, padding).
+fn gpu_hdr(pe: usize, typ: u32) -> usize {
+    let cmd = gpu_qget(pe, PE_GPU_CMD);
+    let mut i: usize = 0;
+    while i < 128 {
+        write_u64_at(cmd + i * 8, 0u64);
+        i += 1;
+    }
+    write_u32_at(cmd, typ);
+    cmd
+}
+
+fn gpu_disp_w(pe: usize, disp: usize) -> usize {
+    if disp == 1 { st_get(pe, PE_GPU_W2) } else { st_get(pe, PE_GPU_W) }
+}
+fn gpu_disp_h(pe: usize, disp: usize) -> usize {
+    if disp == 1 { st_get(pe, PE_GPU_H2) } else { st_get(pe, PE_GPU_H) }
+}
+fn gpu_disp_res(pe: usize, disp: usize) -> usize {
+    if disp == 1 { st_get(pe, PE_GPU_RES2) } else { st_get(pe, PE_GPU_RES) }
+}
+fn gpu_update_virtual(pe: usize) {
+    let w = st_get(pe, PE_GPU_W) + st_get(pe, PE_GPU_W2);
+    let h = if st_get(pe, PE_GPU_H2) > st_get(pe, PE_GPU_H) {
+        st_get(pe, PE_GPU_H2)
+    } else {
+        st_get(pe, PE_GPU_H)
+    };
+    st_set(pe, PE_GPU_VW, w);
+    st_set(pe, PE_GPU_VH, h);
+}
+
+// Transfer + flush a rect of a display framebuffer to its scanout.
+fn gpu_flush_rect_disp(
+    pe: usize,
+    disp: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) -> bool {
+    if st_get(pe, PE_GPU_OK) != 1 {
+        return false;
+    }
+    if st_get(pe, PE_GPU_KIND) == 1 {
+        // Group 4 GOP backend: single display, CPU copy.
+        if disp != 0 {
+            return false;
+        }
+        return gop_flush_rect(pe, x, y, w, h);
+    }
+    st_set(pe, PE_GPU_CURDEV, if disp == 1 && st_get(pe, PE_GPU2_OK) == 1 { 1 } else { 0 });
+    // TRANSFER_TO_HOST_2D (0x0105): hdr, rect, offset, resource.
+    let cmd = gpu_hdr(pe, 261u32);
+    write_u32_at(cmd + 24, x as u32);
+    write_u32_at(cmd + 28, y as u32);
+    write_u32_at(cmd + 32, w as u32);
+    write_u32_at(cmd + 36, h as u32);
+    write_u64_at(cmd + 40, ((y * gpu_disp_w(pe, disp) + x) * 4) as u64);
+    write_u32_at(cmd + 48, gpu_disp_res(pe, disp) as u32);
+    if gpu_cmd(pe, 56, 24) != 4352 {
+        // 0x1100 OK_NODATA
+        return false;
+    }
+    // RESOURCE_FLUSH (0x0104): hdr, rect, resource, padding.
+    let cmd2 = gpu_hdr(pe, 260u32);
+    write_u32_at(cmd2 + 24, x as u32);
+    write_u32_at(cmd2 + 28, y as u32);
+    write_u32_at(cmd2 + 32, w as u32);
+    write_u32_at(cmd2 + 36, h as u32);
+    write_u32_at(cmd2 + 40, gpu_disp_res(pe, disp) as u32);
+    if gpu_cmd(pe, 48, 24) != 4352 {
+        return false;
+    }
+    st_set(pe, PE_GPU_FLUSHES, st_get(pe, PE_GPU_FLUSHES) + 1);
+    true
+}
+
+fn gpu_flush_rect(pe: usize, x: usize, y: usize, w: usize, h: usize) -> bool {
+    gpu_flush_rect_disp(pe, 0, x, y, w, h)
+}
+
+// Draw the boot pattern into the framebuffer backing: navy field,
+// rust-orange top bar, steel band, white corner markers. This is
+// the Phase E-1 gate picture (known pixels for the host screendump
+// check) and the splash the display server later paints over.
+fn gpu_draw_pattern(pe: usize) {
+    let fb = st_get(pe, PE_FB_PHYS);
+    let gw = st_get(pe, PE_GPU_W);
+    let gh = st_get(pe, PE_GPU_H);
+    let mut y: usize = 0;
+    while y < gh {
+        let mut x: usize = 0;
+        while x < gw {
+            let mut c: u32 = 924203u32; // rgb(14,26,43) desktop navy
+            if y < 64 {
+                c = 13130286u32; // rgb(200,90,46) rust orange
+            } else if y >= gh - 64 {
+                c = 2241610u32; // rgb(34,52,74) steel
+            }
+            if (x < 32 && y >= 64 && y < 96)
+                || (x >= gw - 32 && y >= gh - 96 && y < gh - 64)
+            {
+                c = 16777215u32; // white markers
+            }
+            write_u32_at(fb + (y * gw + x) * 4, c);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+// Group 1 supported scanout modes (backing is allocated for
+// the largest, 1280x800, which fits the 4 MiB user FB window).
+// The display's native mode comes from GET_DISPLAY_INFO
+// (preferred geometry per scanout); a mode is only ever set
+// when it fits the backing AND does not exceed native
+// (out-of-range protection). The exact native mode is allowed
+// when it fits the backing even if not in the table below.
+fn gpu_mode_supported(w: usize, h: usize) -> bool {
+    (w == 1024 && h == 768)
+        || (w == 1280 && h == 800)
+        || (w == 1280 && h == 720)
+        || (w == 800 && h == 600)
+}
+
+fn gpu_disp_pref_w(pe: usize, disp: usize) -> usize {
+    if disp == 1 { st_get(pe, PE_GPU_PREF_W2) } else { st_get(pe, PE_GPU_PREF_W) }
+}
+fn gpu_disp_pref_h(pe: usize, disp: usize) -> usize {
+    if disp == 1 { st_get(pe, PE_GPU_PREF_H2) } else { st_get(pe, PE_GPU_PREF_H) }
+}
+
+fn gpu_mode_allowed(pe: usize, disp: usize, w: usize, h: usize) -> bool {
+    if w == 0 || h == 0 || w > FB_MAX_W || h > FB_MAX_H {
+        return false;
+    }
+    if st_get(pe, PE_GPU_KIND) == 1 {
+        // GOP mode is fixed by the EFI loader at boot.
+        return disp == 0
+            && w == st_get(pe, PE_GPU_PREF_W)
+            && h == st_get(pe, PE_GPU_PREF_H);
+    }
+    let pw = gpu_disp_pref_w(pe, disp);
+    let ph = gpu_disp_pref_h(pe, disp);
+    if pw != 0 && (w > pw || h > ph) {
+        return false; // never above the display's native mode
+    }
+    gpu_mode_supported(w, h) || (w == pw && h == ph)
+}
+
+// Default mode for a display: native when allowed, else the
+// largest supported mode that does not exceed native.
+fn gpu_default_mode(pe: usize, disp: usize) -> usize {
+    // packed w | h<<16
+    let pw = gpu_disp_pref_w(pe, disp);
+    let ph = gpu_disp_pref_h(pe, disp);
+    if gpu_mode_allowed(pe, disp, pw, ph) {
+        return pw | (ph << 16);
+    }
+    if gpu_mode_allowed(pe, disp, 1280, 800) {
+        return 52430080;
+    }
+    if gpu_mode_allowed(pe, disp, 1280, 720) {
+        return 47187200;
+    }
+    if gpu_mode_allowed(pe, disp, 1024, 768) {
+        return 50332672;
+    }
+    39322400
+}
+
+// Create a fresh 2D resource at (w,h) on the display's backing,
+// point its scanout at it, then detach/unref the old resource.
+// Resource ids alternate 1/2 (display 0) and 3/4 (display 1).
+fn gpu_set_mode_disp(pe: usize, disp: usize, w: usize, h: usize) -> bool {
+    if !gpu_mode_allowed(pe, disp, w, h) {
+        return false;
+    }
+    if st_get(pe, PE_GPU_KIND) == 1 {
+        return true; // already in the only GOP mode
+    }
+    st_set(pe, PE_GPU_CURDEV, if disp == 1 && st_get(pe, PE_GPU2_OK) == 1 { 1 } else { 0 });
+    let old_res = gpu_disp_res(pe, disp);
+    let res = if disp == 1 {
+        if old_res == 3 { 4usize } else { 3usize }
+    } else if old_res == 1 {
+        2usize
+    } else {
+        1usize
+    };
+    let fb = if disp == 1 {
+        st_get(pe, PE_FB2_PHYS)
+    } else {
+        st_get(pe, PE_FB_PHYS)
+    };
+    if fb == 0 {
+        return false;
+    }
+    let cmd = gpu_hdr(pe, 257u32); // RESOURCE_CREATE_2D
+    write_u32_at(cmd + 24, res as u32);
+    write_u32_at(cmd + 28, 2u32); // B8G8R8X8
+    write_u32_at(cmd + 32, w as u32);
+    write_u32_at(cmd + 36, h as u32);
+    if gpu_cmd(pe, 40, 24) != 4352 {
+        return false;
+    }
+    let cmd = gpu_hdr(pe, 262u32); // RESOURCE_ATTACH_BACKING
+    write_u32_at(cmd + 24, res as u32);
+    write_u32_at(cmd + 28, 1u32);
+    write_u64_at(cmd + 32, fb as u64);
+    write_u32_at(cmd + 40, (w * h * 4) as u32);
+    if gpu_cmd(pe, 48, 24) != 4352 {
+        return false;
+    }
+    let cmd = gpu_hdr(pe, 259u32); // SET_SCANOUT
+    write_u32_at(cmd + 24, if st_get(pe, PE_GPU_CURDEV) == 1 { 0u32 } else { disp as u32 });
+    write_u32_at(cmd + 28, 0u32);
+    write_u32_at(cmd + 32, w as u32);
+    write_u32_at(cmd + 36, h as u32);
+    write_u32_at(cmd + 40, 0u32);
+    write_u32_at(cmd + 44, res as u32);
+    if gpu_cmd(pe, 48, 24) != 4352 {
+        return false;
+    }
+    if disp == 1 {
+        st_set(pe, PE_GPU_W2, w);
+        st_set(pe, PE_GPU_H2, h);
+        st_set(pe, PE_GPU_RES2, res);
+    } else {
+        st_set(pe, PE_GPU_W, w);
+        st_set(pe, PE_GPU_H, h);
+        st_set(pe, PE_GPU_RES, res);
+    }
+    gpu_update_virtual(pe);
+    if old_res != 0 {
+        let cmd = gpu_hdr(pe, 263u32); // RESOURCE_DETACH_BACKING
+        write_u32_at(cmd + 24, old_res as u32);
+        let _d = gpu_cmd(pe, 32, 24);
+        let cmd = gpu_hdr(pe, 258u32); // RESOURCE_UNREF
+        write_u32_at(cmd + 24, old_res as u32);
+        let _u = gpu_cmd(pe, 32, 24);
+    }
+    true
+}
+
+fn gpu_set_mode(pe: usize, w: usize, h: usize) -> bool {
+    gpu_set_mode_disp(pe, 0, w, h)
+}
+
+// Second virtio-gpu device as display 1 (QEMU headless
+// max_outputs still presents one console, so the gate uses
+// two GPU devices; a single device with two enabled
+// scanouts also works via GET_DISPLAY_INFO above).
+// Queue state lives at PE field+100, selected by CURDEV.
+fn gpu_init_second(pe: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    let dev = virtio_modern_find(4176u32, 1);
+    if dev >= 32 {
+        return false;
+    }
+    let scratch = pmm.alloc_pages(1);
+    if scratch == 0 {
+        return false;
+    }
+    zero_page(scratch);
+    if !virtio_caps(dev, pt, &mut *pmm, scratch) {
+        return false;
+    }
+    let common = st_get(scratch, 0);
+    let notify = st_get(scratch, 1);
+    let mult = st_get(scratch, 3);
+    if !virtio_modern_handshake(common) {
+        return false;
+    }
+    if !virtio_queue_setup(common, 0, &mut *pmm, scratch + 64) {
+        return false;
+    }
+    if !virtio_queue_setup(common, 1, &mut *pmm, scratch + 128) {
+        return false;
+    }
+    let cmd_buf = pmm.alloc_pages(1);
+    let resp_buf = pmm.alloc_pages(1);
+    let fb_pages = (FB_MAX_W * FB_MAX_H * 4 + 4095) / 4096;
+    let fb = pmm.alloc_pages(fb_pages);
+    if cmd_buf == 0 || resp_buf == 0 || fb == 0 {
+        return false;
+    }
+    zero_page(cmd_buf);
+    zero_page(resp_buf);
+    st_set(pe, PE_GPU_CURDEV, 1);
+    gpu_qset(pe, PE_GPU_COMMON, common);
+    gpu_qset(pe, PE_GPU_NOTIFY, notify);
+    gpu_qset(pe, PE_GPU_NOTIFY_MULT, mult);
+    gpu_qset(pe, PE_GPU_DESC, st_get(scratch + 64, 0));
+    gpu_qset(pe, PE_GPU_AVAIL, st_get(scratch + 64, 1));
+    gpu_qset(pe, PE_GPU_USED, st_get(scratch + 64, 2));
+    gpu_qset(pe, PE_GPU_QSIZE, st_get(scratch + 64, 3));
+    gpu_qset(pe, PE_GPU_QNOTIFY_OFF, st_get(scratch + 64, 4));
+    gpu_qset(pe, PE_GPU_CMD, cmd_buf);
+    gpu_qset(pe, PE_GPU_RESP, resp_buf);
+    gpu_qset(pe, PE_GPU_DEV, dev);
+    st_set(pe, PE_FB2_PHYS, fb);
+    write_u8_at(common + 20, 15u8); // DRIVER_OK
+    let _c = gpu_hdr(pe, 256u32);
+    if gpu_cmd(pe, 24, 408) != 4353 {
+        st_set(pe, PE_GPU_CURDEV, 0);
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 16 {
+        let m = resp_buf + 24 + i * 24;
+        if read_u32_at(m + 16) != 0u32 {
+            st_set(pe, PE_GPU_PREF_W2, read_u32_at(m + 8) as usize);
+            st_set(pe, PE_GPU_PREF_H2, read_u32_at(m + 12) as usize);
+            st_set(pe, PE_GPU2_OK, 1);
+            st_set(pe, PE_GPU_CURDEV, 0);
+            return true;
+        }
+        i += 1;
+    }
+    st_set(pe, PE_GPU_CURDEV, 0);
+    false
+}
+
+// Initialise virtio-gpu: probe, handshake, control+cursor queues,
+// display info, 2D resource + backing, scanout, pattern, flush.
+// Returns true when the scanout is live. Absent device = false
+// (Desktop edition on a machine without virtio-gpu still boots to
+// the shell; the display server then reports no GPU).
+fn gpu_init(pe: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    let dev = virtio_modern_find(4176u32, 0); // 0x1050
+    if dev >= 32 {
+        return false;
+    }
+    let scratch = pmm.alloc_pages(1);
+    if scratch == 0 {
+        return false;
+    }
+    zero_page(scratch);
+    if !virtio_caps(dev, pt, &mut *pmm, scratch) {
+        return false;
+    }
+    let common = st_get(scratch, 0);
+    let notify = st_get(scratch, 1);
+    let mult = st_get(scratch, 3);
+    if !virtio_modern_handshake(common) {
+        return false;
+    }
+    // Control queue (0) and cursor queue (1; set up so the device
+    // is fully configured, but no cursor image is ever submitted —
+    // software cursor in the compositor).
+    if !virtio_queue_setup(common, 0, &mut *pmm, scratch + 64) {
+        return false;
+    }
+    let qdesc = st_get(scratch + 64, 0);
+    let qavail = st_get(scratch + 64, 1);
+    let qused = st_get(scratch + 64, 2);
+    let qsize = st_get(scratch + 64, 3);
+    let qnotify = st_get(scratch + 64, 4);
+    if !virtio_queue_setup(common, 1, &mut *pmm, scratch + 128) {
+        return false;
+    }
+    let cmd_buf = pmm.alloc_pages(1);
+    let resp_buf = pmm.alloc_pages(1);
+    let fb_pages = (FB_MAX_W * FB_MAX_H * 4 + 4095) / 4096; // max mode backing
+    let fb = pmm.alloc_pages(fb_pages);
+    if cmd_buf == 0 || resp_buf == 0 || fb == 0 {
+        return false;
+    }
+    zero_page(cmd_buf);
+    zero_page(resp_buf);
+    st_set(pe, PE_GPU_COMMON, common);
+    st_set(pe, PE_GPU_NOTIFY, notify);
+    st_set(pe, PE_GPU_NOTIFY_MULT, mult);
+    st_set(pe, PE_GPU_DESC, qdesc);
+    st_set(pe, PE_GPU_AVAIL, qavail);
+    st_set(pe, PE_GPU_USED, qused);
+    st_set(pe, PE_GPU_QSIZE, qsize);
+    st_set(pe, PE_GPU_QNOTIFY_OFF, qnotify);
+    st_set(pe, PE_GPU_CMD, cmd_buf);
+    st_set(pe, PE_GPU_RESP, resp_buf);
+    st_set(pe, PE_FB_PHYS, fb);
+    st_set(pe, PE_GPU_DEV, dev);
+    write_u8_at(common + 20, 15u8); // DRIVER_OK
+    // GET_DISPLAY_INFO (0x0100): response header + 16 modes.
+    let _c = gpu_hdr(pe, 256u32);
+    if gpu_cmd(pe, 24, 408) != 4353 {
+        // 0x1101 OK_DISPLAY_INFO
+        return false;
+    }
+    let resp = resp_buf;
+    // Enabled modes in GET_DISPLAY_INFO are per-scanout native
+    // (preferred) geometries. Take the first two enabled
+    // scanouts (multi-monitor); scanout ids are mode indices,
+    // and QEMU numbers them 0,1 for max_outputs=2.
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < 16 && count < 2 {
+        let m = resp + 24 + i * 24;
+        if read_u32_at(m + 16) != 0u32 {
+            if count == 0 {
+                st_set(pe, PE_GPU_PREF_W, read_u32_at(m + 8) as usize);
+                st_set(pe, PE_GPU_PREF_H, read_u32_at(m + 12) as usize);
+            } else {
+                st_set(pe, PE_GPU_PREF_W2, read_u32_at(m + 8) as usize);
+                st_set(pe, PE_GPU_PREF_H2, read_u32_at(m + 12) as usize);
+            }
+            count += 1;
+        }
+        i += 1;
+    }
+    if count == 0 {
+        count = 1;
+    }
+    if count == 1 && gpu_init_second(pe, &mut *pmm, pt) {
+        count = 2;
+    }
+    st_set(pe, PE_GPU_COUNT, count);
+    if count == 2 && st_get(pe, PE_FB2_PHYS) == 0 {
+        let fb2 = pmm.alloc_pages(fb_pages);
+        if fb2 == 0 {
+            st_set(pe, PE_GPU_COUNT, 1);
+            count = 1;
+        } else {
+            st_set(pe, PE_FB2_PHYS, fb2);
+        }
+    }
+    // Default to each display's native mode (never above it).
+    st_set(pe, PE_GPU_W, FB_WIDTH);
+    st_set(pe, PE_GPU_H, FB_HEIGHT);
+    st_set(pe, PE_GPU_RES, 0);
+    st_set(pe, PE_GPU_W2, 0);
+    st_set(pe, PE_GPU_H2, 0);
+    st_set(pe, PE_GPU_RES2, 0);
+    let dm = gpu_default_mode(pe, 0);
+    let mw = dm & 65535;
+    let mh = (dm >> 16) & 65535;
+    if !gpu_set_mode_disp(pe, 0, mw, mh) {
+        return false;
+    }
+    if count == 2 {
+        let dm2 = gpu_default_mode(pe, 1);
+        let mw2 = dm2 & 65535;
+        let mh2 = (dm2 >> 16) & 65535;
+        if !gpu_set_mode_disp(pe, 1, mw2, mh2) {
+            st_set(pe, PE_GPU_COUNT, 1);
+            st_set(pe, PE_GPU_W2, 0);
+            st_set(pe, PE_GPU_H2, 0);
+            gpu_update_virtual(pe);
+        }
+    }
+    st_set(pe, PE_GPU_OK, 1);
+    gpu_draw_pattern(pe);
+    let ok0 = gpu_flush_rect(pe, 0, 0, mw, mh);
+    if st_get(pe, PE_GPU_COUNT) == 2 {
+        let _f2 = gpu_flush_rect_disp(
+            pe,
+            1,
+            0,
+            0,
+            st_get(pe, PE_GPU_W2),
+            st_get(pe, PE_GPU_H2),
+        );
+    }
+    ok0
+}
+
+// SYS_GPU ops: 0 info (buf gets 10 words: w,h,pref_w,pref_h,
+// flushes,count,w2,h2,pref_w2,pref_h2), 1 map+claim framebuffers
+// at USER_FB_ADDR / USER_FB2_ADDR (root only; one owner — the
+// display server; a finished owner's claim is stealable so a
+// restarted server can take over), 2 flush rect (a = x|y<<16 |
+// disp<<32, b = w|h<<16; owner only), 3 release claim, 4 set
+// mode (a = w|h<<16|disp<<32; owner only, never above native),
+// 5 modes query (a = buf, b = disp; buf gets count then w,h
+// pairs of allowed modes, native first).
+fn kern_gpu(sched: usize, op: usize, a: usize, b: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let pe = pe_state(drv);
+    if pe == 0 || st_get(pe, PE_GPU_OK) != 1 {
+        return ERR_NODEV;
+    }
+    let cur = st_get(sched, ST_CURRENT);
+    if op == 0 {
+        if !user_ptr_ok(sched, a, 80) {
+            return ERR_EFAULT;
+        }
+        write_u64_at(a, st_get(pe, PE_GPU_W) as u64);
+        write_u64_at(a + 8, st_get(pe, PE_GPU_H) as u64);
+        write_u64_at(a + 16, st_get(pe, PE_GPU_PREF_W) as u64);
+        write_u64_at(a + 24, st_get(pe, PE_GPU_PREF_H) as u64);
+        write_u64_at(a + 32, st_get(pe, PE_GPU_FLUSHES) as u64);
+        write_u64_at(a + 40, st_get(pe, PE_GPU_COUNT) as u64);
+        write_u64_at(a + 48, st_get(pe, PE_GPU_W2) as u64);
+        write_u64_at(a + 56, st_get(pe, PE_GPU_H2) as u64);
+        write_u64_at(a + 64, st_get(pe, PE_GPU_PREF_W2) as u64);
+        write_u64_at(a + 72, st_get(pe, PE_GPU_PREF_H2) as u64);
+        return 0;
+    }
+    if op == 1 {
+        if cur_uid(sched) != 0 {
+            return ERR_PERM;
+        }
+        let owner = st_get(pe, PE_FB_OWNER);
+        if owner != 0 && owner - 1 != cur {
+            if st_get(sched, task_word(owner - 1, TASK_STATE)) != TASK_FINISHED {
+                return ERR_BUSY;
+            }
+        }
+        // Map the backing pages into the caller's tables (private
+        // PTs from pt_clone cover the FB window; leaf writes only).
+        let pml4 = task_pml4(sched, cur);
+        let fb = st_get(pe, PE_FB_PHYS);
+        let pages = (FB_MAX_W * FB_MAX_H * 4 + 4095) / 4096;
+        let mut i: usize = 0;
+        while i < pages {
+            if !pt_map_in(
+                pml4,
+                USER_FB_ADDR + i * 4096,
+                fb + i * 4096,
+                PTE_PRESENT_WRITE | PTE_USER,
+            ) {
+                return ERR_EIO;
+            }
+            i += 1;
+        }
+        if st_get(pe, PE_GPU_COUNT) == 2 {
+            let fb2 = st_get(pe, PE_FB2_PHYS);
+            i = 0;
+            while i < pages {
+                if !pt_map_in(
+                    pml4,
+                    USER_FB2_ADDR + i * 4096,
+                    fb2 + i * 4096,
+                    PTE_PRESENT_WRITE | PTE_USER,
+                ) {
+                    return ERR_EIO;
+                }
+                i += 1;
+            }
+        }
+        st_set(pe, PE_FB_OWNER, cur + 1);
+        return USER_FB_ADDR as i64;
+    }
+    if op == 2 {
+        if st_get(pe, PE_FB_OWNER) != cur + 1 {
+            return ERR_PERM;
+        }
+        let x = a & 65535;
+        let y = (a >> 16) & 65535;
+        let disp = (a >> 32) & 1;
+        let w = b & 65535;
+        let h = (b >> 16) & 65535;
+        if w == 0 || h == 0 || x + w > gpu_disp_w(pe, disp)
+            || y + h > gpu_disp_h(pe, disp)
+        {
+            return ERR_EINVAL;
+        }
+        if gpu_flush_rect_disp(pe, disp, x, y, w, h) {
+            return 0;
+        }
+        return ERR_EIO;
+    }
+    if op == 4 {
+        // Group 1: set scanout mode (FB owner only). The kernel
+        // rejects modes above the display's native mode.
+        if st_get(pe, PE_FB_OWNER) != cur + 1 {
+            return ERR_PERM;
+        }
+        let w = a & 65535;
+        let h = (a >> 16) & 65535;
+        let disp = (a >> 32) & 1;
+        if disp >= st_get(pe, PE_GPU_COUNT) {
+            return ERR_EINVAL;
+        }
+        if gpu_set_mode_disp(pe, disp, w, h) {
+            return 0;
+        }
+        return ERR_EINVAL;
+    }
+    if op == 5 {
+        // Modes query: allowed modes for a display, native
+        // first, then supported modes not exceeding native.
+        let disp = b & 1;
+        if disp >= st_get(pe, PE_GPU_COUNT) || !user_ptr_ok(sched, a, 80) {
+            return ERR_EINVAL;
+        }
+        let mut n: usize = 0;
+        let pw = gpu_disp_pref_w(pe, disp);
+        let ph = gpu_disp_pref_h(pe, disp);
+        if gpu_mode_allowed(pe, disp, pw, ph) {
+            write_u64_at(a + 8 + n * 16, pw as u64);
+            write_u64_at(a + 16 + n * 16, ph as u64);
+            n += 1;
+        }
+        // Supported table, largest first.
+        let mut mi: usize = 0;
+        while mi < 4 {
+            let mw = if mi == 0 {
+                1280usize
+            } else if mi == 1 {
+                1280usize
+            } else if mi == 2 {
+                1024usize
+            } else {
+                800usize
+            };
+            let mh = if mi == 0 {
+                800usize
+            } else if mi == 1 {
+                720usize
+            } else if mi == 2 {
+                768usize
+            } else {
+                600usize
+            };
+            if (mw != pw || mh != ph) && gpu_mode_allowed(pe, disp, mw, mh) {
+                write_u64_at(a + 8 + n * 16, mw as u64);
+                write_u64_at(a + 16 + n * 16, mh as u64);
+                n += 1;
+            }
+            mi += 1;
+        }
+        write_u64_at(a, n as u64);
+        return n as i64;
+    }
+    if op == 3 {
+        if st_get(pe, PE_FB_OWNER) == cur + 1 {
+            st_set(pe, PE_FB_OWNER, 0);
+            return 0;
+        }
+        return ERR_PERM;
+    }
+    ERR_EINVAL
+}
+

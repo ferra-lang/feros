@@ -45,7 +45,8 @@ fn term_feed(a: usize, buf: usize, len: usize) {
                 col += 1;
             }
             fs(a, F_TERM_COL, col);
-        } else if b >= 32u8 && b < 127u8 {
+        } else if b >= 32u8 && b != 127u8 {
+            // ASCII + UTF-8 bytes (Vietnamese echo).
             let col = fg(a, F_TERM_COL);
             if col >= 92 {
                 term_push_line(a);
@@ -59,8 +60,9 @@ fn term_feed(a: usize, buf: usize, len: usize) {
     }
     if fg(a, F_TERM_FOLLOW) == 1 {
         let total = fg(a, F_TERM_LINES) + 1;
-        if total > 28 {
-            fs(a, F_TERM_SCROLL, total - 28);
+        let rows = ((app_geo(a, 2, 3) - 116) / 16) as usize;
+        if total > rows {
+            fs(a, F_TERM_SCROLL, total - rows);
         } else {
             fs(a, F_TERM_SCROLL, 0);
         }
@@ -145,6 +147,15 @@ fn term_poll(a: usize) -> bool {
     false
 }
 
+fn term_send_bytes(a: usize, buf: usize, len: usize) {
+    if fg(a, F_TERM_STATE) != 2 || fg(a, F_TERM_EP) == 0 {
+        return;
+    }
+    let ep = fg(a, F_TERM_EP) - 1;
+    let _r = pipe_send_all(ep, buf, len);
+    fs(a, F_TERM_FOLLOW, 1);
+}
+
 fn term_send_line(a: usize) {
     if fg(a, F_TERM_STATE) != 2 || fg(a, F_TERM_EP) == 0 {
         return;
@@ -161,14 +172,16 @@ fn term_send_line(a: usize) {
 }
 
 fn draw_terminal(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
-    draw_window_frame(a, &mut *fb, font, theme, 0, "Terminal");
+    draw_window_frame(a, &mut *fb, font, theme, 2, 0, "Terminal");
     let r = ctrl_rect(a, C_TERM_OUT);
     let x = rect_x(r);
     let y = rect_y(r);
-    fb_fill_rect(&mut *fb, x, y, 752, 460, theme.input_bg);
-    fb_rect(&mut *fb, x, y, 752, 460, theme.input_border);
-    if fg(a, F_FOCUS) == C_TERM_OUT {
-        fb_rect(&mut *fb, x + 1, y + 1, 750, 458, rgb(255, 255, 255));
+    let w = rect_w(r);
+    let h = rect_h(r);
+    fb_fill_rect(&mut *fb, x, y, w, h, theme.input_bg);
+    fb_rect(&mut *fb, x, y, w, h, theme.input_border);
+    if fg(a, F_FOCUS) == C_TERM_OUT || fg(a, F_FOCUS) == C_TERM_IN {
+        fb_rect(&mut *fb, x + 1, y + 1, w - 2, h - 2, rgb(255, 255, 255));
     }
     let state = fg(a, F_TERM_STATE);
     if state == 1 {
@@ -185,43 +198,103 @@ fn draw_terminal(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
         );
     }
     let lines = fg(a, F_TERM_LINES);
-    let total = lines + 1; // + current partial line (prompt)
+    let total = lines + 1;
     let scroll = fg(a, F_TERM_SCROLL);
+    let rows = ((h - 16) / 16) as usize;
     let mut row: usize = 0;
-    while row < 28 && scroll + row < total {
+    while row < rows && scroll + row < total {
         let idx = scroll + row;
         let p = if idx < lines {
             a + B_TERM_LINES + idx * 96
         } else {
             a + B_TERM_CUR
         };
-        draw_buf_mono(
-            &mut *fb,
-            font,
-            x + 8,
-            y + 8 + (row as i32) * 16,
-            p,
-            92,
-            theme.text_fg,
-        );
+        // Lines with UTF-8 render in Inter; plain ASCII keeps
+        // the monospace columns.
+        let mut has_utf8 = false;
+        let mut ci: usize = 0;
+        while ci < 96 && peek(p, ci) != 0u8 {
+            if peek(p, ci) >= 128u8 {
+                has_utf8 = true;
+            }
+            ci += 1;
+        }
+        if has_utf8 {
+            draw_buf(
+                &mut *fb,
+                font,
+                x + 8,
+                y + 12 + (row as i32) * 16,
+                p,
+                w - 24,
+                theme.text_fg,
+                1,
+            );
+        } else {
+            draw_buf_mono(
+                &mut *fb,
+                font,
+                x + 8,
+                y + 8 + (row as i32) * 16,
+                p,
+                92,
+                theme.text_fg,
+            );
+        }
         row += 1;
     }
     draw_scrollbar(
         &mut *fb,
         theme,
-        x + 744,
+        x + w - 8,
         y,
-        460,
+        h,
         total,
-        28,
+        rows,
         scroll,
     );
-    draw_input(a, &mut *fb, font, theme, C_TERM_IN, a + B_TERM_INPUT, false);
+    // Status/input strip: raw PTY, echo comes from the kernel.
+    let ir = ctrl_rect(a, C_TERM_IN);
+    fb_fill_rect(
+        &mut *fb,
+        rect_x(ir),
+        rect_y(ir),
+        rect_w(ir),
+        rect_h(ir),
+        theme.input_bg,
+    );
+    fb_rect(
+        &mut *fb,
+        rect_x(ir),
+        rect_y(ir),
+        rect_w(ir),
+        rect_h(ir),
+        theme.input_border,
+    );
+    let hint = a + B_LINE;
+    let mut off = buf_put_str(hint, 0, "PTY  ");
+    off = buf_put_str(hint, off, ime_label(a));
+    off = buf_put_str(
+        hint,
+        off,
+        "  Ctrl-C interrupt  Ctrl-Z stop  F9 Vietnamese",
+    );
+    draw_buf(
+        &mut *fb,
+        font,
+        rect_x(ir) + 8,
+        rect_y(ir) + 9,
+        hint,
+        rect_w(ir) - 16,
+        theme.title_fg_unfocused,
+        1,
+    );
 }
 
 fn term_scroll_by(a: usize, delta: i32) {
     let total = fg(a, F_TERM_LINES) + 1;
-    let max_off = if total > 28 { total - 28 } else { 0 };
+    let rows = ((app_geo(a, 2, 3) - 116) / 16) as usize;
+    let max_off = if total > rows { total - rows } else { 0 };
     let mut off = fg(a, F_TERM_SCROLL) as i32 + delta;
     if off < 0 {
         off = 0;

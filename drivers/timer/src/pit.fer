@@ -1,0 +1,14 @@
+// ---- F4: timer driver (PIT) ----
+// The PIT is the F2 timer (pit_init: channel 0, mode 3,
+// divisor 11932 -> 99.998 Hz); the driver formalises it with
+// the common interface: init = pit_init, read = timer_ticks,
+// interrupt = vector 32 (the handler counts the tick and
+// schedules). timer_hz reports the nominal rate.
+fn timer_ticks(sched: usize) -> usize {
+    st_get(sched, ST_TICKS)
+}
+
+fn timer_hz() -> usize {
+    100
+}
+

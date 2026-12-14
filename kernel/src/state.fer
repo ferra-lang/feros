@@ -1,0 +1,187 @@
+// ---- F2: raw state-page access ----
+
+fn st_get(base: usize, idx: usize) -> usize {
+    read_usize_at(base + idx * 8)
+}
+
+fn st_set(base: usize, idx: usize, v: usize) {
+    write_usize_at(base + idx * 8, v);
+}
+
+fn task_word(id: usize, field: usize) -> usize {
+    ST_TASKS + id * TASK_STRIDE + field
+}
+
+// Phase C: per-task array access (TA_* bases, indexed by task id).
+fn ta_get(sched: usize, base: usize, id: usize) -> usize {
+    st_get(sched, base + id)
+}
+
+fn ta_set(sched: usize, base: usize, id: usize, v: usize) {
+    st_set(sched, base + id, v);
+}
+
+// Phase C: the page-table root a task runs on. Kernel tasks and
+// the embedded test programs share the kernel tables (TA_PML4 0);
+// every ELF-loaded process gets its own cloned tables, so several
+// programs can live at USER_LOAD_BASE at once (before Phase C the
+// single shared mapping meant a second exec overwrote the first
+// program's image — httpd included).
+fn task_pml4(sched: usize, id: usize) -> usize {
+    let p = ta_get(sched, TA_PML4, id);
+    if p != 0 {
+        return p;
+    }
+    st_get(sched, ST_PT_PML4)
+}
+
+fn cur_uid(sched: usize) -> usize {
+    ta_get(sched, TA_UID, st_get(sched, ST_CURRENT))
+}
+
+fn cur_gid(sched: usize) -> usize {
+    ta_get(sched, TA_GID, st_get(sched, ST_CURRENT))
+}
+
+fn cur_proc(sched: usize) -> usize {
+    ta_get(sched, TA_PROC, st_get(sched, ST_CURRENT))
+}
+
+// Phase C: record who is calling into the VFS (permission checks
+// and fd ownership read these words). Syscall paths set them from
+// the calling task; main-context paths set root/process 0.
+fn vfs_set_caller(vfs: usize, uid: usize, gid: usize, proc_id: usize) {
+    st_set(vfs, VFS_CUR_UID, uid);
+    st_set(vfs, VFS_CUR_GID, gid);
+    st_set(vfs, VFS_CUR_PROC, proc_id);
+}
+
+fn vfs_set_caller_task(sched: usize, vfs: usize, id: usize) {
+    vfs_set_caller(
+        vfs,
+        ta_get(sched, TA_UID, id),
+        ta_get(sched, TA_GID, id),
+        ta_get(sched, TA_PROC, id),
+    );
+}
+
+// Address of the assembly-owned word holding the scheduler state
+// page address (kernel/isr.s: sched_state_ptr). The Ferra kernel
+// writes it once at boot; the interrupt stub reads it on every
+// interrupt and passes it to the handler as the 4th argument.
+// Tasks read it through sched_addr() below.
+fn sched_ptr_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        asm!("lea {0}, sched_state_ptr", out("rax") v);
+    }
+    v
+}
+
+fn sched_addr() -> usize {
+    read_usize_at(sched_ptr_addr())
+}
+
+fn publish_sched_addr(addr: usize) {
+    write_usize_at(sched_ptr_addr(), addr);
+}
+
+// ---- F2: port I/O, control registers, interrupts ----
+
+fn outb(port: u16, v: u8) {
+    // SAFETY: ring-0 port I/O; port/value are kernel-chosen, no user data.
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") v);
+    }
+}
+
+fn inb(port: u16) -> u8 {
+    let mut v: u8 = 0;
+    // SAFETY: ring-0 port I/O; port/value are kernel-chosen, no user data.
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") v);
+    }
+    v
+}
+
+// F4: 16-bit and 32-bit port I/O (PCI config space, virtio
+// queue registers). Same shape as inb/outb (probe-verified).
+fn inw(port: u16) -> u16 {
+    let mut v: u16 = 0;
+    // SAFETY: ring-0 port I/O; port/value are kernel-chosen, no user data.
+    unsafe {
+        asm!("in ax, dx", in("dx") port, out("ax") v);
+    }
+    v
+}
+
+fn outw(port: u16, v: u16) {
+    // SAFETY: ring-0 port I/O; port/value are kernel-chosen, no user data.
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") v);
+    }
+}
+
+fn inl(port: u16) -> u32 {
+    let mut v: u32 = 0;
+    // SAFETY: ring-0 port I/O; port/value are kernel-chosen, no user data.
+    unsafe {
+        asm!("in eax, dx", in("dx") port, out("eax") v);
+    }
+    v
+}
+
+fn outl(port: u16, v: u32) {
+    // SAFETY: ring-0 port I/O; port/value are kernel-chosen, no user data.
+    unsafe {
+        asm!("out dx, eax", in("dx") port, in("eax") v);
+    }
+}
+
+fn read_cr3() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: ring-0 control-register access; value is a kernel page-table/fault address.
+    unsafe {
+        asm!("mov {0}, cr3", out("rax") v);
+    }
+    v
+}
+
+fn read_cr2() -> usize {
+    // CR2 holds the faulting linear address after a page fault.
+    let mut v: usize = 0;
+    // SAFETY: ring-0 control-register access; value is a kernel page-table/fault address.
+    unsafe {
+        asm!("mov {0}, cr2", out("rax") v);
+    }
+    v
+}
+
+fn enable_interrupts() {
+    // SAFETY: ring-0 sti; interrupt/halt state is kernel-managed here.
+    unsafe {
+        asm!("sti");
+    }
+}
+
+// F6: disable interrupts. Only used for the short check-and-set
+// in vfs_lock_acquire_main (main's context, where interrupts are
+// normally enabled); never used inside the syscall handler, which
+// already runs with interrupts disabled.
+fn disable_interrupts() {
+    // SAFETY: ring-0 cli; interrupt/halt state is kernel-managed here.
+    unsafe {
+        asm!("cli");
+    }
+}
+
+fn halt_once() {
+    // One hlt: sleep until the next interrupt, then continue.
+    // (The timer tick wakes the CPU at most 10 ms later.)
+    // SAFETY: ring-0 hlt; interrupt/halt state is kernel-managed here.
+    unsafe {
+        asm!("hlt");
+    }
+}
+

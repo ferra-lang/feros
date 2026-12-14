@@ -1,0 +1,299 @@
+// ---- F4: drivers (M5) ----
+// Driver state lives in one PMM page (see ST_DRV): a flat block
+// of words plus two byte ring buffers, the same flat pattern as
+// the scheduler state (F2 D4) — no struct behind a raw pointer,
+// so the interrupt handler can use it without borrowing it.
+// Word indices 0-15 are scalars; the serial ring is 256 bytes at
+// byte offset 128 (words 16-47) and the keyboard ring is 128
+// bytes at byte offset 384 (words 48-63); virtio-blk scalars
+// start at word 64.
+const DRV_SER_HEAD: usize = 0; // serial RX ring: read index
+const DRV_SER_TAIL: usize = 1; // serial RX ring: write index
+const DRV_SER_DROPPED: usize = 2; // serial bytes dropped (ring full)
+const DRV_KBD_HEAD: usize = 3; // keyboard ring: read index
+const DRV_KBD_TAIL: usize = 4; // keyboard ring: write index
+const DRV_KBD_SHIFT: usize = 5; // 1 = a shift key is held
+const DRV_KBD_CAPS: usize = 6; // 1 = caps lock is on
+const DRV_KBD_DROPPED: usize = 7; // keyboard bytes dropped (ring full)
+const DRV_KBD_EXT: usize = 8; // 1 = a 0xE0 extended prefix is pending
+const DRV_KBD_CTRL: usize = 9; // Group 1: 1 = a Ctrl key is held
+const SER_RING_OFF: usize = 128; // serial ring byte offset in the driver page
+const SER_RING_LEN: usize = 256; // serial ring size in bytes
+const KBD_RING_OFF: usize = 384; // keyboard ring byte offset in the driver page
+const KBD_RING_LEN: usize = 128; // keyboard ring size in bytes
+const DRV_BLK_BASE: usize = 64; // virtio-blk I/O base port (0 = not found)
+const DRV_BLK_QSIZE: usize = 65; // virtqueue size (descriptors)
+const DRV_BLK_QUEUE: usize = 66; // virtqueue page address (desc+avail+used)
+const DRV_BLK_BUF: usize = 67; // request buffer page (header+data+status)
+const DRV_BLK_CAP: usize = 68; // disk capacity in 512-byte sectors
+const DRV_BLK_OK: usize = 69; // 1 = virtio-blk ready
+const DRV_BLK_IRQ: usize = 70; // PCI interrupt line (info only; polled)
+const DRV_BLK_USED: usize = 71; // last used-ring index seen
+const DRV_BLK_AVAIL: usize = 72; // next available-ring index to publish
+const DRV_BLK_TIMEOUTS: usize = 73; // F5: blk_rw poll timeouts (host-jitter flake counter)
+const DRV_BLK_MAXPOLL: usize = 74; // F5: high-water mark of blk_rw poll iterations
+const DRV_BLK_KIND: usize = 75; // Group 4: 0 virtio-blk, 1 AHCI, 2 NVMe
+const DRV_HW: usize = 76; // Group 4: hardware-driver state page (0 = none)
+const DRV_NET_KIND: usize = 77; // Group 4: 0 virtio-net, 1 e1000
+// Group 4 hardware state page word indices (one PMM page
+// shared by the real-hardware drivers; see DRV_HW).
+const HW_AHCI_BASE: usize = 0; // ABAR MMIO address
+const HW_AHCI_PORT: usize = 1; // port with the SATA disk
+const HW_AHCI_CLB: usize = 2; // command list page
+const HW_AHCI_FB: usize = 3; // received FIS page
+const HW_AHCI_CT: usize = 4; // command table page
+const HW_BOUNCE: usize = 5; // 1-page DMA bounce buffer (storage)
+const HW_NVME_BASE: usize = 8; // BAR0 MMIO address
+const HW_NVME_STRIDE: usize = 9; // doorbell stride bytes
+const HW_NVME_ASQ: usize = 10; // admin submission queue page
+const HW_NVME_ACQ: usize = 11; // admin completion queue page
+const HW_NVME_SQ: usize = 12; // I/O submission queue page
+const HW_NVME_CQ: usize = 13; // I/O completion queue page
+const HW_NVME_ASQ_TAIL: usize = 14;
+const HW_NVME_ACQ_HEAD: usize = 15;
+const HW_NVME_ACQ_PHASE: usize = 16;
+const HW_NVME_SQ_TAIL: usize = 17;
+const HW_NVME_CQ_HEAD: usize = 18;
+const HW_NVME_CQ_PHASE: usize = 19;
+const HW_NVME_CID: usize = 20;
+const HW_E1000_BASE: usize = 24; // BAR0 MMIO address
+const HW_E1000_RXDESC: usize = 25; // RX descriptor ring page
+const HW_E1000_TXDESC: usize = 26; // TX descriptor ring page
+const HW_E1000_RX_TAIL: usize = 27; // next RX descriptor to collect
+const HW_E1000_TX_TAIL: usize = 28; // next TX descriptor to use
+const HW_USB_BASE: usize = 32; // xHCI BAR0 MMIO address
+const HW_USB_OP: usize = 33; // xHCI operational registers
+const HW_USB_RUNTIME: usize = 34;
+const HW_USB_DOORBELL: usize = 35;
+const HW_USB_DCBAA: usize = 36;
+const HW_USB_CMD_RING: usize = 37;
+const HW_USB_CMD_TAIL: usize = 38;
+const HW_USB_CMD_CYCLE: usize = 39;
+const HW_USB_EVT_RING: usize = 40;
+const HW_USB_EVT_HEAD: usize = 41;
+const HW_USB_EVT_CYCLE: usize = 42;
+const HW_USB_ERST: usize = 43;
+const HW_USB_CTX: usize = 44; // device/input context pages base
+const HW_USB_PORTS: usize = 45;
+const HW_USB_SLOTS: usize = 46;
+const HW_USB_DEVICES: usize = 47; // HID devices configured
+const HW_USB_ARENA: usize = 48; // xHCI allocation arena base
+const HW_USB_ARENA_OFF: usize = 49; // next arena page index
+const HW_USB_TABLE: usize = 50; // HID device table page
+const HW_USB_CAPS: usize = 51; // caps lock state
+const HW_USB_CTX_SIZE: usize = 52; // context size bytes (32/64)
+const HW_GOP_BASE: usize = 64; // GOP framebuffer physical address
+const HW_GOP_PITCH: usize = 65; // bytes per scanline
+const HW_GOP_W: usize = 66;
+const HW_GOP_H: usize = 67;
+const HW_GOP_FMT: usize = 68; // 0 RGBX, 1 BGRX
+// F7: virtio-net + TCP/IP state (driver page words 80-271).
+const DRV_NET_BASE: usize = 80; // virtio-net I/O base port
+const DRV_NET_QSIZE_RX: usize = 81;
+const DRV_NET_Q_RX: usize = 82; // RX virtqueue page
+const DRV_NET_QSIZE_TX: usize = 83;
+const DRV_NET_Q_TX: usize = 84; // TX virtqueue page
+const DRV_NET_RXBUFS: usize = 85; // 32 x 2048-byte RX buffers (16 pages, Phase A)
+const DRV_NET_TXBUF: usize = 86; // TX staging page (one frame)
+const DRV_NET_SOCKBUFS: usize = 87; // 8 pages: per-socket RX+TX
+const DRV_NET_RX_AVAIL: usize = 88;
+const DRV_NET_RX_USED: usize = 89;
+const DRV_NET_TX_AVAIL: usize = 90;
+const DRV_NET_TX_USED: usize = 91;
+const DRV_NET_MAC_LO: usize = 92; // guest MAC packed into a u64
+const DRV_NET_OK: usize = 93; // 1 = virtio-net ready
+const DRV_NET_IRQ: usize = 94; // PCI interrupt line (info only; polled)
+const DRV_NET_LINK: usize = 95; // 1 = link up (config status bit 0)
+const DRV_NET_RX_COUNT: usize = 96; // frames received
+const DRV_NET_TX_COUNT: usize = 97; // frames transmitted
+const DRV_NET_DROPPED: usize = 98; // frames dropped (bad checksum etc.)
+const DRV_NET_BUSY: usize = 99; // TX/RX lock (try-lock, never blocking)
+const DRV_NET_ITERS: usize = 100; // net_poll calls (diagnostic)
+const DRV_NET_TX_ID: usize = 101; // IP identification counter
+const DRV_NET_SEQ: usize = 102; // TCP initial-sequence counter
+const DRV_NET_PING_ID: usize = 103;
+const DRV_NET_PING_SEQ: usize = 104;
+const DRV_NET_PING_OK: usize = 105; // 1 = matching echo reply arrived
+const DRV_NET_PING_TICK: usize = 106;
+const DRV_NET_ARP_REQ: usize = 107; // IP of the pending ARP request
+const DRV_NET_ARP_WAIT: usize = 108; // 0 idle, 1 waiting, 2 reply in cache
+const DRV_NET_TX_TIMEOUTS: usize = 109; // TX used-ring poll timeouts
+const DRV_NET_RX_OVERRUN: usize = 110; // RX descriptors with a bad id/length
+const DRV_NET_ARP_VICTIM: usize = 111; // ARP cache round-robin victim
+const DRV_NET_ARP: usize = 112; // ARP cache: 8 entries x 4 words
+const DRV_NET_ARP_STRIDE: usize = 4;
+const DRV_NET_SOCKS: usize = 144; // sockets: 8 x 32 words (F8: was 4)
+const DRV_NET_RXQ: usize = 400; // RX queue: 32 entries x 2 words (desc id, length)
+const DRV_NET_RXQ_HEAD: usize = 464; // process index (main context)
+const DRV_NET_RXQ_TAIL: usize = 465; // collect index (any context)
+const DRV_FW_COUNT: usize = 466; // Phase C firewall: rule count
+const DRV_FW_RULES: usize = 467; // 40 rules: proto | port<<8 | allow<<24
+const DRV_FW_DROPPED: usize = 507; // inbound packets dropped by firewall
+const DRV_FW_LOADED: usize = 508; // 1 = /etc/firewall parsed at least once
+const DRV_PD: usize = 509; // Phase D: pointer to Phase D state page (0 = none)
+const DRV_PE: usize = 510; // Phase E: pointer to Phase E state (2 pages, 0 = none)
+// Phase E state page word indices (page 0; shm/pipe tables and
+// pipe name storage live in page 1 — see PE_SHM / PE_PIPE below).
+const PE_GPU_OK: usize = 0; // 1 = virtio-gpu ready, scanout live
+const PE_GPU_COMMON: usize = 1; // modern common-config MMIO address
+const PE_GPU_NOTIFY: usize = 2; // notify MMIO base
+const PE_GPU_NOTIFY_MULT: usize = 3; // notify_off_multiplier
+const PE_GPU_DESC: usize = 4; // controlq descriptor table page
+const PE_GPU_AVAIL: usize = 5; // controlq available ring page
+const PE_GPU_USED: usize = 6; // controlq used ring page
+const PE_GPU_QSIZE: usize = 7;
+const PE_GPU_AVAIL_IDX: usize = 8; // next avail index to publish
+const PE_GPU_USED_SEEN: usize = 9; // last used index seen
+const PE_GPU_CMD: usize = 10; // command buffer page
+const PE_GPU_RESP: usize = 11; // response buffer page
+const PE_FB_PHYS: usize = 12; // framebuffer backing (contiguous pages)
+const PE_FB_OWNER: usize = 13; // owning task id + 1 (0 = unclaimed)
+const PE_GPU_PREF_W: usize = 14; // display-info preferred width
+const PE_GPU_PREF_H: usize = 15; // display-info preferred height
+const PE_GPU_FLUSHES: usize = 16; // transfer+flush pairs issued
+const PE_GPU_DEV: usize = 17; // PCI device slot found
+const PE_GPU_QNOTIFY_OFF: usize = 18; // controlq queue_notify_off
+const PE_GPU_W: usize = 19; // Group 1: current scanout width
+const PE_GPU_H: usize = 20; // Group 1: current scanout height
+const PE_GPU_RES: usize = 21; // Group 1: current resource id (1 or 2)
+const PE_GPU_COUNT: usize = 22; // displays: enabled scanouts (1 or 2)
+const PE_GPU_W2: usize = 23; // second display current width
+const PE_GPU_H2: usize = 24; // second display current height
+const PE_GPU_PREF_W2: usize = 25; // second display native width
+const PE_GPU_PREF_H2: usize = 26; // second display native height
+const PE_GPU_RES2: usize = 27; // second display resource id (3 or 4)
+const PE_FB2_PHYS: usize = 28; // second framebuffer backing
+const PE_GPU_VW: usize = 29; // virtual desktop width (side by side)
+const PE_GPU_VH: usize = 30; // virtual desktop height (max)
+const PE_GPU_CURDEV: usize = 31; // current GPU device (0/1); dev2 queue fields at +100
+const PE_GPU2_OK: usize = 100; // second virtio-gpu device present
+const PE_IN_OK: usize = 32; // 1 = virtio-input tablet ready
+const PE_IN_COMMON: usize = 33;
+const PE_IN_NOTIFY: usize = 34;
+const PE_IN_NOTIFY_MULT: usize = 35;
+const PE_IN_DESC: usize = 36; // eventq descriptor table page
+const PE_IN_AVAIL: usize = 37;
+const PE_IN_USED: usize = 38;
+const PE_IN_QSIZE: usize = 39;
+const PE_IN_AVAIL_IDX: usize = 40;
+const PE_IN_USED_SEEN: usize = 41;
+const PE_IN_BUFS: usize = 42; // event buffer pages (64 x 8-byte events)
+const PE_IN_OWNER: usize = 43; // input-owning task id + 1 (0 = none)
+const PE_IN_X: usize = 44; // last absolute X (0..32767 device units)
+const PE_IN_Y: usize = 45; // last absolute Y
+const PE_IN_BUTTONS: usize = 46; // button bitmask (bit0 left, 1 right, 2 middle)
+const PE_IN_EVENTS: usize = 47; // tablet events delivered
+const PE_IN_KBD_EVENTS: usize = 48; // PS/2 keys rerouted to input owner
+const PE_IN_DEV: usize = 49; // PCI device slot found
+const PE_IN_QNOTIFY_OFF: usize = 50;
+const PE_GPU_KIND: usize = 51; // Group 4: 0 virtio-gpu, 1 GOP
+const PE_GOP_BASE: usize = 52; // GOP framebuffer physical address
+const PE_GOP_PITCH: usize = 53; // GOP bytes per scanline
+const PE_GOP_FMT: usize = 54; // GOP pixel format: 0 RGBX, 1 BGRX
+const PE_SHM: usize = 512; // shm table in page 1: 4 slots x 8 words
+const PE_SHM_STRIDE: usize = 8;
+// shm slot fields: 0 state (0 free, 1 live), 1 phys, 2 pages,
+// 3 owner uid, 4 owner task + 1, 5 mapped-by task bitmap,
+// 6 size bytes, 7 generation (bumped on destroy/recreate)
+const PE_PIPE: usize = 544; // pipe channels: 8 x 16 words
+const PE_PIPE_STRIDE: usize = 16;
+// pipe channel fields: 0 state (0 free, 1 listening, 2 connected,
+// 3 pending-accept), 1 buf page (2 rings x 2048), 2 head0,
+// 3 tail0, 4 count0, 5 head1, 6 tail1, 7 count1,
+// 8 listener task + 1, 9 listener uid, 10 side0 task + 1,
+// 11 side1 task + 1, 12 side0 closed, 13 side1 closed
+const PE_EP: usize = 672; // endpoints: 16 x 8 words
+const PE_EP_STRIDE: usize = 8;
+// endpoint fields: 0 state (0 free, 1 listen, 2 connected),
+// 1 channel, 2 side (0/1, 2 = listener), 3 owner task + 1, 4 uid
+const PE_NAMES: usize = 6144; // byte offset in PE state: 16 names x 32 bytes
+// Phase D state page word indices (separate PMM page; the driver
+// page itself is full at word 509).
+const PD_IP: usize = 0; // current IPv4 address (static default, DHCP may replace)
+const PD_GW: usize = 1;
+const PD_MASK: usize = 2;
+const PD_DNS: usize = 3;
+const PD_LEASE: usize = 4; // DHCP lease seconds (0 = static)
+const PD_DHCP_SERVER: usize = 5;
+const PD_CFG_SOURCE: usize = 6; // 0 = static, 1 = DHCP
+const PD_RNG_STATE: usize = 7; // fallback xorshift state
+const PD_RNG_SOURCE: usize = 8; // 0 unknown, 1 RDRAND, 2 fallback xorshift
+const PD_BANS: usize = 16; // 8 bans x 2 words (ip, expiry tick)
+const PD_NEIGH: usize = 32; // IPv6 neighbor cache: 8 x 4 words (hi, lo, mac, valid)
+const PD_V6_HI: usize = 64; // our link-local address, high 64 bits
+const PD_V6_LO: usize = 65; // our link-local address, low 64 bits (EUI-64 from MAC)
+const PD_ND_HI: usize = 66; // pending neighbor solicitation target
+const PD_ND_LO: usize = 67;
+const PD_ND_WAIT: usize = 68; // 0 idle, 1 waiting, 2 resolved
+const PD_BAN_DROPPED: usize = 69; // packets dropped by the ban list
+const PD_V6_GHI: usize = 70; // Group 2 SLAAC global address hi (0 = none)
+const PD_V6_GLO: usize = 71; // SLAAC global lo (EUI-64 IID)
+const PD_V6_GW_HI: usize = 72; // default router (RA source) hi
+const PD_V6_GW_LO: usize = 73; // default router lo
+const PD_V6_PLEN: usize = 74; // SLAAC prefix length (64)
+const PD_V6_VALID_UNTIL: usize = 75; // tick when global addr expires
+const PD_V6_PREF_UNTIL: usize = 76; // tick when preferred lifetime ends
+const PD_RX6_DST_HI: usize = 77; // dst of frame being RX-processed (TCP csum)
+const PD_RX6_DST_LO: usize = 78;
+const NET_RX_BUFS: usize = 32; // Phase A: was 8 (see PHASE-A.md: a burst of
+// 4 connections is 8+ frames and filled every RX buffer between polls)
+const NET_MAX_SOCKS: usize = 8; // F8: was 4 (see F8.md D1)
+const NET_SOCK_STRIDE: usize = 32;
+const NET_IP: usize = 167772687; // 10.0.2.15: static guest address
+const NET_GW: usize = 167772674; // 10.0.2.2: gateway / slirp host
+const NET_MASK: usize = 4294967040; // 255.255.255.0
+const NET_BCAST_IP: usize = 4294967295; // 255.255.255.255
+const ETH_ARP: usize = 2054; // 0x0806
+const ETH_IP: usize = 2048; // 0x0800
+const ETH_IP6: usize = 34525; // 0x86DD Phase D IPv6
+const TCP_CLOSED: usize = 0;
+const TCP_LISTEN: usize = 1;
+const TCP_SYN_SENT: usize = 2;
+const TCP_SYN_RCVD: usize = 3;
+const TCP_ESTABLISHED: usize = 4;
+const TCP_CLOSE_WAIT: usize = 5;
+const TCP_FIN_WAIT: usize = 7; // Phase A: FIN sent, socket kept until the
+// FIN (and any unacked data before it) is ACKed or retransmits run out
+const SK_UDP: usize = 6; // UDP socket state (distinct from CLOSED)
+const SK_STATE: usize = 0;
+const SK_TYPE: usize = 1;
+const SK_LPORT: usize = 2;
+const SK_RIP: usize = 3;
+const SK_RPORT: usize = 4;
+const SK_SND_NXT: usize = 5;
+const SK_SND_UNA: usize = 6;
+const SK_RCV_NXT: usize = 7;
+const SK_RX_BUF: usize = 8;
+const SK_RX_LEN: usize = 9;
+const SK_RX_OFF: usize = 10;
+const SK_TX_BUF: usize = 11;
+const SK_TX_LEN: usize = 12; // unacked bytes (retransmit source)
+const SK_TX_TICK: usize = 13; // last TX tick (retransmit timer)
+const SK_TX_ITERS: usize = 14;
+const SK_RETRIES: usize = 15;
+const SK_ERR: usize = 16;
+const SK_PARENT: usize = 17; // listen socket owning this child (NET_MAX_SOCKS = none)
+const SK_RMAC: usize = 18; // peer MAC packed (recorded, unused)
+const SK_OWNER: usize = 19; // Phase C: owning process id + 1 (0 = none/kernel)
+const SK_FAMILY: usize = 20; // Phase D: AF_INET or AF_INET6
+const SK_RIP6_HI: usize = 21; // Phase D: peer IPv6 high 64
+const SK_RIP6_LO: usize = 22; // Phase D: peer IPv6 low 64
+const SK_BIND_FLAGS: usize = 23; // Phase D: bit0 = broadcast send, source 0.0.0.0 (DHCP)
+
+// F4 device ports (all decimal; Ferra has no hex literals).
+const COM1_IER: u16 = 1017; // 0x3F9: interrupt enable register
+const COM1_MCR: u16 = 1020; // 0x3FC: modem control register
+const KBD_DATA: u16 = 96; // 0x60: PS/2 data port
+const KBD_STATUS: u16 = 100; // 0x64: PS/2 status / command port
+const PCI_ADDR: u16 = 3320; // 0xCF8: PCI config address port
+const PCI_DATA: u16 = 3324; // 0xCFC: PCI config data port
+const KBD_VECTOR: usize = 33; // IRQ1 (PS/2 keyboard) -> vector 33
+const SER_VECTOR: usize = 36; // IRQ4 (COM1 serial) -> vector 36
+const BLK_SECTOR: usize = 512; // virtio-blk sector size in bytes
+const BLK_MAX_SECTORS: usize = 8; // max sectors per disk syscall (4 KiB)
+
+// Page-fault test: an address beyond the identity map (MAX_MAP
+// is 16 GiB), never mapped by anything: 20 GiB. (Phase A: was
+// 0x50000000, which is mapped RAM once >1 GiB is identity-mapped.)
+const PF_TEST_ADDR: usize = 21474836480;
+

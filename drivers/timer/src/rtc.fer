@@ -1,0 +1,69 @@
+// ---- Phase C: wall clock (CMOS RTC) ----
+// Read the CMOS RTC once at boot (ports 0x70/0x71, BCD, UTC as
+// QEMU presents it) and remember epoch + tick; SYS_TIME then
+// advances by ticks. No NTP yet — documented in PHASE-C.md.
+// Returns epoch seconds, or 0 when the RTC looks absent.
+fn rtc_read_epoch(sched: usize) -> usize {
+    // Wait out any update-in-progress (status A bit 7), bounded.
+    let mut tries: usize = 0;
+    loop {
+        outb(112u16, 10u8);
+        let a = inb(113u16);
+        if a & 128u8 == 0u8 || tries > 100000 {
+            break;
+        }
+        tries += 1;
+    }
+    let mut vals: [usize; 7] = [0, 0, 0, 0, 0, 0, 0];
+    let regs: [u8; 7] = [0u8, 2u8, 4u8, 7u8, 8u8, 9u8, 50u8];
+    let mut i: usize = 0;
+    while i < 7 {
+        outb(112u16, regs[i]);
+        let b = inb(113u16);
+        vals[i] = ((b >> 4) as usize) * 10 + (b & 15u8) as usize;
+        i += 1;
+    }
+    let sec = vals[0];
+    let min = vals[1];
+    let hour = vals[2];
+    let day = vals[3];
+    let month = vals[4];
+    let mut year = vals[5];
+    if vals[6] >= 19 && vals[6] <= 21 {
+        year += vals[6] * 100;
+    } else {
+        year += 2000;
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 60 {
+        return 0;
+    }
+    // Days since 1970-01-01 (civil calendar arithmetic).
+    let mut days: usize = 0;
+    let mut y: usize = 1970;
+    while y < year {
+        days += if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
+            366
+        } else {
+            365
+        };
+        y += 1;
+    }
+    let mdays: [usize; 12] = [
+        31, 28, 31, 30, 31, 30, 31, 31,
+        30, 31, 30, 31,
+    ];
+    let mut m: usize = 1;
+    while m < month {
+        days += mdays[m - 1];
+        if m == 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+            days += 1;
+        }
+        m += 1;
+    }
+    days += day - 1;
+    let epoch = days * 86400 + hour * 3600 + min * 60 + sec;
+    st_set(sched, ST_RTC_EPOCH, epoch);
+    st_set(sched, ST_RTC_TICK, st_get(sched, ST_TICKS));
+    epoch
+}
+

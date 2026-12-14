@@ -1,0 +1,32 @@
+// ---- Self-test runner ----
+
+struct TestRun {
+    passed: usize,
+    failed: usize,
+}
+
+impl TestRun {
+    fn check(&mut self, name: &str, cond: bool) {
+        if cond {
+            self.passed += 1;
+            serial_write("PASS ");
+        } else {
+            self.failed += 1;
+            serial_write("FAIL ");
+        }
+        serial_write(name);
+        serial_write("\r\n");
+    }
+
+    // A test that does not apply on this boot (no device, no
+    // input): counted as passed, but printed as SKIP so the
+    // gate can tell it apart from a real pass. The caller also
+    // bumps its own skipped counter for the summary line.
+    fn skip(&mut self, name: &str) {
+        self.passed += 1;
+        serial_write("SKIP ");
+        serial_write(name);
+        serial_write("\r\n");
+    }
+}
+

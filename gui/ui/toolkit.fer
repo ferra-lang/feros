@@ -954,6 +954,8 @@ struct Fb {
     cy: i32,
     cw: i32,
     ch: i32,
+    ox: i32, // drawing origin offset (shell canvas layout)
+    oy: i32,
 }
 
 const MASK32: u32 = 4294967295u32;
@@ -989,6 +991,8 @@ fn fb_new(w: i32, h: i32) -> Fb {
         cy: 0,
         cw: fw,
         ch: fh,
+        ox: 0,
+        oy: 0,
     };
 }
 
@@ -996,10 +1000,10 @@ fn fb_new(w: i32, h: i32) -> Fb {
 // framebuffer). Widgets use this for scroll-view and window-body
 // clipping; fb_reset_clip restores the full framebuffer.
 fn fb_set_clip(fb: &mut Fb, x: i32, y: i32, w: i32, h: i32) {
-    let mut x0 = x;
-    let mut y0 = y;
-    let mut x1 = x + w;
-    let mut y1 = y + h;
+    let mut x0 = x + fb.ox;
+    let mut y0 = y + fb.oy;
+    let mut x1 = x + fb.ox + w;
+    let mut y1 = y + fb.oy + h;
     if x0 < 0 {
         x0 = 0;
     }
@@ -1041,6 +1045,8 @@ fn fb_clear(fb: &mut Fb, colour: u32) {
 
 // Set one pixel (clipped to the framebuffer and the clip rect).
 fn fb_set(fb: &mut Fb, x: i32, y: i32, colour: u32) {
+    let x = x + fb.ox;
+    let y = y + fb.oy;
     if x >= fb.cx && x < fb.cx + fb.cw && y >= fb.cy && y < fb.cy + fb.ch {
         fb.px[y * fb.w + x] = colour & MASK32;
     }
@@ -1056,10 +1062,10 @@ fn fb_get(fb: &Fb, x: i32, y: i32) -> u32 {
 
 // Filled rectangle (clipped; negative w/h draws nothing).
 fn fb_fill_rect(fb: &mut Fb, x: i32, y: i32, w: i32, h: i32, colour: u32) {
-    let mut x0 = x;
-    let mut y0 = y;
-    let mut x1 = x + w;
-    let mut y1 = y + h;
+    let mut x0 = x + fb.ox;
+    let mut y0 = y + fb.oy;
+    let mut x1 = x + fb.ox + w;
+    let mut y1 = y + fb.oy + h;
     if x0 < 0 {
         x0 = 0;
     }
@@ -1179,8 +1185,8 @@ fn fb_blit_alpha(fb: &mut Fb, img: &PngImage, dx: i32, dy: i32) {
                 // Inline fb_get: a &mut Fb cannot be passed where
                 // &Fb is expected in Ferra (no reborrow).
                 let mut dst = 0u32;
-                let tx = dx + xx;
-                let ty = dy + yy;
+                let tx = dx + xx + fb.ox;
+                let ty = dy + yy + fb.oy;
                 if tx >= 0 && tx < fb.w && ty >= 0 && ty < fb.h {
                     dst = fb.px[ty * fb.w + tx];
                 }

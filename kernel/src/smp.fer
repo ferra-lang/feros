@@ -1,0 +1,390 @@
+// ---- Group 3: SMP (multi-CPU) ----
+// AP startup via LAPIC INIT/SIPI to the trampoline in
+// kernel/boot.s (copied to 0x8000), then a global kernel work
+// queue guarded by a spinlock (boot.s smp_spin_lock): every
+// online CPU (BSP included) pulls work units, computes them
+// in parallel and records per-CPU counts/checksums. APs park
+// in sti/hlt when the queue is empty and are woken by a LAPIC
+// IPI (vector 240).
+//
+// Scope, honestly: user tasks are still scheduled only on the
+// BSP (the scheduler, PIC timer and syscall path are
+// single-CPU); APs run kernel work-queue jobs. AP discovery uses ACPI MADT ids
+// when ACPI parsed (Group 4); without ACPI it assumes
+// contiguous APIC IDs from the BSP upward (true on QEMU
+// -smp N) and stops at the first ID that does not answer SIPI.
+const LAPIC_BASE: usize = 4276092928; // 0xFEE00000
+const SMP_MAX_CPUS: usize = 8;
+const SMP_WORK_UNITS: usize = 20000;
+// SMP state page word indices.
+const SMP_LOCK: usize = 0;
+const SMP_ONLINE: usize = 1;
+const SMP_NEXT: usize = 2;
+const SMP_TOTAL: usize = 3;
+const SMP_DONE: usize = 4;
+const SMP_BSP_ID: usize = 5;
+const SMP_CPU_ID: usize = 8; // [8] APIC ids by slot
+const SMP_CPU_COUNT: usize = 16; // [8] units done by slot
+const SMP_CPU_SUM: usize = 24; // [8] checksum by slot
+
+fn sym_addr_smp(which: usize) -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a linker/boot symbol; no dereference here.
+    unsafe {
+        if which == 0 {
+            asm!("lea {0}, ap_trampoline_start", out("rax") v);
+        } else if which == 1 {
+            asm!("lea {0}, ap_trampoline_end", out("rax") v);
+        } else if which == 2 {
+            asm!("lea {0}, ap_slot_cr3", out("rax") v);
+        } else if which == 3 {
+            asm!("lea {0}, ap_slot_stack", out("rax") v);
+        } else if which == 4 {
+            asm!("lea {0}, ap_slot_entry", out("rax") v);
+        } else if which == 5 {
+            asm!("lea {0}, ap_slot_idt", out("rax") v);
+        } else if which == 6 {
+            asm!("lea {0}, smp_spin_lock", out("rax") v);
+        } else if which == 7 {
+            asm!("lea {0}, smp_spin_unlock", out("rax") v);
+        } else if which == 8 {
+            asm!("lea {0}, smp_atomic_inc", out("rax") v);
+        } else if which == 9 {
+            asm!("lea {0}, ap_main", out("rax") v);
+        } else {
+            asm!("lea {0}, ap_slot_gdt", out("rax") v);
+        }
+    }
+    v
+}
+
+fn smp_lock(state: usize) {
+    call_entry(sym_addr_smp(6), state + SMP_LOCK * 8);
+}
+
+fn smp_unlock(state: usize) {
+    call_entry(sym_addr_smp(7), state + SMP_LOCK * 8);
+}
+
+// Atomic increment; returns the previous value. call_entry
+// discards the return register, so read it back through a
+// tiny asm sequence instead: lock xadd via the helper would
+// need a return channel Ferra fn pointers cannot express.
+fn smp_done_inc(word: usize) -> usize {
+    // Callers that need the old value claim under the
+    // spinlock instead; this helper is for counters where the
+    // old value does not matter.
+    call_entry(sym_addr_smp(8), word);
+    0
+}
+
+fn lapic_read(off: usize) -> u32 {
+    read_u32_at(LAPIC_BASE + off)
+}
+
+fn lapic_write(off: usize, v: u32) {
+    write_u32_at(LAPIC_BASE + off, v);
+}
+
+fn lapic_id() -> usize {
+    (lapic_read(32) >> 24u32) as usize
+}
+
+// Wait until the ICR delivery-status bit clears (bounded).
+fn lapic_icr_wait() {
+    let mut n: usize = 0;
+    while n < 1000000 {
+        if lapic_read(768) & 4096u32 == 0u32 {
+            return;
+        }
+        n += 1;
+    }
+}
+
+fn lapic_ipi(dest: usize, icr_low: u32) {
+    lapic_icr_wait();
+    lapic_write(784, (dest as u32) << 24u32);
+    lapic_write(768, icr_low);
+    lapic_icr_wait();
+}
+
+// One work unit: deterministic 32-bit mixing (overflow-safe in
+// 64-bit usize), so the BSP can verify the parallel checksum
+// against a serial recomputation.
+fn smp_work_unit(i: usize) -> usize {
+    let mut x = (i + 2654435769usize) & 4294967295usize;
+    let mut k: usize = 0;
+    while k < 2000 {
+        x = (x ^ ((x << 13) & 4294967295usize)) & 4294967295usize;
+        x = x ^ (x >> 17);
+        x = (x ^ ((x << 5) & 4294967295usize)) & 4294967295usize;
+        x = (x * 2246822519usize) & 4294967295usize;
+        k += 1;
+    }
+    x
+}
+
+// Pull and run units until the queue is drained. Returns when
+// no unit is available. Used by APs (looping with park) and
+// by the BSP (once, after publishing the work).
+fn smp_run_queue(state: usize, slot: usize) {
+    loop {
+        smp_lock(state);
+        let next = st_get(state, SMP_NEXT);
+        let total = st_get(state, SMP_TOTAL);
+        if next >= total {
+            smp_unlock(state);
+            return;
+        }
+        st_set(state, SMP_NEXT, next + 1);
+        smp_unlock(state);
+        let r = smp_work_unit(next);
+        st_set(
+            state,
+            SMP_CPU_SUM + slot,
+            st_get(state, SMP_CPU_SUM + slot) + r,
+        );
+        st_set(
+            state,
+            SMP_CPU_COUNT + slot,
+            st_get(state, SMP_CPU_COUNT + slot) + 1,
+        );
+        smp_done_inc(state + SMP_DONE * 8);
+    }
+}
+
+// AP entry (called from the trampoline on the AP stack, ring
+// 0, kernel tables, interrupts disabled). Claims a slot,
+// enables its LAPIC (spurious vector 255), then runs the work
+// queue and parks in sti/hlt between batches.
+fn ap_main() {
+    let sched = sched_addr();
+    let state = st_get(sched, ST_SMP);
+    if state == 0 {
+        loop {
+            halt_once();
+        }
+    }
+    let id = lapic_id();
+    smp_lock(state);
+    let slot = st_get(state, SMP_ONLINE);
+    st_set(state, SMP_ONLINE, slot + 1);
+    if slot < SMP_MAX_CPUS {
+        st_set(state, SMP_CPU_ID + slot, id);
+    }
+    smp_unlock(state);
+    // Enable LAPIC, spurious vector 255.
+    lapic_write(240, 383u32);
+    loop {
+        if slot < SMP_MAX_CPUS {
+            smp_run_queue(state, slot);
+        }
+        // Park until the BSP wakes us with an IPI. sti;hlt is
+        // the standard race-free pattern (STI shadow), and the
+        // BSP re-sends wake IPIs while waiting for completion.
+        // SAFETY: ring-0 sti; interrupt/halt state is kernel-managed here.
+        unsafe {
+            asm!("sti");
+        }
+        halt_once();
+        // SAFETY: ring-0 cli; interrupt/halt state is kernel-managed here.
+        unsafe {
+            asm!("cli");
+        }
+    }
+}
+
+// Bring up APs and run the parallel work-queue proof. Called
+// from main after the timer/scheduler are live (tick waits).
+// Prints one summary line; single-CPU boots print cpus=1.
+fn smp_init(sched: usize, pmm: &mut Pmm, pt: &PageTables, idt: usize) {
+    // Map the LAPIC MMIO page supervisor-only, cache-disabled.
+    let mapped = pt_map(
+        pt,
+        &mut *pmm,
+        LAPIC_BASE,
+        LAPIC_BASE,
+        PTE_PRESENT_WRITE + 24,
+    );
+    if !mapped {
+        serial_write("SMP: lapic map failed, single CPU\r\n");
+        return;
+    }
+    let state = pmm.alloc_pages(1);
+    if state == 0 {
+        serial_write("SMP: no state page, single CPU\r\n");
+        return;
+    }
+    zero_page(state);
+    st_set(sched, ST_SMP, state);
+    let bsp = lapic_id();
+    st_set(state, SMP_BSP_ID, bsp);
+    st_set(state, SMP_ONLINE, 1);
+    st_set(state, SMP_CPU_ID, bsp);
+    // Enable BSP LAPIC (spurious 255).
+    lapic_write(240, 383u32);
+    // IDT descriptor for the trampoline lidt.
+    let desc = pmm.alloc_pages(1);
+    if desc == 0 {
+        return;
+    }
+    zero_page(desc);
+    write_u16_at(desc, 4095u16);
+    write_u64_at(desc + 2, idt as u64);
+    // Kernel GDT descriptor at desc+16 (limit 0x37: 7 entries).
+    write_u16_at(desc + 16, 55u16);
+    write_u64_at(desc + 18, gdt_addr() as u64);
+    // Copy the trampoline to 0x8000 and patch its slots.
+    let src = sym_addr_smp(0);
+    let len = sym_addr_smp(1) - src;
+    let mut i: usize = 0;
+    while i < len {
+        write_u8_at(32768usize + i, read_u8_at(src + i));
+        i += 1;
+    }
+    write_u32_at(sym_addr_smp(2) - src + 32768usize, pt.pml4 as u32);
+    write_u64_at(sym_addr_smp(4) - src + 32768usize, sym_addr_smp(9) as u64);
+    write_u64_at(sym_addr_smp(5) - src + 32768usize, desc as u64);
+    write_u64_at(sym_addr_smp(10) - src + 32768usize, (desc + 16) as u64);
+    // Group 4: AP targets come from the ACPI MADT when ACPI
+    // parsed (real APIC ids, not assumed contiguous); without
+    // ACPI, probe contiguous ids above the BSP until one does
+    // not answer (the Group 3 QEMU assumption).
+    let acpi_cpus = acpi_cpu_count(sched);
+    let mut probe_idx: usize = 0;
+    loop {
+        let mut id: usize = 0;
+        if acpi_cpus > 0 {
+            if probe_idx >= acpi_cpus {
+                break;
+            }
+            id = acpi_cpu_id_at(sched, probe_idx);
+            probe_idx += 1;
+            if id == bsp {
+                continue;
+            }
+        } else {
+            id = bsp + 1 + probe_idx;
+            probe_idx += 1;
+            if probe_idx >= SMP_MAX_CPUS {
+                break;
+            }
+        }
+        let stack = pmm.alloc_pages(4);
+        if stack == 0 {
+            break;
+        }
+        let mut zp: usize = 0;
+        while zp < 4 {
+            zero_page(stack + zp * 4096);
+            zp += 1;
+        }
+        write_u64_at(sym_addr_smp(3) - src + 32768usize, (stack + 16384) as u64);
+        let before = st_get(state, SMP_ONLINE);
+        // INIT assert, 10 ms, INIT deassert, SIPI x2.
+        lapic_ipi(id, 17664u32);
+        smp_wait_ticks(sched, 1);
+        lapic_ipi(id, 34048u32);
+        lapic_ipi(id, 17928u32);
+        smp_wait_ticks(sched, 1);
+        if st_get(state, SMP_ONLINE) == before {
+            lapic_ipi(id, 17928u32);
+        }
+        let mut waited: usize = 0;
+        while st_get(state, SMP_ONLINE) == before && waited < 30 {
+            smp_wait_ticks(sched, 1);
+            waited += 1;
+        }
+        if st_get(state, SMP_ONLINE) == before {
+            // No such CPU (or it never came up): free its
+            // stack. With MADT ids keep trying the rest;
+            // contiguous probing stops at the first gap.
+            let _f = pmm.free_pages(stack, 4);
+            if acpi_cpus == 0 {
+                break;
+            }
+        }
+    }
+    let cpus = st_get(state, SMP_ONLINE);
+    // Publish the work and join in from the BSP (slot 0).
+    st_set(state, SMP_NEXT, 0);
+    st_set(state, SMP_DONE, 0);
+    st_set(state, SMP_TOTAL, SMP_WORK_UNITS);
+    smp_wake_aps(state);
+    let t0 = st_get(sched, ST_TICKS);
+    smp_run_queue(state, 0);
+    // Wait for APs to drain the rest, re-waking parked APs.
+    let mut guard: usize = 0;
+    while st_get(state, SMP_DONE) < SMP_WORK_UNITS && guard < 3000 {
+        smp_wake_aps(state);
+        halt_once();
+        guard += 1;
+    }
+    let dt = st_get(sched, ST_TICKS) - t0;
+    // Verify the parallel checksum serially.
+    let mut expect: usize = 0;
+    let mut u: usize = 0;
+    while u < SMP_WORK_UNITS {
+        expect += smp_work_unit(u);
+        u += 1;
+    }
+    let mut got: usize = 0;
+    let mut active: usize = 0;
+    let mut s: usize = 0;
+    while s < cpus && s < SMP_MAX_CPUS {
+        got += st_get(state, SMP_CPU_SUM + s);
+        if st_get(state, SMP_CPU_COUNT + s) > 0 {
+            active += 1;
+        }
+        s += 1;
+    }
+    serial_write("SMP: cpus=");
+    serial_write_dec(cpus as u64);
+    serial_write(" ids=");
+    s = 0;
+    while s < cpus && s < SMP_MAX_CPUS {
+        if s > 0 {
+            serial_write(",");
+        }
+        serial_write_dec(st_get(state, SMP_CPU_ID + s) as u64);
+        s += 1;
+    }
+    serial_write(" work=");
+    serial_write_dec(st_get(state, SMP_DONE) as u64);
+    serial_write("/");
+    serial_write_dec(SMP_WORK_UNITS as u64);
+    serial_write(" active=");
+    serial_write_dec(active as u64);
+    serial_write(" per-cpu=");
+    s = 0;
+    while s < cpus && s < SMP_MAX_CPUS {
+        if s > 0 {
+            serial_write(",");
+        }
+        serial_write_dec(st_get(state, SMP_CPU_COUNT + s) as u64);
+        s += 1;
+    }
+    serial_write(" ticks=");
+    serial_write_dec(dt as u64);
+    if got == expect && st_get(state, SMP_DONE) == SMP_WORK_UNITS {
+        serial_write(" checksum=OK\r\n");
+    } else {
+        serial_write(" checksum=FAIL\r\n");
+    }
+}
+
+fn smp_wake_aps(state: usize) {
+    let cpus = st_get(state, SMP_ONLINE);
+    let mut s: usize = 1;
+    while s < cpus && s < SMP_MAX_CPUS {
+        lapic_ipi(st_get(state, SMP_CPU_ID + s), 16624u32);
+        s += 1;
+    }
+}
+
+fn smp_wait_ticks(sched: usize, n: usize) {
+    let t0 = st_get(sched, ST_TICKS);
+    while st_get(sched, ST_TICKS) - t0 < n {
+        halt_once();
+    }
+}

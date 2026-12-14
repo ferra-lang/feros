@@ -1,0 +1,33 @@
+# FerOS Minimal edition template (custom editions, see
+# docs/EDITIONS.md). Required kernel modules only — no
+# networking, no GPU — and the smallest useful package set:
+# the kernel-embedded shell, /bin/hello and /bin/sh. Without
+# the setup/login packages it boots straight to the recovery
+# shell. Copy and customise with:
+#   python3 tools/edition.py new minimal my.toml
+#   python3 tools/edition.py add my.toml login setup
+#   ./scripts/build.sh my.toml
+
+[edition]
+name = "minimal"
+description = "FerOS Minimal: required modules only, shell + hello + sh, no networking"
+
+[kernel]
+modules = [
+    "serial",
+    "timer",
+    "keyboard",
+    "virtio-blk",
+    "ferfs",
+    "vfs",
+]
+
+[packages]
+include = [
+    "shell",
+    "hello",
+    "sh",
+]
+
+[services]
+httpd_autostart = false

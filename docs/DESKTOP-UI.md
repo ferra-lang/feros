@@ -1,6 +1,7 @@
 # FerOS Desktop UI — design and implementation notes
 
-Status: implemented 2026-12-12 on the Phase E stack. This is the
+Status: implemented 2026-12-12 on the Phase E stack; Group 1
+(Desktop & input) implemented 2026-12-13 (section 6d). This is the
 English design record for the desktop UI approved by Dat on
 2026-12-12 (source design package: `feros-ui-design/spec.md`,
 mockup and Stitch screenshots, kept outside the repo). Where the
@@ -9,7 +10,9 @@ choice that was built and verified in QEMU.
 
 ## 1. Visual system (from the spec, unchanged)
 
-- Fixed 1024x768 canvas, integer coordinates, origin top-left.
+- 1024x768 layout anchored centred on the primary display,
+  inside a 2048x800 shell canvas spanning the virtual desktop
+  (multi-monitor, section 6d); integer coordinates.
   Rectangles, solid colours, 1 px borders. No transparency,
   shadows or animation. One deliberate exception (Dat supplied
   the asset pack v2 and chose it): the desktop wallpaper is a
@@ -56,9 +59,7 @@ choice that was built and verified in QEMU.
   `/home/Tiếng Việt.txt` (UTF-8 name and content, `tools/mkferfs.py`),
   shows the rendering out of the box; the desktop-ui gate lists
   `/home` and pixel-probes the stacked tone marks.
-  Rendering only: there is no input method (no Telex/VNI) and
-  the keyboard delivers ASCII, so Vietnamese text arrives via
-  filenames, `/etc/passwd` and pre-existing files, not typing;
+  Typing: Telex + VNI input method (Group 1, section 6d);
   setup still validates new usernames as ASCII. Precomposed
   (NFC) text only -- combining marks are not in the atlas, so
   decomposed (NFD) text shows the base letter plus `.notdef`
@@ -96,11 +97,14 @@ the close box is 18x18 at `(x+w-24, y+5)`.
 | Settings | window `(120,80,784,560)`; categories `(136,124,176,460)`; content from `(336,132)` |
 | Error | modal window `(312,260,400,208)`; message lines `(336,312)` and `(336,336)`; OK `(560,400,128,36)` |
 
-One app window is visible at a time; the others keep their
-state hidden. Taskbar buttons switch between open apps, the
-launcher opens (or raises) an app, and the close box hides the
-window without destroying its state (the Terminal shell session
-survives close/reopen).
+Group 1: multiple app windows are visible at once with
+z-order, per-app geometry (staggered defaults), drag, resize
+grip and minimize; taskbar buttons raise/minimize/restore,
+the launcher (Files, Terminal, Settings, System Monitor,
+Sign out) opens or raises an app, and the close box hides the
+window without destroying its state (the Terminal shell
+session survives close/reopen). Pinned ~/Desktop icons sit
+on the primary display (first 9 drawn).
 
 ## 3. Sign-in and session identity
 
@@ -129,10 +133,12 @@ its core logic with the Server console wizard. Completing it
 lands on sign-in with the new username prefilled. This avoids
 shipping a known credential.
 
-Sign-out is not implemented: the shell cannot regain root after
-dropping privileges, so ending the session means restarting the
-display server (the supervisor respawns the shell at sign-in) or
-rebooting. Recorded as a limit, not hidden.
+Sign-out (Group 1): the launcher Sign out item kills the
+Terminal shell and exits the shell process (it cannot regain
+root after dropping privileges); the display server respawns
+a fresh shell at sign-in without reboot. Per-user settings
+(~/.feros-settings) and pinned icons reload at sign-in.
+Background jobs started from Terminal may survive sign-out.
 
 ## 4. Apps
 
@@ -144,8 +150,11 @@ shell. The desktop listens on a named pipe, execs
 to redirect its stdin/stdout/stderr to that pipe
 (`SYS_STDIO_PIPE`, new in this round; children inherit the
 redirect, so external programs' output lands in the window).
-The desktop sends typed lines, renders the byte stream into a
-scrollback (200 lines), and shows `Starting...` until the first
+Group 1: keys are sent raw to a real PTY (SYS_PTY line
+discipline echo, foreground child, Ctrl-C/Ctrl-Z, shell
+jobs/fg/bg/kill; Vietnamese IME composes into the line).
+Output renders into a scrollback (200 lines, UTF-8 lines in
+Inter, ASCII in mono), and shows `Starting...` until the first
 prompt/output, `Shell unavailable` if exec/connect fails, and
 the shell's own prompt thereafter. Scrolling: mouse drag on the
 scrollbar, arrow/PageUp/PageDown keys when the output is
@@ -156,24 +165,29 @@ focused, auto-scroll to bottom on new output unless scrolled up.
 Browses the real VFS as the signed-in user via `SYS_LIST` +
 `SYS_STAT`: navigation pane (Home, Root, Bin, Etc, Tmp), editable
 path input with Open button, entry list with type (DIR/FILE) and
-size, footer with item count and status. States: `Loading...`
+size, footer with item count and status. Group 1 toolbar:
+New/Folder/Rename/Delete/Edit/Copy/Paste with prompt dialogs
+and delete confirm; double-click a file opens the text
+editor (append/backspace at end, 8 KiB cap, Ctrl-S/Esc
+save). States: `Loading...`
 while listing, `This folder is empty`, and on failure the modal
 error dialog (`Cannot open this folder` / `Check access and try
 again`). Selecting a directory and pressing Open/Enter (or
-double-clicking) navigates; selecting a file shows its metadata
-in the footer (there is no file viewer/editor in this round).
+double-clicking) navigates; selecting a file shows its metadata in the footer.
 
 ### Settings
 
-Category list (Display, System, User, Network) with real values
-read from the system: fixed 1024x768 resolution (read-only,
-labelled fixed), edition from `/etc/edition`, uptime from the
-tick counter, wall time from `SYS_TIME`, signed-in user/uid/gid
-and home from `/etc/passwd`, network configuration from
-`SYS_NETCFG`. `Loading...` is shown while values are gathered;
-if a source is unavailable the row reads `Settings unavailable`
-instead of inventing a value. Nothing in Settings writes
-configuration in this round.
+Category list (Display, System, User, Network) with real
+values: primary/second display current + native modes,
+edition, uptime, wall time, user/uid/gid/home, network
+config. Group 1 editable Display values: resolution (kernel
+allowed-mode list, never above native), UI scale
+100/125/150%, layout (secondary right/left), wallpaper,
+Vietnamese input; persisted per user to ~/.feros-settings
+(0600) and applied at sign-in (a saved mode is re-validated
+against the current display). System-wide values stay
+read-only. `Settings unavailable` instead of invented
+values when a source fails.
 
 ### Error dialog
 
@@ -205,17 +219,58 @@ see section 7):
 
 ## 6. Kernel / protocol additions
 
-- `SYS_STDIO_PIPE` (45): redirect the caller's stdin and/or
-  stdout+stderr to a named-pipe endpoint it owns. Inherited by
-  exec/spawn children. This is a minimal PTY substitute: byte
-  stream only, no line discipline, no window-size signal, no
-  job control. Console input ownership is unaffected.
+- `SYS_STDIO_PIPE` (45): redirect stdin/stdout+stderr to a
+  named-pipe endpoint; inherited by children.
+- Group 1 syscalls: `SYS_STATS` (46) process/RAM/uptime
+  snapshot, `SYS_RENAME` (47) same-mount rename with sticky
+  rules, `SYS_PTY` (48) line discipline + foreground child;
+  signals via SYS_KILL (SIGINT/SIGTSTP/SIGCONT/SIGTERM/
+  SIGKILL, default actions only).
 - Display protocol: mouse message kind 3 = hover move (no
   buttons). Kinds 0/1/2 (drag/down/up) are unchanged.
 - The display server no longer auto-launches the Phase E
   `gui-apps` demo window; the program remains in the image as a
   second-client proof but the spec desktop owns the screen.
   Multi-client compositing is unchanged.
+
+## 6d. Group 1: multi-monitor, native modes, UI scale
+
+- Kernel virtio-gpu: up to two enabled scanouts from
+  GET_DISPLAY_INFO; each display's preferred geometry is its
+  native mode and the default. `SYS_GPU` info reports both
+  displays; modes query (op 5) lists allowed modes (native
+  first, then supported modes not exceeding native);
+  set-mode (op 4, per display) rejects any mode above
+  native (out-of-range protection) or above the 1280x800
+  backing cap. GOP modes come with the UEFI path later.
+- Display server: one virtual desktop, displays side by
+  side; layout 0 = secondary right (default), 1 = secondary
+  left (Settings). **Taskbar on the primary display only**
+  (documented choice, not per-display). Welcome/ModeChanged
+  carry display info + allowed modes; SetMode/SetScale/
+  SetLayout are shell-only opcodes 12/17/18. UI scale
+  100/125/150% nearest-neighbour scales the shell canvas in
+  the compositor (mouse inverse-scaled), so the UI grows
+  without exceeding native resolution; at 150% the canvas
+  clips on smaller displays.
+- Shell canvas 2048x800 spans the virtual desktop so app
+  windows drag across displays; the 1024x768 layout
+  (taskbar/sign-in/pinned icons) anchors centred on the
+  primary. With two 1280-wide displays the far right of the
+  second display is background only.
+- Vietnamese IME (`gui/apps/ime.fer`): F9/Ctrl-Space cycles
+  off/Telex/VNI, F10 switches; immediate commit, no
+  preedit; sign-in/setup/Files/Terminal compose, passwords
+  do not; heuristic tone placement.
+- System Monitor (`gui/apps/monitor.fer`) + `top`/`burn`
+  CLI share SYS_STATS; resident pages are a mapped-pages
+  approximation (heap pages map eagerly).
+- Gates: tests/qemu/group1-server.sh (permissions, sticky
+  /tmp, rename, top/burn, PTY job control),
+  group1-desktop.sh (IME, Files CRUD/editor, Settings,
+  resolution/scale, Monitor, clipboard, sign-out, pinned),
+  group1-multi.sh (2 displays, drag across, layout).
+  Screenshots in build/screenshots/group1-*.png.
 
 ## 6b. Assets (pack v2, supplied by Dat)
 
@@ -250,13 +305,15 @@ see section 7):
 
 `gui/display-server/` compositor, `gui/desktop/` shell
 (sign-in, launcher, taskbar, modal, assets), `gui/apps/`
-Files/Terminal/Settings app windows (included into the shell
+Files/Terminal/Settings/Monitor/IME app windows (included into the shell
 by `tools/gen-user.py` — they are shell windows, not separate
 clients, per section 2) plus the `gui-apps` second client,
 `gui/ui/` vendored toolkit (`toolkit.fer`, generated by
 `tools/vendor-ui.py`) and `display-client.fer`. `user/` keeps
 CLI programs only; `tests/guitest/` holds the Phase E gate
-program. Edition package names are unchanged.
+program. Edition package names are unchanged. Each gui package
+now also carries a `ferra.toml` (monorepo restructure,
+FEROS.md §17.1); the layout itself is unchanged.
 
 ## 7. Honest limits
 
@@ -264,21 +321,24 @@ program. Edition package names are unchanged.
   hover/disabled/masked/keyboard-focus live in the desktop
   shell's immediate-mode controls, so other ui clients do not
   get them yet. Re-vendoring the toolkit stays safe.
-- One visible app window at a time (state preserved); no
-  overlapping app windows, resize, minimize, clipboard or
-  drag-and-drop.
-- No sign-out (section 3), no per-user display-server session:
-  the compositor still runs as root and execs the shell as root;
-  the shell drops to the user after sign-in.
-- Vietnamese renders (precomposed/NFC, section 1) but cannot
-  be typed: no input method (Telex/VNI), keyboard is ASCII
-  only, setup usernames stay ASCII, NFD text shows `.notdef`
-  per combining mark, Files sorts by UTF-8 bytes, and the
-  Terminal remains ASCII monospace.
-- Settings is read-only; Files has no viewer/editor, create,
-  rename or delete.
-- Terminal is a byte-stream pipe, not a PTY: full-screen
-  programs, line editing beyond the shell's own, and Ctrl-C
-  job control do not work.
-- Fixed 1024x768, CPU compositing, QEMU virtio-gpu/tablet only;
-  real-hardware frame rate unmeasured (Phase E limits stand).
+- Clipboard is shell-internal text only (no cross-client
+  protocol, no text selection); drag-and-drop not done.
+- Display server runs as root and execs the shell as root;
+  the shell drops to the user after sign-in. Sign-out
+  respawns the shell; Terminal background jobs may survive.
+- Vietnamese: precomposed/NFC only, heuristic tone
+  placement, setup usernames ASCII, NFD shows `.notdef`,
+  Files sorts by UTF-8 bytes.
+- Files editor: append/backspace at end only, 8 KiB cap,
+  no wrap/cursor movement; rename has no replace or
+  cross-mount; shell redirection is `echo >`/`>>` only.
+- Terminal PTY: no signal handlers, process groups,
+  SIGWINCH or full termios; full-screen apps unsupported.
+- Displays: max two scanouts, 1280x800 backing cap each,
+  CPU compositing, QEMU virtio-gpu/tablet only; shell
+  canvas 2048x800; taskbar primary-only; real-hardware
+  frame rate unmeasured.
+- Settings persist per user only; system-wide values are
+  read-only (no privileged helper).
+- No TrueType rasterizer (explicitly out of scope): the
+  pre-rendered Inter atlas remains.

@@ -1,0 +1,118 @@
+// ---- Group 4: UEFI GOP framebuffer ----
+// The display backend for real hardware: the EFI loader picks
+// a GOP mode (<= 1280x800) before ExitBootServices and passes
+// it in the Multiboot2 framebuffer tag. This driver presents
+// it through the same Phase E contract as virtio-gpu: a RAM
+// shadow framebuffer the display server maps and draws into,
+// SYS_GPU flush copies the damaged rect shadow -> GOP memory
+// (converting pixel format when the firmware chose RGBX).
+// Limits, honestly: the mode is fixed at boot (GOP mode set
+// needs Boot Services, gone after ExitBootServices — the
+// loader's choice is the only mode), one display, no
+// acceleration, no hardware cursor, no vsync/page flipping;
+// a real GPU driver (2D/3D, NVIDIA GSP firmware etc.) is
+// still future work. Flush is a CPU copy through a
+// cache-disabled mapping, so full-screen flushes are slower
+// than virtio-gpu transfer.
+
+fn gop_init(pe: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    let mut info: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    // SAFETY: Ferra arrays descend in memory, so &a[last] is the array base; the byte buffer stays inside this frame and the pointer does not outlive it.
+    let ip: usize = unsafe { (&raw const info[7]) as usize };
+    if !boot_gop_info(ip) {
+        return false;
+    }
+    let base = read_usize_at(ip);
+    let pitch = read_usize_at(ip + 8);
+    let w = read_usize_at(ip + 16);
+    let h = read_usize_at(ip + 24);
+    let bpp = read_usize_at(ip + 32);
+    let fmt = read_usize_at(ip + 40);
+    if bpp != 32 || fmt > 1 || w == 0 || h == 0 || w > FB_MAX_W
+        || h > FB_MAX_H || pitch < w * 4
+    {
+        serial_write("gop: unsupported mode refused\r\n");
+        return false;
+    }
+    if !mmio_map(pt, &mut *pmm, base, pitch * h) {
+        return false;
+    }
+    let fb_pages = (FB_MAX_W * FB_MAX_H * 4 + 4095) / 4096;
+    let fb = pmm.alloc_pages(fb_pages);
+    if fb == 0 {
+        return false;
+    }
+    st_set(pe, PE_GPU_KIND, 1);
+    st_set(pe, PE_GOP_BASE, base);
+    st_set(pe, PE_GOP_PITCH, pitch);
+    st_set(pe, PE_GOP_FMT, fmt);
+    st_set(pe, PE_FB_PHYS, fb);
+    st_set(pe, PE_GPU_W, w);
+    st_set(pe, PE_GPU_H, h);
+    st_set(pe, PE_GPU_PREF_W, w);
+    st_set(pe, PE_GPU_PREF_H, h);
+    st_set(pe, PE_GPU_COUNT, 1);
+    st_set(pe, PE_GPU_VW, w);
+    st_set(pe, PE_GPU_VH, h);
+    st_set(pe, PE_GPU_OK, 1);
+    gpu_draw_pattern(pe);
+    let ok = gop_flush_rect(pe, 0, 0, w, h);
+    serial_write("gop: ");
+    serial_write_dec(w as u64);
+    serial_write("x");
+    serial_write_dec(h as u64);
+    serial_write(" pitch=");
+    serial_write_dec(pitch as u64);
+    serial_write(" fmt=");
+    serial_write_dec(fmt as u64);
+    serial_write(" framebuffer live\r\n");
+    ok
+}
+
+// Copy a shadow rect to GOP memory (gpu_flush_rect_disp
+// backend when PE_GPU_KIND == 1).
+fn gop_flush_rect(
+    pe: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) -> bool {
+    if st_get(pe, PE_GPU_OK) != 1 || st_get(pe, PE_GPU_KIND) != 1 {
+        return false;
+    }
+    let gw = st_get(pe, PE_GPU_W);
+    let gh = st_get(pe, PE_GPU_H);
+    if x >= gw || y >= gh {
+        return false;
+    }
+    let mut cw = w;
+    let mut ch = h;
+    if x + cw > gw {
+        cw = gw - x;
+    }
+    if y + ch > gh {
+        ch = gh - y;
+    }
+    let shadow = st_get(pe, PE_FB_PHYS);
+    let base = st_get(pe, PE_GOP_BASE);
+    let pitch = st_get(pe, PE_GOP_PITCH);
+    let fmt = st_get(pe, PE_GOP_FMT);
+    let mut row: usize = 0;
+    while row < ch {
+        let mut col: usize = 0;
+        while col < cw {
+            let p = read_u32_at(shadow + ((y + row) * gw + x + col) * 4);
+            let out: u32 = if fmt == 1 {
+                p // BGRX: shadow 0x00RRGGBB is already B,G,R,X
+            } else {
+                ((p & 255u32) << 16) | (p & 65280u32) | ((p >> 16) & 255u32)
+            };
+            write_u32_at(base + (y + row) * pitch + (x + col) * 4, out);
+            col += 1;
+        }
+        row += 1;
+    }
+    st_set(pe, PE_GPU_FLUSHES, st_get(pe, PE_GPU_FLUSHES) + 1);
+    true
+}

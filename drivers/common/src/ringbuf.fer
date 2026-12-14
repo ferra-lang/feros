@@ -1,0 +1,66 @@
+// ---- F4: drivers (M5) ----
+// The common driver interface (FEROS.md §7.1) is init / read /
+// write / interrupt, one set of functions per driver, over the
+// flat driver state page (see the DRV_* constants above). The
+// interrupt handler (irq_handler, below) calls the driver's
+// interrupt function; user programs reach read/write through
+// the syscall dispatcher (kern_read / kern_disk_read /
+// kern_disk_write). Drivers never allocate in interrupt
+// context: all state is preallocated in the driver page and the
+// virtio queue/buffer pages (F3 D5 rule, extended to drivers).
+
+// ---- F4: ring buffers (serial RX, keyboard) ----
+// Single-reader / single-writer rings: the interrupt handler
+// pushes (tail), kernel/user-read code pops (head). The push
+// writes the byte before advancing the tail and the pop reads
+// the tail before the byte, so no lock is needed (x86 stores
+// are ordered). A full ring drops the byte and counts it.
+
+fn serial_push(drv: usize, b: u8) -> bool {
+    let head = st_get(drv, DRV_SER_HEAD);
+    let tail = st_get(drv, DRV_SER_TAIL);
+    let next = (tail + 1) % SER_RING_LEN;
+    if next == head {
+        st_set(drv, DRV_SER_DROPPED, st_get(drv, DRV_SER_DROPPED) + 1);
+        return false;
+    }
+    write_u8_at(drv + SER_RING_OFF + tail, b);
+    st_set(drv, DRV_SER_TAIL, next);
+    true
+}
+
+fn serial_pop(drv: usize) -> i64 {
+    let head = st_get(drv, DRV_SER_HEAD);
+    let tail = st_get(drv, DRV_SER_TAIL);
+    if head == tail {
+        return -1;
+    }
+    let b = read_u8_at(drv + SER_RING_OFF + head);
+    st_set(drv, DRV_SER_HEAD, (head + 1) % SER_RING_LEN);
+    b as i64
+}
+
+fn kbd_push(drv: usize, b: u8) -> bool {
+    let head = st_get(drv, DRV_KBD_HEAD);
+    let tail = st_get(drv, DRV_KBD_TAIL);
+    let next = (tail + 1) % KBD_RING_LEN;
+    if next == head {
+        st_set(drv, DRV_KBD_DROPPED, st_get(drv, DRV_KBD_DROPPED) + 1);
+        return false;
+    }
+    write_u8_at(drv + KBD_RING_OFF + tail, b);
+    st_set(drv, DRV_KBD_TAIL, next);
+    true
+}
+
+fn kbd_pop(drv: usize) -> i64 {
+    let head = st_get(drv, DRV_KBD_HEAD);
+    let tail = st_get(drv, DRV_KBD_TAIL);
+    if head == tail {
+        return -1;
+    }
+    let b = read_u8_at(drv + KBD_RING_OFF + head);
+    st_set(drv, DRV_KBD_HEAD, (head + 1) % KBD_RING_LEN);
+    b as i64
+}
+

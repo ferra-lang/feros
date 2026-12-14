@@ -1,0 +1,307 @@
+// ---- Group 4: AHCI/SATA storage driver ----
+// PCI class 01:06:01, ABAR MMIO (BAR5), one SATA disk on the
+// first implemented port with a device present, DMA read/write
+// EXT (LBA48) through command slot 0, polled completion (like
+// virtio-blk). It is a blk_rw backend: blk_init falls back to
+// AHCI when no virtio-blk device exists, so FerFS and the disk
+// syscalls run unchanged. Limits: bus 0 / function 0 only (no
+// PCI bridge traversal, like the other drivers), one disk, no
+// ATAPI, no NCQ, 512-byte sectors, one PRDT entry (<= 8
+// sectors per request, the blk_rw contract).
+
+fn hw_ensure(drv: usize, pmm: &mut Pmm) -> usize {
+    let hw = st_get(drv, DRV_HW);
+    if hw != 0 {
+        return hw;
+    }
+    let page = pmm.alloc_pages(1);
+    if page == 0 {
+        return 0;
+    }
+    zero_page(page);
+    st_set(drv, DRV_HW, page);
+    page
+}
+
+fn hw_bounce(drv: usize, pmm: &mut Pmm) -> usize {
+    let hw = hw_ensure(drv, &mut *pmm);
+    if hw == 0 {
+        return 0;
+    }
+    let bounce = st_get(hw, HW_BOUNCE);
+    if bounce != 0 {
+        return bounce;
+    }
+    let page = pmm.alloc_pages(1);
+    if page == 0 {
+        return 0;
+    }
+    zero_page(page);
+    st_set(hw, HW_BOUNCE, page);
+    page
+}
+
+// PCI class scan (bus 0, function 0): returns the device slot
+// whose class/subclass/prog-if match, or 32.
+fn pci_find_class(class: u32, subclass: u32, prog: u32) -> usize {
+    let mut dev: usize = 0;
+    while dev < 32 {
+        let id = pci_read(0, dev, 0, 0);
+        if id != 4294967295u32 {
+            let c = pci_read(0, dev, 0, 8) >> 8;
+            if (c & 255u32) == prog
+                && ((c >> 8) & 255u32) == subclass
+                && ((c >> 16) & 255u32) == class
+            {
+                return dev;
+            }
+        }
+        dev += 1;
+    }
+    32
+}
+
+// MMIO BAR (32- or 64-bit) of a PCI device, 0 when I/O BAR.
+fn pci_mmio_bar(dev: usize, bar_idx: usize) -> usize {
+    let lo = pci_read(0, dev, 0, (16usize + bar_idx * 4) as u16);
+    if lo & 1u32 != 0u32 {
+        return 0;
+    }
+    let mut base = (lo & 4294967280u32) as usize;
+    if (lo >> 1) & 3u32 == 2u32 && bar_idx < 5 {
+        let hi = pci_read(0, dev, 0, (16usize + (bar_idx + 1) * 4) as u16);
+        base = base | ((hi as usize) << 32);
+    }
+    base
+}
+
+fn ahci_port_regs(abar: usize, port: usize) -> usize {
+    abar + 256 + port * 128
+}
+
+// Issue one ATA command through slot 0. `cmd` is the ATA
+// command byte; when `data_len` > 0 the bounce buffer is the
+// single PRDT entry (device writes it when is_write is false).
+// Returns false on timeout or device error.
+fn ahci_cmd(
+    drv: usize,
+    cmd: u8,
+    is_write: bool,
+    lba: usize,
+    count: usize,
+    data_len: usize,
+) -> bool {
+    let hw = st_get(drv, DRV_HW);
+    let abar = st_get(hw, HW_AHCI_BASE);
+    let port = st_get(hw, HW_AHCI_PORT);
+    let pr = ahci_port_regs(abar, port);
+    let clb = st_get(hw, HW_AHCI_CLB);
+    let ct = st_get(hw, HW_AHCI_CT);
+    let bounce = st_get(hw, HW_BOUNCE);
+    // Wait for BSY/DRQ to clear.
+    let mut n: usize = 0;
+    while read_u32_at(pr + 32) & 136u32 != 0u32 {
+        n += 1;
+        if n > 10000000 {
+            return false;
+        }
+    }
+    // Command table: register FIS (20 bytes) + PRDT at +128.
+    let mut i: usize = 0;
+    while i < 256 {
+        write_u64_at(ct + i * 8, 0u64);
+        i += 1;
+    }
+    write_u8_at(ct, 39u8); // FIS type 0x27 register host->device
+    write_u8_at(ct + 1, 128u8); // C bit: command
+    write_u8_at(ct + 2, cmd);
+    write_u8_at(ct + 4, (lba & 255) as u8);
+    write_u8_at(ct + 5, ((lba >> 8) & 255) as u8);
+    write_u8_at(ct + 6, ((lba >> 16) & 255) as u8);
+    write_u8_at(ct + 7, 64u8); // LBA mode
+    write_u8_at(ct + 8, ((lba >> 24) & 255) as u8);
+    write_u8_at(ct + 9, ((lba >> 32) & 255) as u8);
+    write_u8_at(ct + 10, ((lba >> 40) & 255) as u8);
+    write_u8_at(ct + 12, (count & 255) as u8);
+    write_u8_at(ct + 13, ((count >> 8) & 255) as u8);
+    if data_len > 0 {
+        write_u64_at(ct + 128, bounce as u64);
+        write_u32_at(ct + 128 + 12, (data_len - 1) as u32);
+    }
+    // Command header slot 0: CFL 5 dwords, W bit, PRDTL.
+    let mut dw0: u32 = 5u32;
+    if is_write {
+        dw0 = dw0 | 64u32;
+    }
+    if data_len > 0 {
+        dw0 = dw0 | 65536u32; // PRDTL = 1
+    }
+    write_u32_at(clb, dw0);
+    write_u32_at(clb + 4, 0u32); // PRDBC
+    write_u64_at(clb + 8, ct as u64);
+    write_u32_at(clb + 16, 0u32);
+    write_u32_at(clb + 20, 0u32);
+    write_u32_at(clb + 24, 0u32);
+    write_u32_at(clb + 28, 0u32);
+    // Clear interrupt status, issue slot 0, poll completion.
+    write_u32_at(pr + 16, 4294967295u32);
+    write_u32_at(pr + 56, 1u32); // PxCI bit 0
+    n = 0;
+    while read_u32_at(pr + 56) & 1u32 != 0u32 {
+        if read_u32_at(pr + 16) & 1073741824u32 != 0u32 {
+            return false; // TFES
+        }
+        n += 1;
+        if n > 50000000 {
+            return false;
+        }
+    }
+    if read_u32_at(pr + 32) & 1u32 != 0u32 {
+        return false; // TFD ERR
+    }
+    true
+}
+
+fn ahci_init(drv: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    let dev = pci_find_class(1u32, 6u32, 1u32);
+    if dev >= 32 {
+        return false;
+    }
+    let abar = pci_mmio_bar(dev, 5);
+    if abar == 0 {
+        return false;
+    }
+    let cmd = pci_read(0, dev, 0, 4);
+    pci_write(0, dev, 0, 4, cmd | 6u32); // memory + bus master
+    if !mmio_map(pt, &mut *pmm, abar, 8192) {
+        return false;
+    }
+    // GHC.AE: AHCI enable.
+    write_u32_at(abar + 4, read_u32_at(abar + 4) | 2147483648u32);
+    let pi = read_u32_at(abar + 12);
+    // First implemented port with a SATA device (DET=3,
+    // signature 0x00000101).
+    let mut port: usize = 32;
+    let mut p: usize = 0;
+    while p < 32 {
+        if pi & (1u32 << (p as u32)) != 0u32 {
+            let pr = ahci_port_regs(abar, p);
+            let ssts = read_u32_at(pr + 40);
+            let sig = read_u32_at(pr + 36);
+            if ssts & 15u32 == 3u32 && sig == 257u32 {
+                port = p;
+                break;
+            }
+        }
+        p += 1;
+    }
+    if port >= 32 {
+        return false;
+    }
+    let hw = hw_ensure(drv, &mut *pmm);
+    let bounce = hw_bounce(drv, &mut *pmm);
+    let clb = pmm.alloc_pages(1);
+    let fb = pmm.alloc_pages(1);
+    let ct = pmm.alloc_pages(1);
+    let bpage = pmm.alloc_pages(2);
+    if hw == 0 || bounce == 0 || clb == 0 || fb == 0 || ct == 0
+        || bpage == 0
+    {
+        return false;
+    }
+    zero_page(clb);
+    zero_page(fb);
+    zero_page(ct);
+    zero_page(bpage);
+    zero_page(bpage + 4096);
+    st_set(hw, HW_AHCI_BASE, abar);
+    st_set(hw, HW_AHCI_PORT, port);
+    st_set(hw, HW_AHCI_CLB, clb);
+    st_set(hw, HW_AHCI_FB, fb);
+    st_set(hw, HW_AHCI_CT, ct);
+    let pr = ahci_port_regs(abar, port);
+    // Stop the port (ST, then FRE) before reprogramming.
+    write_u32_at(pr + 24, read_u32_at(pr + 24) & 4294967294u32);
+    let mut n: usize = 0;
+    while read_u32_at(pr + 24) & 32768u32 != 0u32 && n < 1000000 {
+        n += 1;
+    }
+    write_u32_at(pr + 24, read_u32_at(pr + 24) & 4294967279u32);
+    n = 0;
+    while read_u32_at(pr + 24) & 16384u32 != 0u32 && n < 1000000 {
+        n += 1;
+    }
+    write_u64_at(pr, clb as u64); // PxCLB
+    write_u64_at(pr + 8, fb as u64); // PxFB
+    write_u32_at(pr + 48, 4294967295u32); // PxSERR clear
+    write_u32_at(pr + 16, 4294967295u32); // PxIS clear
+    write_u32_at(pr + 20, 0u32); // PxIE: polled, no interrupts
+    // Start: FRE + ST.
+    write_u32_at(pr + 24, read_u32_at(pr + 24) | 17u32);
+    // IDENTIFY DEVICE (0xEC) into the bounce buffer.
+    st_set(drv, DRV_BLK_BUF, bpage);
+    if !ahci_cmd(drv, 236u8, false, 0, 0, 512) {
+        return false;
+    }
+    let mut cap: usize = (read_u16_at(bounce + 120) as usize)
+        | ((read_u16_at(bounce + 122) as usize) << 16);
+    if read_u16_at(bounce + 166) & 1024u16 != 0u16 {
+        // LBA48 supported: words 100-103.
+        let cap48 = (read_u16_at(bounce + 200) as usize)
+            | ((read_u16_at(bounce + 202) as usize) << 16)
+            | ((read_u16_at(bounce + 204) as usize) << 32)
+            | ((read_u16_at(bounce + 206) as usize) << 48);
+        if cap48 > cap {
+            cap = cap48;
+        }
+    }
+    if cap == 0 {
+        return false;
+    }
+    st_set(drv, DRV_BLK_BASE, abar);
+    st_set(drv, DRV_BLK_CAP, cap);
+    st_set(drv, DRV_BLK_OK, 1);
+    st_set(drv, DRV_BLK_KIND, 1);
+    st_set(drv, DRV_BLK_IRQ, (pci_read(0, dev, 0, 60) & 255u32) as usize);
+    serial_write("ahci: dev=");
+    serial_write_dec(dev as u64);
+    serial_write(" port=");
+    serial_write_dec(port as u64);
+    serial_write(" cap=");
+    serial_write_dec(cap as u64);
+    serial_write(" sectors\r\n");
+    true
+}
+
+// blk_rw backend: data at DRV_BLK_BUF+16, count <= 8 sectors.
+fn ahci_rw(drv: usize, is_write: bool, lba: usize, count: usize) -> bool {
+    let hw = st_get(drv, DRV_HW);
+    let bounce = st_get(hw, HW_BOUNCE);
+    let data = st_get(drv, DRV_BLK_BUF) + 16;
+    let bytes = count * 512;
+    if is_write {
+        let mut i: usize = 0;
+        while i < bytes {
+            write_u8_at(bounce + i, read_u8_at(data + i));
+            i += 1;
+        }
+    }
+    // READ DMA EXT 0x25 / WRITE DMA EXT 0x35.
+    let cmd: u8 = if is_write { 53u8 } else { 37u8 };
+    if !ahci_cmd(drv, cmd, is_write, lba, count, bytes) {
+        return false;
+    }
+    if is_write {
+        // FLUSH CACHE EXT 0xEA: persistence before reporting ok.
+        if !ahci_cmd(drv, 234u8, false, 0, 0, 0) {
+            return false;
+        }
+    } else {
+        let mut i: usize = 0;
+        while i < bytes {
+            write_u8_at(data + i, read_u8_at(bounce + i));
+            i += 1;
+        }
+    }
+    true
+}

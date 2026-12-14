@@ -1,9 +1,13 @@
-# FerOS Server edition declaration (FEROS.md §17, Phase B).
+# FerOS Server edition declaration (FEROS.md §17, Phase B;
+# package layout §17.1).
 # One source tree; an edition is just this declaration. The build
-# (./scripts/build.sh server, the default) validates every name against the
-# registry in tools/edition.py — unknown names are a build error —
-# generates the kernel config constants from it, builds only the
-# declared user packages, and assembles kernel ELF + FerFS disk + ISO.
+# (./scripts/build.sh server, the default) validates every name
+# against the package registry (tools/packages.py) and each
+# package's ferra.toml — unknown names are a build error —
+# assembles the kernel from the kernel-side package fragments
+# with config constants generated from this declaration, builds
+# only the declared user packages from their package directories,
+# and assembles kernel ELF + FerFS disk + ISO.
 # See PHASE-B.md for the format and the registry.
 
 [edition]
@@ -11,8 +15,10 @@ name = "server"
 description = "FerOS Server: kernel + shell + networking + web server, no GUI"
 
 [kernel]
-# Required modules (serial, timer, keyboard, virtio-blk, ferfs, vfs)
-# must be listed; optional modules (virtio-net, networking) may be
+# Kernel-side packages, by their legacy module names (keyboard =
+# drivers/ps2, networking = net/tcpip; the rest match their
+# package names under drivers/, fs/, net/). Required modules must
+# be listed; optional modules (virtio-net, networking) may be
 # omitted to build a kernel that does not initialise them.
 modules = [
     "serial",
@@ -26,10 +32,12 @@ modules = [
 ]
 
 [packages]
-# User-space packages installed into the FerFS image. "shell" is the
-# kernel-embedded init shell (no disk file); the rest are /bin
-# programs built from user/*.fer. "httpd" also installs
-# /etc/httpd.conf, /www/* and /www2/*.
+# User-space packages installed into the FerFS image, each built
+# from its package directory (tools/packages.py: user/<name>/ CLI,
+# services/<name>/ daemons, net/dhcp, net/dns for "resolve").
+# "shell" is the kernel-embedded init shell (services/supervisor,
+# no disk file). "httpd" also installs /etc/httpd.conf, /www/*
+# and /www2/*.
 include = [
     "shell",
     "hello",
@@ -53,6 +61,10 @@ include = [
     "sshd",
     "fail2ban",
     "cryptotest",
+    "acme",
+    "top",
+    "burn",
+    "service",
 ]
 
 [services]

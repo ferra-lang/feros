@@ -657,8 +657,11 @@ written and tested on Linux.
   and the OWASP floor (~19 MiB, t = 2): under QEMU TCG the
   naive Ferra codegen measured ~56 s wall-clock for one
   16 MiB/t = 3 hash on the gate host, so 8 MiB/t = 2 is the
-  TCG-acceptable compromise, to be raised (parameters are
-  stored per entry) on real hardware. Stored
+  TCG-acceptable compromise, to be raised on real hardware; since Group 2
+  (2026-12-13) the parameters for new hashes are
+  configurable in `/etc/argon2.conf` (`m_kib`/`t`/`p`,
+  defaults unchanged, out-of-bounds values ignored,
+  parameters stored per entry). Stored
   parameters are honoured on verify within bounds
   (m ≤ 32 MiB, t ≤ 10, p ≤ 4, m·t ≤ 131072) so a crafted
   shadow line cannot force unbounded work. Setup, login,
@@ -753,6 +756,10 @@ written and tested on Linux.
   `/etc/services/`, spawns each as a process running in the
   background, and restarts a service that dies. This is a
   simple supervisor model, not a systemd-scale system.
+  Since Group 2 (2026-12-13) `/bin/service` adds manual
+  control (list/status/start/stop/restart/enable/disable,
+  SYS_SERVICE; root-only control, enable/disable persist
+  to the `.svc` file and do not start/stop the service).
 - **Cron:** one `cron` daemon runs in the background, reads
   `/etc/crontab` (time/minute/command), and spawns the command
   when its time comes. Its logs go to `/var/log` (added to the
@@ -991,14 +998,17 @@ package manager, firewall, cron, and login/useradd/passwd
 entries below (see PHASE-C.md for limits); Phase D
 (2026-12-11) delivered the SSH server subset, the fail2ban
 equivalent, and the ACME HTTP-01 responder (full ACME client
-still blocked; see PHASE-D.md).
+done in Group 2 against a local mock directory; real Let's
+Encrypt unverified, P-384 chain incompatible — PHASE-D.md §7).
 
 - **ACME client (Certbot equivalent)** — get and renew free TLS
   certificates from Let's Encrypt so the F8 web server can serve
-  HTTPS on the internet. **Phase D: HTTP-01 challenge responder
-  done; full client blocked** on a public domain, an outbound
-  HTTPS client with CA validation, and JWS/order flow
-  (PHASE-D.md §7).
+  HTTPS on the internet. **Done as a subset in Group 2**
+  (`/bin/acme`: outbound TLS 1.3 client, pinned-CA X.509
+  validation, JWS account/order/http-01/finalize flow, gated
+  21/21 vs a local mock directory; real Let's Encrypt
+  unverified — its P-384/SHA-384 chain is incompatible with
+  the P-256-only client; PHASE-D.md §7).
 - **SSH server (OpenSSH equivalent)** — remote login on port 22.
   **Done as a subset in Phase D** (`/bin/sshd`: curve25519-sha256,
   ECDSA P-256 host key, aes128-gcm, password auth, built-in
@@ -1007,8 +1017,9 @@ still blocked; see PHASE-D.md).
   dependencies as the SSH server. After F8.
 - **Package manager (`ferra-pkg`)** — install/upgrade/remove
   `.ferpkg` bundles, A/B kernel upgrades with rollback (§11.2).
-  **Done in Phase C** (local bundles; A/B slot selection needs
-  a bootloader).
+  **Done in Phase C** (local bundles; GRUB A/B slot selection
+  from boot.conf done in Group 2, boot.conf mirror synced by
+  the installer — see PHASE-C.md).
 - **Firewall (`iptables`/`nft` equivalent)** — open/close ports
   by rules in `/etc/firewall`, default deny. **Done in Phase C**
   (`/bin/fw`, reload without reboot).
@@ -1055,3 +1066,109 @@ assembles the declared modules + packages into
 `feros-server.iso` / `feros-desktop.iso`, published as two
 release assets on the one GitHub repo. A new edition is a new
 declaration file, not new kernel code.
+
+### 17.1 Package layout (monorepo restructure, Dat 2026-12-12)
+
+Before any backlog feature work, the source was split into
+packages in this same repo, like Ferra's core packages. Pure
+restructure, no behaviour change: the 17,633-line
+`kernel/main.fer` monolith was partitioned along its existing
+section boundaries into package fragments, and assembling the
+fragments in registry order reproduces it byte for byte (the
+Server kernel ELF built after the split is byte-identical to the
+one built before it).
+
+```
+kernel/     core package: boot, mm, sched, syscall, ipc, auth,
+            main (src/*.fer) + boot.s, isr.s, linker.ld
+drivers/    one package per driver: serial, timer (PIT/PIC/RTC),
+            ps2, virtio-blk, virtio-net, virtio-gpu (incl. the
+            modern virtio transport), virtio-input, common
+            (shared driver state page + ring buffers)
+fs/         ferfs, vfs (incl. devfs, ELF loader, FS lock)
+net/        tcpip (kernel stack), dhcp + dns (user programs;
+            the dns package builds /bin/resolve)
+services/   httpd, httpsd, sshd, cron, fail2ban, supervisor
+            (kernel-resident init: embedded shell + supervision)
+gui/        display-server, desktop, apps, ui (unchanged)
+user/       CLI programs only, one package directory each
+            (hello, args, sh, login, setup, ferra-pkg, ...)
+```
+
+Every package directory carries a `ferra.toml` declaring name,
+version and dependencies. `tools/packages.py` is the single
+registry (package → directory, kind, edition name, requirements,
+dependencies, kernel fragment order); `tools/edition.py`
+validates an edition declaration against it and checks each
+selected package's `ferra.toml` agrees with the registry, and
+`scripts/build.sh` builds only the declared user packages, each
+from its package directory. Edition declarations keep their
+legacy module names (`keyboard` = `drivers/ps2`, `networking` =
+`net/tcpip`); the manifest installed as `/etc/edition` now also
+lists the selected package paths. Generated programs keep their
+body in `<package>/src/<name>.body.fer` (GUI packages: package
+root) and are generated into `<package>/<name>.fer` by
+`tools/gen-user.py`.
+
+**Honest limits — directory packages, not yet real Ferra
+packages.** Ferra's freestanding build compiles one `.fer` file;
+there is no separate compilation or linking of Ferra package
+libraries into a freestanding image, and no `src/lib.fer` /
+`src/main.fer` package build for FerOS programs (they need the
+syscall prelude, custom linker scripts and GNU `ld`). So:
+
+- Kernel-side packages are source fragments (`src/*.fer`) that
+  `edition.py` assembles into the single kernel source. Their
+  interfaces are the pre-existing function/state-page interfaces,
+  unchanged; there is no encapsulation boundary yet (any fragment
+  can call any function), and the dependency graph has monolith
+  cycles (e.g. `tcpip` ⇄ `virtio-net`; kernel `main` calls every
+  driver while drivers depend on kernel core).
+- Optional kernel modules (`networking`, `virtio-net`,
+  `virtio-gpu`) are still assembled into the image when an
+  edition omits them; the declaration gates their
+  initialisation (`EDITION_NET` / `EDITION_GPU`), as before the
+  split. Excluding their code needs stub/interface packages or
+  Ferra dead-code elimination.
+- `ferra.toml` dependencies are semantic: checked by
+  `edition.py`, not consumed by Ferra's package manager.
+  `ferra build` inside a package directory does not build FerOS
+  components today.
+
+Linking work remaining to make these real packages: Ferra
+freestanding library packages with separate compilation (or a
+module system usable freestanding), a FerOS syscall-ABI library
+package replacing the generated prelude, per-package linker
+script handling in the Ferra build, and breaking the monolith
+dependency cycles above. Until then this layout is the map the
+backlog work should follow: new drivers/services/programs land
+as new package directories, registered in `tools/packages.py`.
+
+## Group 1 additions (2026-12-13)
+
+- Syscalls: SYS_STATS (46, per-task pid/uid/state/CPU ticks/
+  resident mapped pages/command plus RAM total/free and
+  uptime), SYS_RENAME (47, same-mount, sticky-aware, no
+  replace), SYS_PTY (48, line-discipline echo, foreground
+  child, winsize). Signals via SYS_KILL: terminate/interrupt/
+  stop/continue, root-or-same-uid only, no user handlers.
+- `/bin/top` (q quit, k kill with permission checks) and
+  `/bin/burn` load generator; Desktop System Monitor shows
+  the same SYS_STATS data with CPU/RAM bars.
+- Permission defaults: home and /root 0700, /etc/shadow
+  0600, /bin 0755, /tmp 1777 sticky; httpd/httpsd run as
+  www, other daemons stay root for documented reasons.
+- Desktop: multi-window shell (drag/resize/minimize,
+  shell-internal clipboard), Vietnamese Telex+VNI IME
+  (F9/Ctrl-Space, immediate commit), sign-out to a fresh
+  sign-in without reboot, pinned ~/Desktop icons (Desktop
+  edition only), Files create/rename/delete + 8 KiB editor,
+  per-user Settings persisted to ~/.feros-settings.
+- Displays: native mode from virtio-gpu display info is the
+  default and the ceiling (never offer above native);
+  Settings cycles allowed modes, UI scale 100/125/150%,
+  layout secondary right/left, taskbar on primary only.
+  Two displays via multiple scanouts or a second GPU
+  device; backing cap 1280x800 each, shell canvas 2048x800.
+- Gates: tests/qemu/group1-{server,desktop,multi}.sh
+  (58/58, best 44/45, 17/17 on 2026-12-13).
