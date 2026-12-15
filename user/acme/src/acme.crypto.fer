@@ -300,6 +300,221 @@ pub fn hkdf_expand_label(secret: &[u8], label: &str, context: &[u8], len: i32) -
     return Ok(hkdf_expand(secret, &info, len));
 }
 
+fn rotr64(x: u64, n: i32) -> u64 {
+    return (x >> n) | (x << (64 - n));
+}
+
+fn shr64(x: u64, n: i32) -> u64 {
+    return x >> n;
+}
+
+fn sha512_k() -> Vec<u64> {
+    let mut k: Vec<u64> = Vec::new();
+    k.push(4794697086780616226u64);
+    k.push(8158064640168781261u64);
+    k.push(13096744586834688815u64);
+    k.push(16840607885511220156u64);
+    k.push(4131703408338449720u64);
+    k.push(6480981068601479193u64);
+    k.push(10538285296894168987u64);
+    k.push(12329834152419229976u64);
+    k.push(15566598209576043074u64);
+    k.push(1334009975649890238u64);
+    k.push(2608012711638119052u64);
+    k.push(6128411473006802146u64);
+    k.push(8268148722764581231u64);
+    k.push(9286055187155687089u64);
+    k.push(11230858885718282805u64);
+    k.push(13951009754708518548u64);
+    k.push(16472876342353939154u64);
+    k.push(17275323862435702243u64);
+    k.push(1135362057144423861u64);
+    k.push(2597628984639134821u64);
+    k.push(3308224258029322869u64);
+    k.push(5365058923640841347u64);
+    k.push(6679025012923562964u64);
+    k.push(8573033837759648693u64);
+    k.push(10970295158949994411u64);
+    k.push(12119686244451234320u64);
+    k.push(12683024718118986047u64);
+    k.push(13788192230050041572u64);
+    k.push(14330467153632333762u64);
+    k.push(15395433587784984357u64);
+    k.push(489312712824947311u64);
+    k.push(1452737877330783856u64);
+    k.push(2861767655752347644u64);
+    k.push(3322285676063803686u64);
+    k.push(5560940570517711597u64);
+    k.push(5996557281743188959u64);
+    k.push(7280758554555802590u64);
+    k.push(8532644243296465576u64);
+    k.push(9350256976987008742u64);
+    k.push(10552545826968843579u64);
+    k.push(11727347734174303076u64);
+    k.push(12113106623233404929u64);
+    k.push(14000437183269869457u64);
+    k.push(14369950271660146224u64);
+    k.push(15101387698204529176u64);
+    k.push(15463397548674623760u64);
+    k.push(17586052441742319658u64);
+    k.push(1182934255886127544u64);
+    k.push(1847814050463011016u64);
+    k.push(2177327727835720531u64);
+    k.push(2830643537854262169u64);
+    k.push(3796741975233480872u64);
+    k.push(4115178125766777443u64);
+    k.push(5681478168544905931u64);
+    k.push(6601373596472566643u64);
+    k.push(7507060721942968483u64);
+    k.push(8399075790359081724u64);
+    k.push(8693463985226723168u64);
+    k.push(9568029438360202098u64);
+    k.push(10144078919501101548u64);
+    k.push(10430055236837252648u64);
+    k.push(11840083180663258601u64);
+    k.push(13761210420658862357u64);
+    k.push(14299343276471374635u64);
+    k.push(14566680578165727644u64);
+    k.push(15097957966210449927u64);
+    k.push(16922976911328602910u64);
+    k.push(17689382322260857208u64);
+    k.push(500013540394364858u64);
+    k.push(748580250866718886u64);
+    k.push(1242879168328830382u64);
+    k.push(1977374033974150939u64);
+    k.push(2944078676154940804u64);
+    k.push(3659926193048069267u64);
+    k.push(4368137639120453308u64);
+    k.push(4836135668995329356u64);
+    k.push(5532061633213252278u64);
+    k.push(6448918945643986474u64);
+    k.push(6902733635092675308u64);
+    k.push(7801388544844847127u64);
+    return k;
+}
+
+fn block_byte512(data: &[u8], total: i32, bitlen: i64, p: i32) -> u32 {
+    if p < data.len() {
+        return data[p] as u32;
+    }
+    if p == data.len() {
+        return 128u32;
+    }
+    if p >= total - 8 {
+        let shift = (total - 1 - p) * 8;
+        return ((bitlen >> shift) & 255) as u32;
+    }
+    return 0u32;
+}
+
+fn sha512_impl(data: &[u8], init: Vec<u64>) -> Vec<u8> {
+    let k = sha512_k();
+    let mut h: Vec<u64> = init;
+    let bitlen = data.len() as i64 * 8;
+    let mut total = data.len() + 1 + 16;
+    while total % 128 != 0 {
+        total = total + 1;
+    }
+    let mut w: Vec<u64> = Vec::new();
+    let mut wi = 0;
+    while wi < 80 {
+        w.push(0u64);
+        wi = wi + 1;
+    }
+    let mut block_start: i32 = 0;
+    while block_start < total {
+        let mut t = 0;
+        while t < 16 {
+            let p = block_start + t * 8;
+            let mut word: u64 = 0u64;
+            let mut b = 0;
+            while b < 8 {
+                let byte: u64 = block_byte512(data, total, bitlen, p + b) as u64;
+                word = (word << 8) | byte;
+                b = b + 1;
+            }
+            w[t] = word;
+            t = t + 1;
+        }
+        let mut t2 = 16;
+        while t2 < 80 {
+            let s0 = rotr64(w[t2 - 15], 1) ^ rotr64(w[t2 - 15], 8) ^ shr64(w[t2 - 15], 7);
+            let s1 = rotr64(w[t2 - 2], 19) ^ rotr64(w[t2 - 2], 61) ^ shr64(w[t2 - 2], 6);
+            w[t2] = s1 + w[t2 - 7] + s0 + w[t2 - 16];
+            t2 = t2 + 1;
+        }
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+        let mut r = 0;
+        while r < 80 {
+            let big_s1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh + big_s1 + ch + k[r] + w[r];
+            let big_s0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = big_s0 + maj;
+            hh = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+            r = r + 1;
+        }
+        h[0] = h[0] + a;
+        h[1] = h[1] + b;
+        h[2] = h[2] + c;
+        h[3] = h[3] + d;
+        h[4] = h[4] + e;
+        h[5] = h[5] + f;
+        h[6] = h[6] + g;
+        h[7] = h[7] + hh;
+        block_start = block_start + 128;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 8 {
+        out.push(((h[i] >> 56) & 255u64) as u8);
+        out.push(((h[i] >> 48) & 255u64) as u8);
+        out.push(((h[i] >> 40) & 255u64) as u8);
+        out.push(((h[i] >> 32) & 255u64) as u8);
+        out.push(((h[i] >> 24) & 255u64) as u8);
+        out.push(((h[i] >> 16) & 255u64) as u8);
+        out.push(((h[i] >> 8) & 255u64) as u8);
+        out.push((h[i] & 255u64) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn sha384(data: &[u8]) -> Vec<u8> {
+    let mut init: Vec<u64> = Vec::new();
+    init.push(14680500436340154072u64);
+    init.push(7105036623409894663u64);
+    init.push(10473403895298186519u64);
+    init.push(1526699215303891257u64);
+    init.push(7436329637833083697u64);
+    init.push(10282925794625328401u64);
+    init.push(15784041429090275239u64);
+    init.push(5167115440072839076u64);
+    let full = sha512_impl(data, init);
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 48 {
+        out.push(full[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
 fn rotl32(x: u32, n: i32) -> u32 {
     return ((x << n) | (x >> (32 - n))) & MASK32;
 }

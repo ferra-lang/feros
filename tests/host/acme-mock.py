@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """acme-mock.py — local ACME (RFC 8555) test directory.
 
-Gate-only mock (tests/qemu/group2.sh acme): HTTPS server with a
-P-256 leaf signed by a test CA, implementing directory,
-newNonce, newAccount, newOrder, authorization + http-01
-challenge (fetches the key authorization from the guest httpd
-via the hostfwd port and verifies the account thumbprint),
-finalize (verifies the CSR with openssl, signs with the test
-CA), and certificate download. JWS ES256 signatures and
-Replay-Nonce single-use are verified for real; this is a mock
-directory, not a CA product. Prints MOCK lines the gate checks.
+Gate-only mock (tests/qemu/group2.sh acme): HTTPS server
+presenting a Let's-Encrypt-shaped ECDSA chain (P-256 or
+P-384 leaf signed SHA-384 by a P-384 intermediate under a
+pinned P-384 root; the gate generates the certs with
+openssl), implementing directory, newNonce, newAccount,
+newOrder, authorization + http-01 challenge (fetches the
+key authorization from the guest httpd via the hostfwd port
+and verifies the account thumbprint), finalize (verifies
+the CSR with openssl, signs SHA-384 with the intermediate),
+and certificate download (leaf + intermediate + root).
+JWS ES256 signatures and Replay-Nonce single-use are
+verified for real; this is a mock directory, not a CA
+product. --directory-only serves an empty directory object
+so the gate can prove one full TLS handshake (chain +
+CertificateVerify) without a whole issuance. Prints MOCK
+lines the gate checks.
 """
 import argparse, base64, hashlib, json, os, secrets, ssl
 import subprocess, sys, urllib.request
@@ -97,6 +104,8 @@ class H(BaseHTTPRequestHandler):
     def route(self):
         path = self.path
         if path == "/directory":
+            if M.a.directory_only:
+                return self.reply(200, {})
             return self.reply(200, {
                 "newNonce": f"{M.base}/new-nonce",
                 "newAccount": f"{M.base}/new-account",
@@ -251,7 +260,8 @@ class H(BaseHTTPRequestHandler):
         r = subprocess.run(
             ["openssl", "x509", "-req", "-inform", "DER",
              "-in", csr_path, "-CA", M.a.ca_pem, "-CAkey", M.a.ca_key,
-             "-CAcreateserial", "-days", "90", "-sha256",
+             "-CAcreateserial", "-days", "90",
+             f"-{M.a.sign_digest}",
              "-extfile", ext, "-out", leaf],
             capture_output=True, text=True)
         if r.returncode != 0:
@@ -259,6 +269,8 @@ class H(BaseHTTPRequestHandler):
             return self.reply(500, {"detail": "signing failed"})
         M.cert_pem = open(leaf, "rb").read() + \
             open(M.a.ca_pem, "rb").read()
+        if M.a.chain_pem:
+            M.cert_pem += open(M.a.chain_pem, "rb").read()
         M.order["status"] = "valid"
         M.note(f"certificate issued for {M.order['domain']}")
         return self.reply(200, self.order_json())
@@ -269,8 +281,16 @@ def main():
     ap.add_argument("--http-port", type=int, default=18103)
     ap.add_argument("--cert", required=True)
     ap.add_argument("--key", required=True)
-    ap.add_argument("--ca-pem", required=True)
+    ap.add_argument("--ca-pem", required=True,
+                    help="issuing CA (intermediate) PEM")
     ap.add_argument("--ca-key", required=True)
+    ap.add_argument("--chain-pem", default=None,
+                    help="extra PEM appended to the download "
+                         "(root), after the issuing CA")
+    ap.add_argument("--sign-digest", default="sha384")
+    ap.add_argument("--directory-only", action="store_true",
+                    help="serve {} at /directory (handshake "
+                         "proof without issuance)")
     ap.add_argument("--workdir", default="build/group2/acme")
     a = ap.parse_args()
     global M

@@ -1,0 +1,4 @@
+// Stage 1 gate (docs/SELFBUILD.md): hosted Ferra on FerOS.
+fn main() {
+    println!("hello, ferra");
+}

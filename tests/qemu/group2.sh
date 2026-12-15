@@ -152,38 +152,98 @@ gate_acme() {
     build_server
     mkdir -p build/group2/acme
     cd build/group2/acme
-    # Test CA (P-256) + wrong CA + directory server leaf
-    # (SAN IP:10.0.2.2, the slirp host gateway the guest uses).
-    for n in ca bad-ca server; do
+    # Let's-Encrypt-shaped ECDSA chain: P-384 root (pinned)
+    # -> P-384 intermediate -> P-256 directory leaf (SAN
+    # IP:10.0.2.2, the slirp host gateway), all signatures
+    # SHA-384. Plus: wrong P-384 root (same subject), a
+    # P-384 leaf (CertificateVerify ecdsa_secp384r1_sha384),
+    # an expired leaf, and a 10-day leaf seeded as the
+    # installed cert so `acme renew` must re-issue.
+    for n in ca bad-ca intermediate server384; do
+        openssl ecparam -genkey -name secp384r1 -noout \
+            -out $n.key 2>/dev/null
+    done
+    for n in server expired expiring; do
         openssl ecparam -genkey -name prime256v1 -noout \
             -out $n.key 2>/dev/null
     done
     openssl req -new -x509 -key ca.key -out ca.pem -days 3650 \
-        -sha256 -subj "/CN=FerOS Test CA" \
+        -sha384 -subj "/CN=FerOS Test Root" \
         -addext basicConstraints=critical,CA:TRUE \
         -addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
     openssl req -new -x509 -key bad-ca.key -out bad-ca.pem \
-        -days 3650 -sha256 -subj "/CN=FerOS Test CA" \
+        -days 3650 -sha384 -subj "/CN=FerOS Test Root" \
         -addext basicConstraints=critical,CA:TRUE \
         -addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
     openssl x509 -in ca.pem -outform DER -out ca.der
     openssl x509 -in bad-ca.pem -outform DER -out bad-ca.der
+    printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n' > intermediate.ext
+    openssl req -new -key intermediate.key \
+        -subj "/CN=FerOS Test Intermediate" \
+        -out intermediate.csr 2>/dev/null
+    openssl x509 -req -in intermediate.csr -CA ca.pem \
+        -CAkey ca.key -CAcreateserial -days 1825 -sha384 \
+        -extfile intermediate.ext -out intermediate.pem 2>/dev/null
     printf 'subjectAltName=IP:10.0.2.2\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' > server.ext
-    openssl req -new -key server.key -subj "/CN=10.0.2.2" \
-        -out server.csr 2>/dev/null
-    openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key \
-        -CAcreateserial -days 365 -sha256 -extfile server.ext \
-        -out server.pem 2>/dev/null
-    cat server.pem ca.pem > server-chain.pem
+    for n in server server384 expired; do
+        openssl req -new -key $n.key -subj "/CN=10.0.2.2" \
+            -out $n.csr 2>/dev/null
+    done
+    for n in server server384; do
+        openssl x509 -req -in $n.csr -CA intermediate.pem \
+            -CAkey intermediate.key -CAcreateserial -days 365 \
+            -sha384 -extfile server.ext -out $n.pem 2>/dev/null
+        cat $n.pem intermediate.pem ca.pem > $n-chain.pem
+    done
+    # Expired leaf (2020-2021) via openssl ca backdating.
+    rm -rf demoCA
+    mkdir -p demoCA/newcerts
+    touch demoCA/index.txt
+    echo 1000 > demoCA/serial
+    printf '[ ca ]\ndefault_ca = myca\n[ myca ]\ndatabase = demoCA/index.txt\nserial = demoCA/serial\nnew_certs_dir = demoCA/newcerts\ncertificate = intermediate.pem\nprivate_key = intermediate.key\ndefault_md = sha384\npolicy = pol\ncopy_extensions = copy\n[ pol ]\ncommonName = supplied\n' > ca.cnf
+    openssl ca -batch -config ca.cnf -in expired.csr \
+        -out expired.pem -startdate 20200101000000Z \
+        -enddate 20210101000000Z -extfile server.ext \
+        > /dev/null 2>&1
+    cat expired.pem intermediate.pem ca.pem > expired-chain.pem
+    # Installed cert expiring in 10 days (renew must fire).
+    printf 'subjectAltName=DNS:example.test\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' > expiring.ext
+    openssl req -new -key expiring.key -subj "/CN=example.test" \
+        -out expiring.csr 2>/dev/null
+    openssl x509 -req -in expiring.csr -CA intermediate.pem \
+        -CAkey intermediate.key -CAcreateserial -days 10 \
+        -sha384 -extfile expiring.ext -out expiring.pem 2>/dev/null
+    openssl x509 -in expiring.pem -outform DER -out expiring.der
+    # Raw 32-byte scalar for httpsd's key.bin, so httpsd
+    # boots with the expiring cert/key pair installed.
+    openssl ec -in expiring.key -outform DER -out expiring-key.der 2>/dev/null
+    python3 - <<'PYEOF'
+der = open("expiring-key.der", "rb").read()
+# ECPrivateKey ::= SEQ { 1, OCTET STRING scalar, ... }
+assert der[0] == 0x30
+off = 2
+if der[1] & 0x80:
+    off += der[1] & 0x7f
+assert der[off] == 0x02
+off += 2 + der[off + 1]
+assert der[off] == 0x04 and der[off + 1] == 32
+open("expiring-key.bin", "wb").write(der[off + 2:off + 34])
+PYEOF
     printf 'directory=https://10.0.2.2:18443/directory\ndomain=example.test\nemail=admin@example.test\nca=/etc/acme/ca.der\nwebroot=/www\ncert=/etc/https/cert.der\ncert_pem=/etc/acme/cert.pem\nkey=/etc/https/key.bin\naccount_key=/etc/acme/account.key\n' > acme.conf
     sed 's|ca=/etc/acme/ca.der|ca=/etc/acme/bad-ca.der|' \
         acme.conf > acme-bad.conf
+    sed 's|18443|18444|' acme.conf > acme-expired.conf
+    sed 's|18443|18445|' acme.conf > acme-p384.conf
     cd ../../..
     python3 tools/mkferfs.py --packages "$PKGS" \
         --extra /etc/acme/ca.der=build/group2/acme/ca.der \
         --extra /etc/acme/bad-ca.der=build/group2/acme/bad-ca.der \
+        --extra /etc/https/cert.der=build/group2/acme/expiring.der \
+        --extra /etc/https/key.bin=build/group2/acme/expiring-key.bin:0:80:640 \
         --extra /etc/acme/acme.conf=build/group2/acme/acme.conf \
         --extra /etc/acme/acme-bad.conf=build/group2/acme/acme-bad.conf \
+        --extra /etc/acme/acme-expired.conf=build/group2/acme/acme-expired.conf \
+        --extra /etc/acme/acme-p384.conf=build/group2/acme/acme-p384.conf \
         build/group2/acme.img > build/group2/mkferfs.log
     python3 tests/host/group2-drive.py acme \
         --kernel build/feros.elf --disk build/group2/acme.img \

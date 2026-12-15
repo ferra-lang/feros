@@ -122,22 +122,49 @@ Screenshots in build/screenshots/group1-*.png.
       records. One session channel per connection, supervisor
       restarts sshd per session; no port/agent/X11 forwarding.
       Gate: `tests/qemu/group2.sh ssh` against real OpenSSH
-- [x] Full ACME client (Group 2, done 2026-12-14): /bin/acme
-      outbound TLS 1.3 HTTPS client (ChaCha20-Poly1305 +
-      X25519, SNI, minimal DNS A), X.509 chain validation to
-      a pinned CA (ECDSA P-256/SHA-256 only: issuer chaining,
-      CA:TRUE, validity, SAN dNS/IP), RFC 8555 directory /
-      newNonce / newAccount / newOrder / http-01 / finalize
-      (P-256 CSR with SAN) / certificate download, ES256 JWS
-      with badNonce retry, installs PEM + DER + key for
-      httpsd. Parent respawns itself per request (one
-      handshake per process, allocator quarantine). Gated in
-      tests/qemu/group2.sh acme (21/21) against a local mock
-      ACME directory (tests/host/acme-mock.py; wrong-CA run
-      rejected). Unverified vs real Let's Encrypt: its ECDSA
-      chain is P-384/SHA-384 (cannot verify/offer), no RSA,
-      no ALPN/resumption/HRR, single pinned CA not a store,
-      no renewal cron wiring yet (PHASE-D.md §7)
+- [x] Full ACME client (Group 2, done 2026-12-14; P-384 +
+      renewal 2026-12-14): /bin/acme outbound TLS 1.3 HTTPS
+      client (ChaCha20-Poly1305 + X25519, SNI, minimal DNS
+      A), X.509 chain validation to a pinned CA (ECDSA
+      P-256/SHA-256 and P-384/SHA-384, mixed links verify
+      by issuer curve: issuer chaining, CA:TRUE, validity
+      with 1h clock-skew tolerance, SAN dNS/IP),
+      signature_algorithms(+_cert) offer
+      ecdsa_secp256r1_sha256 + ecdsa_secp384r1_sha384 and
+      CertificateVerify accepts both matching the leaf key,
+      RFC 8555 directory / newNonce / newAccount / newOrder
+      / http-01 / finalize (P-256 CSR with SAN) /
+      certificate download, ES256 JWS with badNonce retry,
+      installs PEM + DER + key for httpsd and asks the
+      supervisor to restart httpsd. `acme renew [cfg]`
+      re-issues only when the installed cert is missing,
+      unparsable, expired, expiring within 30 days, or
+      does not cover the domain; both modes idempotently
+      install a daily `/etc/crontab` entry
+      (`17 3 * * * root acme renew`). SHA-384 is extracted
+      from Ferra packages/crypto; P-384 verify is
+      hand-written in the acme body (24x16-bit limbs on a
+      fixed pool, binary-GCD inverses; upstream's generic
+      Montgomery version sits behind a struct the
+      function-level extractor cannot lift). Parent
+      respawns itself per request (one handshake per
+      process, allocator quarantine); a full issuance is
+      ~9 child handshakes and takes tens of minutes under
+      QEMU TCG. Gated in tests/qemu/group2.sh acme (28/28)
+      against a local mock ACME directory
+      (tests/host/acme-mock.py) serving a
+      Let's-Encrypt-shaped chain (pinned P-384 root ->
+      P-384 intermediate -> P-256 leaf, SHA-384
+      signatures): expired leaf and wrong pinned root
+      rejected, P-384 leaf chain + CertificateVerify
+      accepted, renew-due re-issue from a 10-day cert,
+      cron entry installed/idempotent, renew-not-due on
+      the fresh 90-day cert. Still unverified vs real
+      Let's Encrypt (needs a public domain with DNS +
+      port 80 for http-01; pin ISRG Root X2 DER as ca=):
+      no RSA chains, no CA store (single pinned CA), no
+      dns-01/tls-alpn-01, no ALPN/resumption/HRR, no
+      account rollover/revocation/EAB (PHASE-D.md §7)
 - [x] DHCP renewal daemon; global IPv6 + SLAAC (Group 2,
       done 2026-12-13): `dhcp daemon` renews unicast at T1,
       rebinds broadcast at T2, rediscovers on expiry/NAK
@@ -383,15 +410,62 @@ dispatch). See docs/SELFBUILD.md and docs/EDITIONS.md.
       self-built image boots through setup + login + hello,
       mkimage check passes inside it
 - [ ] Ferra compiler packaged to run on FerOS (remaining
-      gap): the pinned compiler is a 5.9 MB Linux ELF, over
-      the 1,176,064-byte FerFS file cap, on the wrong syscall
-      ABI, with no assembler/linker on FerOS. Needs a FerOS
-      user-space Ferra target + size work first; until then
-      mkimage assembles prebuilt package ELFs and does not
-      rebuild the kernel (module/autostart changes still
-      need a host kernel build; mkimage warns). Bootable
-      ISO creation on FerOS likewise remains open (GRUB
-      boot image + ~291 module files are host artifacts)
+      gap): Stage 1 done 2026-12-14 — `--target
+      feros-x86_64` in the Rust compiler emits FerOS user
+      programs (int 0x80 ABI, hosted subset), gated by
+      tests/qemu/feros-target.sh (hello/fib/file-read in
+      QEMU; docs/SELFBUILD.md). Stage 2 done 2026-12-14 —
+      FerFS large files: chain cap 16 -> 512 blocks (max
+      file 33,427,968 bytes), bitmap extended into sectors
+      23-31 skipping the encryption header at 22 (max
+      volume 53,280 sectors = 27,279,360 bytes),
+      superblock geometry honoured on mount,
+      `mkferfs.py --sectors N` (default legacy 16,384,
+      byte-identical images), gated by
+      tests/qemu/stage2-largefile.sh 13/13 (8 MiB embedded
+      + written + persisted, 16 MiB embedded + written,
+      host bitmap verification; docs/SELFBUILD.md).
+      Stage 3 done 2026-12-14 — the target ported to the
+      Ferra-written compiler (bootstrap stage2 == stage3
+      byte-identical), read_dir/current_dir/run_capture-stub
+      and --feros-heap in both compilers; /bin/ferra
+      (5,852,344 bytes, heap 48 MiB) runs on FerOS and
+      compiles stage3.fer (fib=55 + file IO) in 30.0 s and
+      wordfreq.fer in 39.2 s under QEMU TCG (512 MiB),
+      outputs run on FerOS; gated by
+      tests/qemu/stage3-compiler.sh (5 host + 19/19 guest
+      checks; docs/SELFBUILD.md). Stage 4 done
+      2026-12-15 — /bin/top rebuilt on FerOS from its
+      shipped source (24,800 bytes) by /bin/ferra and
+      installed as /bin/top, behaviour verified before
+      and after; compiler fixes: `int imm8` in the asm!
+      whitelist (both compilers), AST-based std::io
+      prelude trigger in the Ferra-written compiler
+      (top.fer 127 items in both, was 143), FerOS stack
+      reservation 256 KiB -> 2 MiB (codegen recursion
+      overflowed it and corrupted allocator state);
+      mkimage raised to the Stage 2 limits (33,427,968-
+      byte files, 53,280-sector volumes, bitmap extension)
+      and assembled a 20,000-sector image embedding the
+      5,847,728-byte compiler, which booted with the
+      rebuilt top inside; gated by
+      tests/qemu/stage4-rebuild.sh (9 host + 25/25 + 7/7
+      guest checks; docs/SELFBUILD.md). Remaining: the
+      compiler cannot compile itself or the kernel on
+      FerOS (900.6 MiB host RSS for the check, 1,702.7 MiB
+      for a self-build, vs the 56 MiB heap cap; compiler
+      sources are 49 files / 3,934,674 bytes and do fit
+      one volume — memory, no freestanding/--emit-asm
+      path in the on-device compiler, host-Python kernel
+      fragment assembly and the 120-inode cap are the
+      blockers, assessed in docs/SELFBUILD.md),
+      std::net/thread-spawn still compile errors; mkimage
+      assembles prebuilt package ELFs and does not rebuild
+      the kernel (module/autostart changes still need a
+      host kernel build; mkimage warns).
+      Bootable ISO creation on FerOS likewise remains open
+      (GRUB boot image + ~291 module files are host
+      artifacts)
 - [x] Custom editions: templates minimal/server/desktop/dev
       (editions/*.toml); tools/edition.py new/add/remove/
       show/templates with dependency checking (add

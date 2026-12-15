@@ -1,0 +1,35 @@
+// Stage 3 gate: compiled ON FerOS by /bin/ferra (the
+// Ferra-written compiler running as a FerOS user program),
+// then executed on FerOS. Exercises recursion, args-free
+// std::fs read/write, read_dir (SYS_LIST, new in Stage 3)
+// and current_dir (always "/", new in Stage 3).
+fn fib(n: i32) -> i32 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn run() -> Result<(), String> {
+    println!("fib={}", fib(10));
+    let content = std::fs::read_to_string("/home/stage3.txt")?;
+    print!("{}", content);
+    std::fs::write("/tmp/stage3-out.txt", &content)?;
+    println!("stage3: wrote /tmp/stage3-out.txt");
+    let cwd = std::env::current_dir()?;
+    println!("cwd={}", cwd);
+    let entries = std::fs::read_dir("/home")?;
+    let mut i = 0;
+    while i < entries.len() {
+        println!("entry:{}", entries[i]);
+        i += 1;
+    }
+    return Ok(());
+}
+
+fn main() {
+    match run() {
+        Ok(()) => {},
+        Err(e) => println!("error: {}", e),
+    }
+}

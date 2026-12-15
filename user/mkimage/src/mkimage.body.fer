@@ -10,8 +10,10 @@
 // (a copy of tools/packages.py edition names + requires; keep
 // in sync), every declared package must already be installed
 // under /bin on this system (mkimage assembles prebuilt
-// package ELFs, it does not compile — the Ferra compiler does
-// not run on FerOS yet, see docs/SELFBUILD.md), and the image
+// package ELFs, it does not compile — /bin/ferra compiles
+// single-file programs on-device since Stage 3, and Stage 4
+// rebuilds a user package with it, see docs/SELFBUILD.md),
+// and the image
 // is streamed sector by sector to a file or a TCP peer. The
 // FerFS layout mirrors tools/mkferfs.py byte for byte in
 // structure (superblock, inode table, bitmap, direct +
@@ -22,8 +24,12 @@
 // running system's /etc/edition manifest. The image must be
 // booted at exactly its sector count (the superblock total
 // must match the disk capacity) — use --sectors to pad to a
-// target disk size (16384 for the usual 8 MiB disk; that only
-// fits via `send`, a FerFS file holds at most 2297 sectors).
+// target disk size. Stage 4: mkimage uses the Stage 2 FerFS
+// limits — volumes up to 53280 sectors (bitmap extension in
+// sectors 23-31, skipping the encryption header at 22) and
+// files up to 33427968 bytes, so a multi-MB package such as
+// /bin/ferra can be embedded; a maximum volume also fits in
+// one FerFS file (53280 sectors < the 65289-sector file max).
 
 // Workspace offsets (scratch() base; prelude uses 0..8192).
 const W_DECL: usize = 8192; // declaration text, 16 KiB
@@ -943,7 +949,7 @@ fn build_tree() -> bool {
                 err_name("package not installed on this system: /bin/", slot, slen);
                 return false;
             }
-            if size > 1176064 {
+            if size > 33427968 {
                 err_name("package exceeds the FerFS file cap: ", slot, slen);
                 return false;
             }
@@ -1142,7 +1148,7 @@ fn layout() -> bool {
         }
         let size = ew(best, E_SIZE);
         let nblk = (size + 511) / 512;
-        if nblk > 2297 {
+        if nblk > 65289 {
             err("a file exceeds the FerFS maximum size");
             return false;
         }
@@ -1218,11 +1224,36 @@ fn seg_add(start: usize, count: usize, typ: usize, idx: usize) {
     hdr_set(H_SEG_N, n + 1);
 }
 
+// Bitmap width for a volume total, mirroring
+// fs_bitmap_sectors_for (fs/ferfs) and mkferfs.py: 4 legacy
+// sectors (18-21), extended into 23-31 for large volumes
+// (sector 22 is the disk-encryption header, never bitmap).
+fn bitmap_sectors_for(total: usize) -> usize {
+    let mut need: usize = 4;
+    if total > 32 {
+        need = (total - 32 + 4095) / 4096;
+    }
+    if need < 4 {
+        need = 4;
+    }
+    if need > 13 {
+        need = 13;
+    }
+    need
+}
+
 fn build_segments() {
     hdr_set(H_SEG_N, 0);
     seg_add(0, 1, 0, 0);
     seg_add(1, 15, 1, 0);
     seg_add(18, 4, 2, 0);
+    let bm = bitmap_sectors_for(hdr(H_TOTAL));
+    if bm > 4 {
+        // Bitmap extension at sectors 23.. (type 8, idx =
+        // first bitmap sector index); the stream writer
+        // zero-fills sector 22 between the two segments.
+        seg_add(23, bm - 4, 8, 4);
+    }
     let n = hdr(H_ENT_N);
     let mut i: usize = 0;
     while i < n {
@@ -1415,7 +1446,7 @@ fn write_superblock() -> bool {
     put_u64le(sec, 24, 1);
     put_u64le(sec, 32, 15);
     put_u64le(sec, 40, 18);
-    put_u64le(sec, 48, 4);
+    put_u64le(sec, 48, bitmap_sectors_for(hdr(H_TOTAL)));
     put_u64le(sec, 56, 32);
     put_u64le(sec, 64, 1);
     put_u64le(sec, 72, 0);
@@ -1474,11 +1505,15 @@ fn write_itable() -> bool {
     true
 }
 
-fn write_bitmap() -> bool {
+// Bitmap sectors [first, first+count): bit i of sector s
+// covers data sector 32 + s*4096 + i. The legacy segment is
+// (0, 4) at disk sectors 18-21; the Stage 2 extension is
+// (4, bm-4) at disk sectors 23-31.
+fn write_bitmap_range(first: usize, count: usize) -> bool {
     let total = hdr(H_TOTAL);
     let used = hdr(H_NEXT_BLK);
-    let mut s: usize = 0;
-    while s < 4 {
+    let mut s: usize = first;
+    while s < first + count {
         zero_sector();
         let sec = scratch() + W_SEC;
         let mut bit: usize = 0;
@@ -1740,7 +1775,9 @@ fn stream_image() -> bool {
         } else if typ == 1 {
             ok = write_itable();
         } else if typ == 2 {
-            ok = write_bitmap();
+            ok = write_bitmap_range(0, 4);
+        } else if typ == 8 {
+            ok = write_bitmap_range(idx, count);
         } else if typ == 3 {
             ok = write_file_data(idx);
         } else if typ == 4 {
@@ -1866,26 +1903,24 @@ fn run() -> usize {
     let used = hdr(H_NEXT_BLK);
     // Image size: exact-fit plus headroom for runtime writes
     // (setup, logs), rounded to 64 sectors; --sectors pads to
-    // a target disk. A file on FerFS holds at most 2297
-    // sectors; larger images must go through `send`.
+    // a target disk. Stage 2 limits: a volume holds at most
+    // 53280 sectors, which also fits in one FerFS file
+    // (65289-sector file maximum), so `build` no longer has
+    // a smaller cap than `send`.
     let mut total = hdr(H_SECTORS_OPT);
     if total == 0 {
         total = used + 128 + used / 8;
         total = (total + 63) / 64 * 64;
-        if mode == 1 && total > 2297 {
-            total = 2297;
+        if total > 53280 {
+            total = 53280;
         }
     }
     if total < used {
         err("--sectors is smaller than the image contents");
         return 1;
     }
-    if total > 16384 {
-        err("image exceeds the 16384-sector FerFS volume");
-        return 1;
-    }
-    if mode == 1 && total > 2297 {
-        err("image too large for a FerFS file (2297 sectors); use send");
+    if total > 53280 {
+        err("image exceeds the 53280-sector FerFS volume");
         return 1;
     }
     hdr_set(H_TOTAL, total);

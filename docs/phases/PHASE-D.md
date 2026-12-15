@@ -218,13 +218,29 @@ Group 2 (2026-12-14) added the full client, `/bin/acme`
 - CA validation: the Certificate message chain (leaf +
   intermediates, max 4) is verified link by link to the
   pinned CA certificate (`ca=`, DER): ECDSA P-256/SHA-256
-  signatures only, issuer/subject chaining,
-  basicConstraints CA:TRUE on issuers, validity window
-  against SYS_TIME, SAN dNSName (exact or one-label
-  wildcard) or iPAddress match for the directory host, then
-  CertificateVerify (`ecdsa_secp256r1_sha256`) and Finished.
-  A presented cert byte-identical to the pinned CA is the
-  trust anchor and needs no signature check.
+  and P-384/SHA-384 signatures (mixed links verify by
+  issuer curve, so a P-256 leaf under a P-384 intermediate
+  works), issuer/subject chaining, basicConstraints
+  CA:TRUE on issuers, validity window against SYS_TIME
+  (1h clock-skew tolerance: the guest clock is RTC-at-boot
+  plus ticks and lags under QEMU TCG, measured when a
+  just-issued leaf looked not-yet-valid), SAN dNSName
+  (exact or one-label wildcard) or iPAddress match for the
+  directory host, then CertificateVerify
+  (`ecdsa_secp256r1_sha256` or `ecdsa_secp384r1_sha384`,
+  matching the leaf key; both offered in
+  `signature_algorithms` and `signature_algorithms_cert`)
+  and Finished. A presented cert byte-identical to the
+  pinned CA is the trust anchor and needs no signature
+  check. SHA-384 is extracted from packages/crypto;
+  P-384 verify is hand-written in the acme body
+  (24x16-bit limbs mirroring the extracted P-256 pattern,
+  on a fixed limb pool with binary-extended-GCD inverses:
+  a Vec-per-field-op version and Fermat inverses each
+  measured minutes per verify under QEMU TCG; upstream's
+  `ecdsa_p384_verify` sits on a generic Montgomery layer
+  behind a struct that the function-level extractor
+  cannot lift).
 - RFC 8555 flow: directory, newNonce, newAccount (ES256
   JWS with JWK; account key persisted raw 32-byte, 0600),
   newOrder, authorization, http-01 (key authorization
@@ -233,8 +249,19 @@ Group 2 (2026-12-14) added the full client, `/bin/acme`
   polling, finalize with a fresh P-256 key and a CSR
   carrying a SAN extension, order polling, certificate
   download; installs PEM (`cert_pem`), first-cert DER
-  (`cert`, for httpsd) and the raw key (`key`, 0600).
+  (`cert`, for httpsd) and the raw key (`key`, 0600), then
+  asks the supervisor to restart httpsd (best effort).
   badNonce is retried once with the fresh Replay-Nonce.
+- Renewal: `acme renew [cfg]` re-issues only when the
+  installed cert (`cert=`) is missing, unparsable, not
+  yet valid (beyond the skew tolerance), expired,
+  expiring within 30 days, or its SAN does not cover
+  `domain=`; otherwise it reports the remaining days and
+  exits 0 without network traffic. Both modes
+  idempotently ensure a daily `/etc/crontab` entry
+  (`17 3 * * * root acme renew`) exists, leaving an
+  operator-edited schedule alone and refusing to rewrite
+  a crontab too large to read whole.
 - Process model: the parent respawns `/bin/acme` per ACME
   request (one TLS handshake + one JWS sign per child,
   state in `/etc/acme/state`), because the extracted
@@ -243,30 +270,39 @@ Group 2 (2026-12-14) added the full client, `/bin/acme`
   connection per process for the same reason). A full run
   is ~9 child handshakes and takes minutes under QEMU TCG.
 
-Gate (`tests/qemu/group2.sh acme`, 21/21): a local mock
-ACME directory (`tests/host/acme-mock.py`, HTTPS leaf SAN
-IP:10.0.2.2 signed by a test P-256 CA) verifies JWS
-signatures and single-use nonces host-side, fetches the
-http-01 key authorization from the guest httpd via hostfwd
-and checks the account thumbprint, verifies the CSR with
-openssl and signs it with the test CA. A first run pinning
-the wrong CA (same subject name) is rejected at signature
-validation; the second run completes and the issued leaf
-verifies to the test CA with SAN `example.test`.
+Gate (`tests/qemu/group2.sh acme`, 28/28): a local mock
+ACME directory (`tests/host/acme-mock.py`) serving a
+Let's-Encrypt-shaped chain (pinned P-384 root -> P-384
+intermediate -> P-256 leaf SAN IP:10.0.2.2, SHA-384
+signatures throughout) verifies JWS signatures and
+single-use nonces host-side, fetches the http-01 key
+authorization from the guest httpd via hostfwd and checks
+the account thumbprint, verifies the CSR with openssl
+and signs it SHA-384 with the intermediate. Runs: an
+expired leaf is rejected on validity, a P-384 leaf
+handshake (chain + `ecdsa_secp384r1_sha384`
+CertificateVerify) is accepted against a directory-only
+mock, pinning the wrong P-384 root (same subject name)
+is rejected at signature validation, then `acme renew`
+with a seeded 10-day installed cert re-issues and
+installs the crontab entry, and a second `acme renew`
+reports not-due on the fresh 90-day cert with the cron
+entry idempotent. The issued leaf verifies host-side to
+the P-384 root with SAN `example.test`. The gate takes
+~40 minutes under QEMU TCG on a contended host (nine
+child handshakes, each with two P-384 chain verifies,
+X25519, and usually an ES256 JWS sign).
 
 **Unverified vs real Let's Encrypt:** not tested against
-LE or any public CA, and currently incompatible with LE's
-ECDSA chain: intermediates/root are P-384 with
-ECDSA-SHA384 signatures, which this client can neither
-verify (P-256 only) nor offer in `signature_algorithms`
-(so CertificateVerify would fail), and RSA chains are
-unsupported. There is no CA store (one pinned CA file),
-no dns-01/tls-alpn-01, no account key rollover/revocation,
-no external account binding, and renewal is not wired to
-cron or httpsd restart yet (run `acme` manually; httpsd
-picks up the new cert on its next restart). A public
-domain with DNS + port 80 reachability is still required
-for http-01 against a real CA.
+LE or any public CA. The chain shape LE uses (P-384
+intermediate/root, ECDSA-SHA384) is now verifiable and
+offered, and renewal is wired to cron + httpsd restart,
+but a real run still needs a public domain with DNS +
+port 80 reachability for http-01 and the ISRG Root X2
+DER pinned as `ca=`. RSA chains are unsupported, there
+is no CA store (one pinned CA file), no
+dns-01/tls-alpn-01, no account key rollover/revocation,
+and no external account binding.
 
 ## 8. fail2ban equivalent — subset
 

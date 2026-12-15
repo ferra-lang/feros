@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """mkferfs.py — build a FerFS disk image for FerOS.
 
-Writes an 8 MiB (16384-sector) FerFS image mirroring exactly the
-on-disk layout the kernel's fs_format produces (see F5.md and
-fs/ferfs/src/ferfs.fer, the FS_* constants):
+Writes a FerFS image mirroring exactly the on-disk layout the
+kernel's fs_format produces (see F5.md and
+fs/ferfs/src/ferfs.fer, the FS_* constants). The default volume
+is the legacy 8 MiB (16384 sectors); --sectors N builds a
+larger Stage 2 volume (up to 53280 sectors = 27,279,360 bytes)
+so multi-MB binaries (the 5.9 MB Ferra compiler) fit:
 
   sector 0      superblock: magic "FERFS001", geometry, version 1
   sectors 1-15  inode table (120 inodes x 64 bytes)
@@ -12,7 +15,9 @@ fs/ferfs/src/ferfs.fer, the FS_* constants):
   sectors 18-21 free-space bitmap (bit i <-> sector DATA+i;
                 out-of-range bits set, so a clear bit is always
                 a usable sector)
-  sectors 22-31 unused padding
+  sector 22     reserved (disk-encryption header; never bitmap)
+  sectors 23-31 bitmap extension (large volumes only: bitmap
+                sectors 4-12, skipping sector 22)
   sectors 32+   data blocks
 
   inode (64 bytes): type u8 @0, legacy mode u8 @1, uid u16 @2,
@@ -20,8 +25,15 @@ fs/ferfs/src/ferfs.fer, the FS_* constants):
                     size u64 @8, direct[10] u32 @16..56,
                     indirect[2] u32 @56..64
   dirent (64 bytes): name[48] @0, inode u32 @48, kind u8 @52
-  max file: 10*512 + 2*128*512 = 136,192 bytes
+  max file: 265 + 512*127 = 65,289 blocks = 33,427,968 bytes
+            (direct + indirect + up to 512 chain blocks;
+            the volume size is the practical limit)
   directory: 8 dirents per 512-byte block, size = blocks*512
+
+A volume of at most 16384 sectors keeps bitmap_sectors=4 and
+is byte-identical to a pre-Stage-2 image. --slots (A/B kernel
+slots at the fixed sectors 16384/18432) requires the legacy
+16384-sector volume.
 
 The image holds the FHS tree (/, /bin, /etc, /etc/services, /home,
 /dev, /tmp, /var, /var/log, /var/lib/ferra-pkg, plus /www + /www2
@@ -31,8 +43,8 @@ Phase C default config (/etc/passwd, /etc/shadow 0600,
 and /home/readme.txt. /etc/version is deliberately NOT created
 here: the kernel writes it on first boot.
 
-Usage: ./tools/mkferfs.py [--packages a,b,c] [--edition-manifest FILE]
-       [--edition-decl FILE]
+Usage: ./tools/mkferfs.py [--packages a,b,c] [--sectors N]
+       [--edition-manifest FILE] [--edition-decl FILE]
        [--extra GUEST_PATH=HOST_FILE[:UID:GID:MODE_OCTAL]]...
        [--builddir DIR]
        [image] [hello.elf] [args.elf] [nettest.elf]
@@ -50,13 +62,38 @@ import struct
 import sys
 
 SECTOR = 512
-TOTAL_SECTORS = 16384            # 8 MiB
+TOTAL_SECTORS = 16384            # legacy default volume, 8 MiB
+MAX_TOTAL_SECTORS = 53280        # Stage 2: 32 + 13*4096 sectors
 INODE_COUNT = 120
 ITABLE_START = 1
 ITABLE_SECTORS = 15
 BITMAP_START = 18
-BITMAP_SECTORS = 4
+BITMAP_SECTORS = 4               # legacy width (<= 16384 sectors)
+BITMAP_SECTORS_MAX = 13          # Stage 2: sectors 18-21 + 23-31
 DATA_START = 32
+MAX_CHAIN = 512                  # Stage 2 chain blocks per file
+MAX_FILE_BLOCKS = 265 + MAX_CHAIN * 127       # 65,289
+MAX_FILE_BYTES = MAX_FILE_BLOCKS * SECTOR     # 33,427,968
+
+
+def bitmap_sectors_for(total):
+    """Bitmap width for a volume of `total` sectors.
+
+    Mirrors fs_bitmap_sectors_for in fs/ferfs/src/ferfs.fer:
+    at least the legacy 4, at most 13. The kernel requires the
+    superblock field to equal this value exactly.
+    """
+    need = (total - DATA_START + 4095) // 4096
+    return max(BITMAP_SECTORS, min(BITMAP_SECTORS_MAX, need))
+
+
+def bitmap_sector(idx):
+    """Disk sector holding bitmap sector `idx` (0-based).
+
+    Sectors 0-3 at 18-21; sectors 4-12 at 23-31, skipping
+    sector 22 (the disk-encryption header).
+    """
+    return BITMAP_START + idx if idx < 4 else BITMAP_START + idx + 1
 INODE_SIZE = 64
 DIRENT_SIZE = 64
 NAME_MAX = 48
@@ -127,6 +164,7 @@ class Image:
 
     def __init__(self, total_sectors):
         self.total = total_sectors
+        self.bitmap_sectors = bitmap_sectors_for(total_sectors)
         self.buf = bytearray(total_sectors * SECTOR)
         self.next_block = DATA_START
 
@@ -187,14 +225,14 @@ class Image:
         # of data; each chain block holds 127 data entries and
         # entry 127 points to the next chain block (0 = last).
         # Files that fit the old layout are byte-identical to
-        # before. Group 1 raised the cap from 8 to 16 chain
-        # blocks (the kernel reader walks any chain length;
-        # allocation caps hops at 16, freeing guards at 32):
-        # max 10+128+127+16*127 = 2297 blocks (1176064 bytes),
-        # which the growing desktop shell needs.
+        # before. Stage 2 raised the chain cap from 16 to 512
+        # blocks (kernel allocation/truncate agree):
+        # max 10+128+127+512*127 = 65,289 blocks
+        # (33,427,968 bytes); the volume size limits first.
         nblocks = (len(data) + SECTOR - 1) // SECTOR
-        if nblocks > 10 + 128 + 127 + 16 * 127:
-            raise RuntimeError("mkferfs: file too large (max 1176064 bytes)")
+        if nblocks > MAX_FILE_BLOCKS:
+            raise RuntimeError(
+                f"mkferfs: file too large (max {MAX_FILE_BYTES} bytes)")
         secs = []
         for b in range(nblocks):
             sec = self.alloc_block()
@@ -244,20 +282,24 @@ class Image:
         struct.pack_into("<Q", self.buf, sb + SB_ITABLE, ITABLE_START)
         struct.pack_into("<Q", self.buf, sb + SB_ITABLE_SECTORS, ITABLE_SECTORS)
         struct.pack_into("<Q", self.buf, sb + SB_BITMAP, BITMAP_START)
-        struct.pack_into("<Q", self.buf, sb + SB_BITMAP_SECTORS, BITMAP_SECTORS)
+        struct.pack_into("<Q", self.buf, sb + SB_BITMAP_SECTORS,
+                         self.bitmap_sectors)
         struct.pack_into("<Q", self.buf, sb + SB_DATA, DATA_START)
         struct.pack_into("<Q", self.buf, sb + SB_VERSION, 1)
         struct.pack_into("<Q", self.buf, sb + SB_ROOT, 0)
         nbits = self.total - DATA_START
-        bitmap = bytearray(BITMAP_SECTORS * SECTOR)
+        bitmap = bytearray(self.bitmap_sectors * SECTOR)
         for bit in range(nbits):
             sec = DATA_START + bit
             if sec < self.next_block:
                 bitmap[bit // 8] |= 1 << (bit % 8)
-        for bit in range(nbits, BITMAP_SECTORS * SECTOR * 8):
+        for bit in range(nbits, self.bitmap_sectors * SECTOR * 8):
             bitmap[bit // 8] |= 1 << (bit % 8)
-        base = BITMAP_START * SECTOR
-        self.buf[base:base + len(bitmap)] = bitmap
+        # Bitmap sectors 4+ skip sector 22 (encryption header).
+        for idx in range(self.bitmap_sectors):
+            base = bitmap_sector(idx) * SECTOR
+            self.buf[base:base + SECTOR] = bitmap[idx * SECTOR:
+                                                   (idx + 1) * SECTOR]
 
 
 def main():
@@ -268,6 +310,7 @@ def main():
     extras = []
     builddir = "build"
     slots = False
+    total_sectors = TOTAL_SECTORS
     pos = []
     i = 0
     while i < len(argv):
@@ -286,6 +329,12 @@ def main():
         elif argv[i] == "--slots":
             slots = True
             i += 1
+        elif argv[i] == "--sectors" and i + 1 < len(argv):
+            if not argv[i + 1].isdigit():
+                print(f"mkferfs: --sectors wants a number, got {argv[i + 1]}")
+                return 1
+            total_sectors = int(argv[i + 1])
+            i += 2
         elif argv[i] == "--builddir" and i + 1 < len(argv):
             builddir = argv[i + 1]
             i += 2
@@ -295,6 +344,17 @@ def main():
         else:
             pos.append(argv[i])
             i += 1
+    if total_sectors <= DATA_START or total_sectors > MAX_TOTAL_SECTORS:
+        print(f"mkferfs: --sectors must be {DATA_START + 1}.."
+              f"{MAX_TOTAL_SECTORS}, got {total_sectors}")
+        return 1
+    if slots and total_sectors != TOTAL_SECTORS:
+        # A/B slot offsets are fixed at sectors 16384/18432
+        # (kernel ab-slots, ferra-pkg); a larger volume would
+        # overlap them.
+        print("mkferfs: --slots requires the legacy "
+              f"{TOTAL_SECTORS}-sector volume")
+        return 1
     if packages is None:
         packages = ["hello", "args", "nettest", "dnstest",
                     "netlisten", "httpd"]
@@ -499,9 +559,14 @@ def main():
         print(f"mkferfs: too many files ({next_ino} inodes > {INODE_COUNT})")
         return 1
 
-    img = Image(TOTAL_SECTORS)
+    img = Image(total_sectors)
     for path, (data, uid, gid, mode) in files.items():
-        img.make_file(file_ino[path], data, uid, gid, mode)
+        try:
+            img.make_file(file_ino[path], data, uid, gid, mode)
+        except RuntimeError as e:
+            print(f"mkferfs: {e} (file {path}; volume is "
+                  f"{total_sectors} sectors, try --sectors)")
+            return 1
     for d in dir_paths:
         entries = []
         for sub in dir_paths:
@@ -526,7 +591,7 @@ def main():
             # sector 16384, slot B at 18432, 2048 sectors each.
             f.write(b"\x00" * (4096 * SECTOR))
     sizes = ", ".join(f"/bin/{p} {pkg_sizes[p]} bytes" for p in packages)
-    print(f"mkferfs: wrote {image_path} ({TOTAL_SECTORS} sectors, "
+    print(f"mkferfs: wrote {image_path} ({total_sectors} sectors, "
           f"{img.next_block - DATA_START} data blocks used, "
           f"packages: {','.join(packages) if packages else '(none)'}"
           + (f", {sizes}" if sizes else "") + ")")

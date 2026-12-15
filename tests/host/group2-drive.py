@@ -895,53 +895,122 @@ def sc_ab(a):
 
 def sc_acme(a):
     """ACME gate: /bin/acme against a local mock ACME directory
-    (tests/host/acme-mock.py, HTTPS with a P-256 leaf signed by
-    a test CA; JWS/nonce/http-01/CSR verified host-side).
-    First run pins the wrong CA and must fail CA validation;
-    second run completes account/order/http-01/finalize/cert.
-    Real Let's Encrypt is unverified (P-384 chain; PHASE-D.md)."""
+    (tests/host/acme-mock.py) serving a Let's-Encrypt-shaped
+    P-384 chain (P-384 root pinned, P-384 intermediate,
+    SHA-384 signatures; JWS/nonce/http-01/CSR verified
+    host-side). Runs: expired leaf rejected, P-384 leaf
+    handshake (CertificateVerify ecdsa_secp384r1_sha384)
+    accepted, wrong pinned root rejected, then
+    `acme renew` with a 10-day installed cert re-issues
+    (P-256 leaf), installs the daily crontab entry, and a
+    second `acme renew` reports not-due. Real Let's Encrypt
+    remains unverified (needs a public domain; PHASE-D.md)."""
     import subprocess as sp, threading
     r = Results()
     work = f"{OUT}/acme"
-    mock = sp.Popen(
-        [sys.executable, "tests/host/acme-mock.py",
-         "--port", "18443", "--http-port", str(a.port),
-         "--cert", f"{work}/server-chain.pem",
-         "--key", f"{work}/server.key",
-         "--ca-pem", f"{work}/ca.pem",
-         "--ca-key", f"{work}/ca.key",
-         "--workdir", work],
-        stdout=sp.PIPE, stderr=sp.STDOUT)
-    mock_log = []
-    def reader():
-        for line in mock.stdout:
-            mock_log.append(line.decode(errors="replace").strip())
-    threading.Thread(target=reader, daemon=True).start()
-    time.sleep(1.5)
+
+    def start_mock(port, cert, key, extra=()):
+        mock = sp.Popen(
+            [sys.executable, "tests/host/acme-mock.py",
+             "--port", str(port), "--http-port", str(a.port),
+             "--cert", f"{work}/{cert}",
+             "--key", f"{work}/{key}",
+             "--ca-pem", f"{work}/intermediate.pem",
+             "--ca-key", f"{work}/intermediate.key",
+             "--chain-pem", f"{work}/ca.pem",
+             "--workdir", work] + list(extra),
+            stdout=sp.PIPE, stderr=sp.STDOUT)
+        log = []
+        def reader():
+            for line in mock.stdout:
+                log.append(line.decode(errors="replace").strip())
+        threading.Thread(target=reader, daemon=True).start()
+        time.sleep(1.5)
+        return mock, log
+
+    def stop_mock(mock):
+        mock.terminate()
+        try:
+            mock.wait(timeout=5)
+        except Exception:
+            mock.kill()
+
+    g = Guest(a.kernel, a.disk, fwd=[(a.port, 80)])
+    boot_shell(g, r)
+    # Expired leaf: chain is otherwise valid P-384.
+    mock, _log = start_mock(18444, "expired-chain.pem",
+                            "expired.key")
     try:
-        g = Guest(a.kernel, a.disk, fwd=[(a.port, 80)])
-        boot_shell(g, r)
-        ok, out = g.cmd("acme /etc/acme/acme-bad.conf",
+        ok, out = g.cmd("acme /etc/acme/acme-expired.conf",
                         "feros$ ", 300)
         r.note(ok and b"ACME FAIL" in out
-               and b"certificate signature" in out,
-               "wrong pinned CA rejected",
+               and b"outside validity window" in out,
+               "expired P-384-chain leaf rejected",
                out[-160:].decode(errors="replace").strip())
-        ok, out = g.cmd("acme", "feros$ ", 1800)
+    finally:
+        stop_mock(mock)
+    # P-384 leaf: one full handshake (chain + CertificateVerify
+    # ecdsa_secp384r1_sha384) against a directory-only mock;
+    # reaching "directory lacks" proves the handshake passed.
+    mock, _log = start_mock(18445, "server384-chain.pem",
+                            "server384.key",
+                            extra=("--directory-only",))
+    try:
+        ok, out = g.cmd("acme /etc/acme/acme-p384.conf",
+                        "feros$ ", 600)
+        r.note(ok and b"ACME CA validation ok" in out
+               and b"directory lacks" in out
+               and b"CertificateVerify" not in out,
+               "P-384 leaf chain + CertificateVerify accepted",
+               out[-160:].decode(errors="replace").strip())
+    finally:
+        stop_mock(mock)
+    # Main mock: P-256 leaf under P-384 intermediate/root.
+    mock, mock_log = start_mock(18443, "server-chain.pem",
+                                "server.key")
+    try:
+        ok, out = g.cmd("acme /etc/acme/acme-bad.conf",
+                        "feros$ ", 600)
+        r.note(ok and b"ACME FAIL" in out
+               and b"certificate signature" in out,
+               "wrong pinned P-384 root rejected",
+               out[-160:].decode(errors="replace").strip())
+        # 9 child handshakes, each with two P-384 chain
+        # verifies + X25519 + JWS sign under QEMU TCG:
+        # measured ~30 min on a contended host.
+        ok, out = g.cmd("acme renew",
+                        "feros$ ", 3600)
         for needle, name in [
-                (b"ACME CA validation ok", "CA validation ok"),
+                (b"ACME renew due (cert expires in",
+                 "renew due (10-day cert)"),
+                (b"ACME CA validation ok",
+                 "P-384 chain validation ok"),
                 (b"ACME directory ok", "directory fetched"),
                 (b"ACME account ok", "account created (JWS)"),
                 (b"ACME order ok", "order created"),
                 (b"ACME http-01 challenge file written",
                  "http-01 file written"),
-                (b"ACME authorization valid", "authorization valid"),
+                (b"ACME authorization valid",
+                 "authorization valid"),
                 (b"ACME certificate installed for example.test",
-                 "certificate installed")]:
+                 "certificate installed"),
+                (b"ACME renewal cron entry installed",
+                 "renewal cron entry installed")]:
             r.note(ok and needle in out, name)
         if not ok or b"ACME certificate installed" not in out:
             print("ACME OUT TAIL:",
                   out[-600:].decode(errors="replace"), flush=True)
+        ok, out = g.cmd("acme renew",
+                        "feros$ ", 120)
+        r.note(ok and b"ACME renew not due" in out,
+               "renew not due after re-issue (90-day cert)",
+               out[-160:].decode(errors="replace").strip())
+        r.note(ok and b"cron entry already present" in out,
+               "cron entry idempotent on second renew")
+        ok, out = g.cmd("cat /etc/crontab", "feros$ ", 60)
+        r.note(ok and b"17 3 * * * root acme renew" in out,
+               "crontab has daily acme renew entry",
+               out[-160:].decode(errors="replace").strip())
         ok, out = g.cmd("cat /etc/acme/cert.pem", "feros$ ", 60)
         r.note(ok and b"BEGIN CERTIFICATE" in out,
                "cert.pem on guest")
@@ -953,11 +1022,7 @@ def sc_acme(a):
         r.note(rc == 33, "halt -> exit 33", f"exit={rc}")
         save_log(g, "acme")
     finally:
-        mock.terminate()
-        try:
-            mock.wait(timeout=5)
-        except Exception:
-            mock.kill()
+        stop_mock(mock)
     time.sleep(0.5)
     log = "\n".join(mock_log)
     print("MOCK LOG:", log, flush=True)
@@ -968,23 +1033,24 @@ def sc_acme(a):
              "mock fetched + verified http-01"),
             ("csr verify rc=0", "mock verified CSR signature"),
             ("certificate issued for example.test",
-             "mock CA issued certificate"),
+             "mock intermediate issued certificate"),
             ("certificate downloaded", "mock served certificate")]:
         r.note(needle in log, name)
     r.note("REJECTED" not in log and "mismatch" not in log,
            "no JWS/http-01 rejections")
-    # Host-side chain check of the issued leaf.
+    # Host-side chain check of the issued leaf (P-256 leaf,
+    # SHA-384 signature by the P-384 intermediate).
     v = sp.run(["openssl", "verify", "-CAfile", f"{work}/ca.pem",
+                "-untrusted", f"{work}/intermediate.pem",
                 f"{work}/leaf.pem"], capture_output=True, text=True)
     r.note(v.returncode == 0 and "OK" in v.stdout,
-           "issued leaf verifies to test CA", v.stdout.strip())
+           "issued leaf verifies to P-384 root", v.stdout.strip())
     v = sp.run(["openssl", "x509", "-in", f"{work}/leaf.pem",
                 "-noout", "-ext", "subjectAltName"],
                capture_output=True, text=True)
     r.note("example.test" in v.stdout, "issued leaf SAN example.test",
            v.stdout.strip())
     return r.summary("acme")
-
 
 SCENARIOS = {"argon": sc_argon, "service": sc_service,
              "dhcp": sc_dhcp, "slaac": sc_slaac, "pkg": sc_pkg, "ssh": sc_ssh, "ab": sc_ab, "acme": sc_acme}

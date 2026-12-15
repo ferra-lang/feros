@@ -1,0 +1,309 @@
+// bigfile.fer — Stage 2 large-file gate program (tests only).
+//
+//   bigfile write <path> <bytes>   write the deterministic
+//                                  pattern file, print FNV-1a32
+//   bigfile check <path> <bytes>   read it back, verify every
+//                                  byte against the pattern
+//                                  and the exact length, print
+//                                  FNV-1a32
+//
+// Pattern byte i: (i*31 + (i>>8)*7 + (i>>16)) & 255 — the host
+// side (tests/host/ferfs-large.py) generates and checks the
+// same bytes, so a file embedded by mkferfs and a file written
+// on FerOS are verified against one definition. Output lines:
+//   BIGFILE WRITE OK bytes=<n> fnv=<8 hex digits>
+//   BIGFILE CHECK OK bytes=<n> fnv=<8 hex digits>
+//   BIGFILE FAIL <what> ...
+
+const SYS_EXIT: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_READ: usize = 2;
+const SYS_OPEN: usize = 8;
+const SYS_CLOSE: usize = 9;
+const SYS_SLEEP: usize = 5;
+const OPEN_READ: usize = 0;
+const OPEN_WRITE: usize = 1;
+const OPEN_CREAT: usize = 64;
+const OPEN_TRUNC: usize = 512;
+const ARGV_PAGE: usize = 100663296; // 0x6000000
+
+fn sys_call(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    let mut ret: i64 = 0;
+    unsafe {
+        asm!("int 128\nmov {4}, rax", in("rax") nr, in("rdi") a0, in("rsi") a1, in("rdx") a2, out("rcx") ret);
+    }
+    ret
+}
+
+// File syscalls take the VFS try-lock and return -11 (EAGAIN)
+// when main holds it (fs/vfs/src/lock.fer); retry after a
+// short sleep, as sh.fer does for its writes.
+fn sys_file(nr: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    loop {
+        let n = sys_call(nr, a0, a1, a2);
+        if n != -11 {
+            return n;
+        }
+        sys_call(SYS_SLEEP, 10, 0, 0);
+    }
+}
+
+fn poke(p: usize, i: usize, v: u8) {
+    unsafe {
+        (p as *mut u8).offset(i as isize).write(v);
+    }
+}
+
+fn peek(p: usize, i: usize) -> u8 {
+    unsafe { (p as *const u8).offset(i as isize).read() }
+}
+
+fn read_u64(p: usize) -> u64 {
+    unsafe { (p as *const u64).read() }
+}
+
+// Output scratch: a spare argv-page slot holds the buffer base
+// (the sh.fer prelude pattern).
+fn init_scratch(p: usize) {
+    unsafe {
+        ((ARGV_PAGE + 2048) as *mut u64).write(p as u64);
+    }
+}
+
+fn scratch() -> usize {
+    read_u64(ARGV_PAGE + 2048) as usize
+}
+
+fn print_buf(p: usize, len: usize) {
+    let mut done: usize = 0;
+    while done < len {
+        let n = sys_call(SYS_WRITE, 1, p + done, len - done);
+        if n <= 0 {
+            break;
+        }
+        done += n as usize;
+    }
+}
+
+fn print_str(s: &str) {
+    let buf = scratch() + 6144;
+    let mut i: usize = 0;
+    while i < s.len() as usize {
+        poke(buf, i, s[i] as u8);
+        i += 1;
+    }
+    print_buf(buf, i);
+}
+
+fn print_num(n: usize) {
+    let buf = scratch() + 6400;
+    if n == 0 {
+        poke(buf, 0, 48u8);
+        print_buf(buf, 1);
+        return;
+    }
+    let mut digits: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    let dp: usize = unsafe { (&raw const digits[0]) as usize };
+    let mut len: usize = 0;
+    let mut v = n;
+    while v > 0 {
+        poke(dp, len, (48usize + (v % 10)) as u8);
+        v = v / 10;
+        len += 1;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        poke(buf, i, peek(dp, len - 1 - i));
+        i += 1;
+    }
+    print_buf(buf, len);
+}
+
+fn print_hex32(v: u64) {
+    let buf = scratch() + 6500;
+    let mut i: usize = 0;
+    while i < 8 {
+        let d = ((v >> ((7usize - i) * 4)) & 15u64) as usize;
+        let c = if d < 10 { 48usize + d } else { 87usize + d };
+        poke(buf, i, c as u8);
+        i += 1;
+    }
+    print_buf(buf, 8);
+}
+
+fn buf_len(p: usize) -> usize {
+    let mut n: usize = 0;
+    while peek(p, n) != 0u8 {
+        n += 1;
+    }
+    n
+}
+
+fn buf_eq_str(p: usize, len: usize, s: &str) -> bool {
+    if len != s.len() as usize {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        if peek(p, i) != s[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_num(p: usize, len: usize) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < len {
+        let b = peek(p, i);
+        if b < 48u8 || b > 57u8 {
+            break;
+        }
+        n = n * 10 + (b - 48u8) as usize;
+        i += 1;
+    }
+    n
+}
+
+fn pattern(i: usize) -> u8 {
+    // Ferra `as u8` does not truncate, so mask explicitly.
+    (((i * 31) + ((i >> 8) * 7) + (i >> 16)) & 255) as u8
+}
+
+fn fnv_step(h: u64, b: u8) -> u64 {
+    ((h ^ (b as u64)) * 16777619u64) & 4294967295u64
+}
+
+fn fail(what: &str, detail: i64) {
+    print_str("BIGFILE FAIL ");
+    print_str(what);
+    print_str(" ");
+    if detail < 0 {
+        print_str("-");
+        print_num((0i64 - detail) as usize);
+    } else {
+        print_num(detail as usize);
+    }
+    print_str("\r\n");
+    sys_call(SYS_EXIT, 1, 0, 0);
+}
+
+fn main() {
+    let mut sbuf: [u64; 1024];
+    let sp: usize = unsafe { (&raw const sbuf[1023]) as usize };
+    init_scratch(sp);
+    let argc = read_u64(ARGV_PAGE) as usize;
+    if argc < 4 {
+        fail("argc", argc as i64);
+        return;
+    }
+    let mode = read_u64(ARGV_PAGE + 16) as usize;
+    let path = read_u64(ARGV_PAGE + 24) as usize;
+    let size_arg = read_u64(ARGV_PAGE + 32) as usize;
+    let total = parse_num(size_arg, buf_len(size_arg));
+    let is_write = buf_eq_str(mode, buf_len(mode), "write");
+    let is_check = buf_eq_str(mode, buf_len(mode), "check");
+    if !is_write && !is_check {
+        fail("mode", 0);
+        return;
+    }
+    let flags = if is_write {
+        OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC
+    } else {
+        OPEN_READ
+    };
+    let fd = sys_file(SYS_OPEN, path, flags, 420);
+    if fd < 0 {
+        fail("open", fd);
+        return;
+    }
+    let mut h: u64 = 2166136261u64;
+    let mut done: usize = 0;
+    while done < total {
+        let mut chunk: usize = 8192;
+        if chunk > total - done {
+            chunk = total - done;
+        }
+        if is_write {
+            let mut i: usize = 0;
+            while i < chunk {
+                let b = pattern(done + i);
+                poke(sp, i, b);
+                h = fnv_step(h, b);
+                i += 1;
+            }
+            let mut sent: usize = 0;
+            while sent < chunk {
+                let n = sys_file(
+                    SYS_WRITE,
+                    fd as usize,
+                    sp + sent,
+                    chunk - sent,
+                );
+                if n <= 0 {
+                    fail("write", n);
+                    return;
+                }
+                sent += n as usize;
+            }
+        } else {
+            let mut got: usize = 0;
+            while got < chunk {
+                let n = sys_file(
+                    SYS_READ,
+                    fd as usize,
+                    sp + got,
+                    chunk - got,
+                );
+                if n < 0 {
+                    fail("read", n);
+                    return;
+                }
+                if n == 0 {
+                    fail("short", (done + got) as i64);
+                    return;
+                }
+                got += n as usize;
+            }
+            let mut i: usize = 0;
+            while i < chunk {
+                let b = peek(sp, i);
+                if b != pattern(done + i) {
+                    print_str("BIGFILE FAIL byte-at ");
+                    print_num(done + i);
+                    print_str(" got=");
+                    print_num(b as usize);
+                    print_str(" want=");
+                    print_num(pattern(done + i) as usize);
+                    print_str("\r\n");
+                    sys_call(SYS_EXIT, 1, 0, 0);
+                    return;
+                }
+                h = fnv_step(h, b);
+                i += 1;
+            }
+        }
+        done += chunk;
+    }
+    if is_check {
+        // Exact length: one more read must hit EOF.
+        let n = sys_file(SYS_READ, fd as usize, sp, 1);
+        if n != 0 {
+            fail("trailing", n);
+            return;
+        }
+    }
+    sys_file(SYS_CLOSE, fd as usize, 0, 0);
+    if is_write {
+        print_str("BIGFILE WRITE OK bytes=");
+    } else {
+        print_str("BIGFILE CHECK OK bytes=");
+    }
+    print_num(total);
+    print_str(" fnv=");
+    print_hex32(h);
+    print_str("\r\n");
+    sys_call(SYS_EXIT, 0, 0, 0);
+}

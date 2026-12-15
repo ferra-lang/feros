@@ -787,7 +787,7 @@ fn vfs_unlink(vfs: usize, kpath: usize, klen: usize) -> i64 {
     let sc = st_get(fs, FSK_SCRATCH_A);
     let mut off: usize = 0;
     while off < size {
-        let sec = fs_block_of_buf(fs, pbp, off / FS_SECTOR);
+        let sec = fs_block_of_buf(fs, parent_ino as usize, pbp, off / FS_SECTOR);
         if sec == 0 {
             return ERR_EIO;
         }

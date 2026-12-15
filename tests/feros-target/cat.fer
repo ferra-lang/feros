@@ -1,0 +1,22 @@
+// Stage 1 gate: args + std::fs read/write on FerOS.
+// Usage: stage1-cat <file> — prints the file, then writes a
+// copy to /tmp/stage1-out.txt and reports success.
+fn run(path: &str) -> Result<(), String> {
+    let content = std::fs::read_to_string(path)?;
+    print!("{}", content);
+    std::fs::write("/tmp/stage1-out.txt", &content)?;
+    println!("stage1-cat: wrote /tmp/stage1-out.txt");
+    return Ok(());
+}
+
+fn main() {
+    let args = std::env::args();
+    if args.len() < 2 {
+        println!("usage: stage1-cat <file>");
+        return;
+    }
+    match run(&args[1]) {
+        Ok(()) => {},
+        Err(e) => println!("error: {}", e),
+    }
+}

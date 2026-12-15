@@ -997,6 +997,221 @@ pub fn hkdf_expand_label(secret: &[u8], label: &str, context: &[u8], len: i32) -
     return Ok(hkdf_expand(secret, &info, len));
 }
 
+fn rotr64(x: u64, n: i32) -> u64 {
+    return (x >> n) | (x << (64 - n));
+}
+
+fn shr64(x: u64, n: i32) -> u64 {
+    return x >> n;
+}
+
+fn sha512_k() -> Vec<u64> {
+    let mut k: Vec<u64> = Vec::new();
+    k.push(4794697086780616226u64);
+    k.push(8158064640168781261u64);
+    k.push(13096744586834688815u64);
+    k.push(16840607885511220156u64);
+    k.push(4131703408338449720u64);
+    k.push(6480981068601479193u64);
+    k.push(10538285296894168987u64);
+    k.push(12329834152419229976u64);
+    k.push(15566598209576043074u64);
+    k.push(1334009975649890238u64);
+    k.push(2608012711638119052u64);
+    k.push(6128411473006802146u64);
+    k.push(8268148722764581231u64);
+    k.push(9286055187155687089u64);
+    k.push(11230858885718282805u64);
+    k.push(13951009754708518548u64);
+    k.push(16472876342353939154u64);
+    k.push(17275323862435702243u64);
+    k.push(1135362057144423861u64);
+    k.push(2597628984639134821u64);
+    k.push(3308224258029322869u64);
+    k.push(5365058923640841347u64);
+    k.push(6679025012923562964u64);
+    k.push(8573033837759648693u64);
+    k.push(10970295158949994411u64);
+    k.push(12119686244451234320u64);
+    k.push(12683024718118986047u64);
+    k.push(13788192230050041572u64);
+    k.push(14330467153632333762u64);
+    k.push(15395433587784984357u64);
+    k.push(489312712824947311u64);
+    k.push(1452737877330783856u64);
+    k.push(2861767655752347644u64);
+    k.push(3322285676063803686u64);
+    k.push(5560940570517711597u64);
+    k.push(5996557281743188959u64);
+    k.push(7280758554555802590u64);
+    k.push(8532644243296465576u64);
+    k.push(9350256976987008742u64);
+    k.push(10552545826968843579u64);
+    k.push(11727347734174303076u64);
+    k.push(12113106623233404929u64);
+    k.push(14000437183269869457u64);
+    k.push(14369950271660146224u64);
+    k.push(15101387698204529176u64);
+    k.push(15463397548674623760u64);
+    k.push(17586052441742319658u64);
+    k.push(1182934255886127544u64);
+    k.push(1847814050463011016u64);
+    k.push(2177327727835720531u64);
+    k.push(2830643537854262169u64);
+    k.push(3796741975233480872u64);
+    k.push(4115178125766777443u64);
+    k.push(5681478168544905931u64);
+    k.push(6601373596472566643u64);
+    k.push(7507060721942968483u64);
+    k.push(8399075790359081724u64);
+    k.push(8693463985226723168u64);
+    k.push(9568029438360202098u64);
+    k.push(10144078919501101548u64);
+    k.push(10430055236837252648u64);
+    k.push(11840083180663258601u64);
+    k.push(13761210420658862357u64);
+    k.push(14299343276471374635u64);
+    k.push(14566680578165727644u64);
+    k.push(15097957966210449927u64);
+    k.push(16922976911328602910u64);
+    k.push(17689382322260857208u64);
+    k.push(500013540394364858u64);
+    k.push(748580250866718886u64);
+    k.push(1242879168328830382u64);
+    k.push(1977374033974150939u64);
+    k.push(2944078676154940804u64);
+    k.push(3659926193048069267u64);
+    k.push(4368137639120453308u64);
+    k.push(4836135668995329356u64);
+    k.push(5532061633213252278u64);
+    k.push(6448918945643986474u64);
+    k.push(6902733635092675308u64);
+    k.push(7801388544844847127u64);
+    return k;
+}
+
+fn block_byte512(data: &[u8], total: i32, bitlen: i64, p: i32) -> u32 {
+    if p < data.len() {
+        return data[p] as u32;
+    }
+    if p == data.len() {
+        return 128u32;
+    }
+    if p >= total - 8 {
+        let shift = (total - 1 - p) * 8;
+        return ((bitlen >> shift) & 255) as u32;
+    }
+    return 0u32;
+}
+
+fn sha512_impl(data: &[u8], init: Vec<u64>) -> Vec<u8> {
+    let k = sha512_k();
+    let mut h: Vec<u64> = init;
+    let bitlen = data.len() as i64 * 8;
+    let mut total = data.len() + 1 + 16;
+    while total % 128 != 0 {
+        total = total + 1;
+    }
+    let mut w: Vec<u64> = Vec::new();
+    let mut wi = 0;
+    while wi < 80 {
+        w.push(0u64);
+        wi = wi + 1;
+    }
+    let mut block_start: i32 = 0;
+    while block_start < total {
+        let mut t = 0;
+        while t < 16 {
+            let p = block_start + t * 8;
+            let mut word: u64 = 0u64;
+            let mut b = 0;
+            while b < 8 {
+                let byte: u64 = block_byte512(data, total, bitlen, p + b) as u64;
+                word = (word << 8) | byte;
+                b = b + 1;
+            }
+            w[t] = word;
+            t = t + 1;
+        }
+        let mut t2 = 16;
+        while t2 < 80 {
+            let s0 = rotr64(w[t2 - 15], 1) ^ rotr64(w[t2 - 15], 8) ^ shr64(w[t2 - 15], 7);
+            let s1 = rotr64(w[t2 - 2], 19) ^ rotr64(w[t2 - 2], 61) ^ shr64(w[t2 - 2], 6);
+            w[t2] = s1 + w[t2 - 7] + s0 + w[t2 - 16];
+            t2 = t2 + 1;
+        }
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+        let mut r = 0;
+        while r < 80 {
+            let big_s1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh + big_s1 + ch + k[r] + w[r];
+            let big_s0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = big_s0 + maj;
+            hh = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+            r = r + 1;
+        }
+        h[0] = h[0] + a;
+        h[1] = h[1] + b;
+        h[2] = h[2] + c;
+        h[3] = h[3] + d;
+        h[4] = h[4] + e;
+        h[5] = h[5] + f;
+        h[6] = h[6] + g;
+        h[7] = h[7] + hh;
+        block_start = block_start + 128;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 8 {
+        out.push(((h[i] >> 56) & 255u64) as u8);
+        out.push(((h[i] >> 48) & 255u64) as u8);
+        out.push(((h[i] >> 40) & 255u64) as u8);
+        out.push(((h[i] >> 32) & 255u64) as u8);
+        out.push(((h[i] >> 24) & 255u64) as u8);
+        out.push(((h[i] >> 16) & 255u64) as u8);
+        out.push(((h[i] >> 8) & 255u64) as u8);
+        out.push((h[i] & 255u64) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn sha384(data: &[u8]) -> Vec<u8> {
+    let mut init: Vec<u64> = Vec::new();
+    init.push(14680500436340154072u64);
+    init.push(7105036623409894663u64);
+    init.push(10473403895298186519u64);
+    init.push(1526699215303891257u64);
+    init.push(7436329637833083697u64);
+    init.push(10282925794625328401u64);
+    init.push(15784041429090275239u64);
+    init.push(5167115440072839076u64);
+    let full = sha512_impl(data, init);
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 48 {
+        out.push(full[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
 fn rotl32(x: u32, n: i32) -> u32 {
     return ((x << n) | (x >> (32 - n))) & MASK32;
 }
@@ -2850,11 +3065,16 @@ pub fn ecdsa_p256_verify(point: &[u8], hash: &[u8], sig: &[u8]) -> bool {
 //   - CA validation: X.509 chain (leaf + intermediates from
 //     the Certificate message) verified link by link to the
 //     pinned CA certificate in the config (ca=, DER), ECDSA
-//     P-256/SHA-256 signatures only; issuer/subject chaining,
-//     basicConstraints CA:TRUE on issuers, validity window vs
-//     SYS_TIME, SAN dNSName (exact or one-label wildcard) or
-//     iPAddress match for the directory host, then
-//     CertificateVerify (ecdsa_secp256r1_sha256) and Finished
+//     P-256/SHA-256 and P-384/SHA-384 (the Let's Encrypt
+//     ECDSA chain shape: P-384 intermediate/root, leaf key
+//     P-256 or P-384; mixed links verify by issuer curve);
+//     issuer/subject chaining, basicConstraints CA:TRUE on
+//     issuers, validity window vs SYS_TIME, SAN dNSName
+//     (exact or one-label wildcard) or iPAddress match for
+//     the directory host, then CertificateVerify
+//     (ecdsa_secp256r1_sha256 or ecdsa_secp384r1_sha384,
+//     matching the leaf key) and Finished. No RSA, no CA
+//     store: one pinned CA (for LE, pin ISRG Root X2 DER)
 //   - ACME: directory, newNonce, newAccount (ES256 JWS, JWK),
 //     newOrder, http-01 challenge (key authorization written
 //     under <webroot>/.well-known/acme-challenge/, served by
@@ -2865,10 +3085,16 @@ pub fn ecdsa_p256_verify(point: &[u8], hash: &[u8], sig: &[u8]) -> bool {
 // Config: key=value lines (default /etc/acme/acme.conf, or
 // argv[1]): directory, domain, email, ca, webroot, cert (DER
 // out), cert_pem, key (raw 32-byte out), account_key.
-// Unverified vs real Let's Encrypt: see docs/phases/PHASE-D.md
-// (LE's ECDSA chain is P-384/SHA-384, which this client cannot
-// verify or offer in signature_algorithms; gated against a
-// local mock ACME directory with a P-256 CA instead).
+// Usage: acme [cfg] issues unconditionally; acme renew [cfg]
+// re-issues only when the installed cert (cert=) is missing,
+// unparsable, expired, or expires within 30 days, and both
+// modes ensure a daily /etc/crontab renewal entry
+// ("17 3 * * * root acme renew") exists. After an install,
+// httpsd is asked to restart via the supervisor so it picks
+// up the new cert (best effort). Still unverified against
+// real Let's Encrypt (needs a public domain + port 80);
+// gated against a local mock directory serving an LE-shaped
+// P-384 chain. See docs/phases/PHASE-D.md.
 
 pub fn random_bytes(n: i32) -> Result<Vec<u8>, String> {
     if n <= 0 || n > 1024 {
@@ -3305,6 +3531,996 @@ fn json_first_array_str(body: &Vec<u8>, key: &str) -> Vec<u8> {
     Vec::new()
 }
 
+// ---- ECDSA P-384 verify (hand-written, Group 2 ACME) ----
+// Let's Encrypt's ECDSA chain is P-384/SHA-384, so chain and
+// CertificateVerify validation need P-384 verify. Upstream
+// packages/crypto has ecdsa_p384_verify, but on a generic
+// Montgomery bignum layer behind a struct (EcCtx), which
+// tools/extract-crypto.py (function-level extraction) cannot
+// lift. This section mirrors the extracted P-256 code's
+// arithmetic pattern at 24 x 16-bit limbs (Jacobian points,
+// a = -3; p = 2^384 - 2^128 - 2^96 + 2^32 - 1, so folding a
+// high limb k >= 24 adds v at k-16 and k-18, subtracts v at
+// k-22, adds v at k-24), but on a fixed limb pool allocated
+// once per verify instead of a fresh Vec per field
+// operation: Vec push/realloc churn plus the allocator
+// quarantine made a Vec-per-op version take minutes per
+// verify under QEMU TCG (measured in the acme gate), the
+// same reason httpsd signs via fixed buffers (sign_fixed).
+// Pool layout (limb offsets, element = 24 limbs):
+//   Q 0/24/48, G 72/96/120, acc 144/168/192,
+//   G+Q 216/240/264, point/mod-n temps 288..,
+//   mul product temp 1008..1056, r/s/z/w/u1/u2 scalars
+//   1056..1200. Pool is 1200 limbs.
+// Verify only: no P-384 signing or key generation (account
+// and certificate keys stay P-256/ES256). Not constant-time,
+// like the P-256 code it mirrors; it only ever verifies
+// public signatures over public data.
+
+fn p384_p_limb(i: i32) -> i64 {
+    if i == 2 || i == 3 || i == 4 || i == 5 {
+        return 0;
+    }
+    if i == 8 {
+        return 65534;
+    }
+    return 65535;
+}
+
+fn p384_n_limb(i: i32) -> i64 {
+    if i >= 12 {
+        return 65535;
+    }
+    if i == 0 { return 10611; }
+    if i == 1 { return 52421; }
+    if i == 2 { return 6506; }
+    if i == 3 { return 60652; }
+    if i == 4 { return 42874; }
+    if i == 5 { return 18608; }
+    if i == 6 { return 3506; }
+    if i == 7 { return 22554; }
+    if i == 8 { return 11743; }
+    if i == 9 { return 62519; }
+    if i == 10 { return 19841; }
+    return 51043;
+}
+
+// 2p limbs, for a - b + 2p in fe_sub.
+fn p384_tp_limb(i: i32) -> i64 {
+    if i == 0 { return 65534; }
+    if i == 2 { return 1; }
+    if i == 3 || i == 4 || i == 5 { return 0; }
+    if i == 6 { return 65534; }
+    if i == 8 { return 65533; }
+    return 65535;
+}
+
+fn fe384_zero(pool: &mut Vec<i64>, out: i32) {
+    let mut i = 0;
+    while i < 24 {
+        pool[out + i] = 0;
+        i = i + 1;
+    }
+}
+
+fn fe384_copy(pool: &mut Vec<i64>, out: i32, a: i32) {
+    let mut i = 0;
+    while i < 24 {
+        pool[out + i] = pool[a + i];
+        i = i + 1;
+    }
+}
+
+fn fe384_is_zero(pool: &mut Vec<i64>, a: i32) -> bool {
+    let mut i = 0;
+    while i < 24 {
+        if pool[a + i] != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn fe384_eq(pool: &mut Vec<i64>, a: i32, b: i32) -> bool {
+    let mut i = 0;
+    while i < 24 {
+        if pool[a + i] != pool[b + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Carry-propagate element at out (floor-mod split, folding
+// limb-23 overflow: c*2^384 = c*(2^128 + 2^96 - 2^32 + 1)),
+// then conditional-subtract p. Caller guarantees the value
+// is congruent to the result mod p and < 2^384 + overflow.
+fn fe384_carry(pool: &mut Vec<i64>, out: i32) {
+    let mut round = 0;
+    while round < 6 {
+        let mut changed = false;
+        let mut j = 0;
+        while j < 23 {
+            let v = pool[out + j];
+            let r = v & 65535;
+            // Ferra >> on i64 is logical, so split the
+            // sign instead of (v - r) >> 16 / division.
+            let c = if v >= 0 {
+                v >> 16
+            } else {
+                0i64 - (((0i64 - v) + 65535) >> 16)
+            };
+            if c != 0 || r != v {
+                changed = true;
+            }
+            pool[out + j] = r;
+            pool[out + j + 1] = pool[out + j + 1] + c;
+            j = j + 1;
+        }
+        let v23 = pool[out + 23];
+        let r23 = v23 & 65535;
+        let c23 = if v23 >= 0 {
+            v23 >> 16
+        } else {
+            0i64 - (((0i64 - v23) + 65535) >> 16)
+        };
+        pool[out + 23] = r23;
+        if c23 != 0 {
+            changed = true;
+            pool[out + 8] = pool[out + 8] + c23;
+            pool[out + 6] = pool[out + 6] + c23;
+            pool[out + 2] = pool[out + 2] - c23;
+            pool[out] = pool[out] + c23;
+        }
+        if !changed {
+            break;
+        }
+        round = round + 1;
+    }
+    let mut tries = 0;
+    while tries < 4 {
+        let mut ge = false;
+        let mut j2: i32 = 23;
+        while j2 >= 0 {
+            if pool[out + j2] > p384_p_limb(j2) {
+                ge = true;
+                break;
+            }
+            if pool[out + j2] < p384_p_limb(j2) {
+                ge = false;
+                break;
+            }
+            j2 = j2 - 1;
+        }
+        if j2 < 0 {
+            ge = true;
+        }
+        if !ge {
+            break;
+        }
+        let mut borrow: i64 = 0;
+        let mut k2 = 0;
+        while k2 < 24 {
+            let d = pool[out + k2] - p384_p_limb(k2) - borrow;
+            if d < 0 {
+                pool[out + k2] = d + 65536;
+                borrow = 1;
+            } else {
+                pool[out + k2] = d;
+                borrow = 0;
+            }
+            k2 = k2 + 1;
+        }
+        tries = tries + 1;
+    }
+}
+
+fn fe384_add(pool: &mut Vec<i64>, out: i32, a: i32, b: i32) {
+    let mut i = 0;
+    while i < 24 {
+        pool[out + i] = pool[a + i] + pool[b + i];
+        i = i + 1;
+    }
+    fe384_carry(&mut *pool, out);
+}
+
+fn fe384_sub(pool: &mut Vec<i64>, out: i32, a: i32, b: i32) {
+    let mut i = 0;
+    while i < 24 {
+        pool[out + i] = pool[a + i] - pool[b + i]
+            + p384_tp_limb(i);
+        i = i + 1;
+    }
+    // fold the 25th limb of 2p (value 1)
+    pool[out + 8] = pool[out + 8] + 1;
+    pool[out + 6] = pool[out + 6] + 1;
+    pool[out + 2] = pool[out + 2] - 1;
+    pool[out] = pool[out] + 1;
+    fe384_carry(&mut *pool, out);
+}
+
+// out = a * b mod p; product temp at pool 1008..1056, so
+// out/a/b must not overlap that range. Alias-safe.
+fn fe384_mul(pool: &mut Vec<i64>, out: i32, a: i32, b: i32) {
+    let tmp = 1008;
+    let mut i = 0;
+    while i < 48 {
+        pool[tmp + i] = 0;
+        i = i + 1;
+    }
+    let mut ii = 0;
+    while ii < 24 {
+        let av = pool[a + ii];
+        let mut jj = 0;
+        while jj < 24 {
+            pool[tmp + ii + jj] = pool[tmp + ii + jj]
+                + av * pool[b + jj];
+            jj = jj + 1;
+        }
+        ii = ii + 1;
+    }
+    // fold high limbs k=47..24
+    let mut k: i32 = 47;
+    while k >= 24 {
+        let v = pool[tmp + k];
+        if v != 0 {
+            pool[tmp + k] = 0;
+            pool[tmp + k - 16] = pool[tmp + k - 16] + v;
+            pool[tmp + k - 18] = pool[tmp + k - 18] + v;
+            pool[tmp + k - 22] = pool[tmp + k - 22] - v;
+            pool[tmp + k - 24] = pool[tmp + k - 24] + v;
+        }
+        k = k - 1;
+    }
+    fe384_copy(&mut *pool, out, tmp);
+    fe384_carry(&mut *pool, out);
+}
+
+// Modulus limb selector for the generic inverse:
+// which 0 = p, 1 = n.
+fn p384_mod_limb(which: i32, i: i32) -> i64 {
+    if which == 0 {
+        return p384_p_limb(i);
+    }
+    return p384_n_limb(i);
+}
+
+fn inv384_is_one(pool: &mut Vec<i64>, a: i32) -> bool {
+    if pool[a] != 1 {
+        return false;
+    }
+    let mut i = 1;
+    while i < 24 {
+        if pool[a + i] != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// a = a / 2, a is 25 limbs (x values in the inverse).
+fn inv384_shr25(pool: &mut Vec<i64>, a: i32) {
+    let mut i = 0;
+    while i < 24 {
+        pool[a + i] = (pool[a + i] >> 1)
+            | ((pool[a + i + 1] & 1) << 15);
+        i = i + 1;
+    }
+    pool[a + 24] = pool[a + 24] >> 1;
+}
+
+// a = a / 2, a is 24 limbs (u/v values).
+fn inv384_shr24(pool: &mut Vec<i64>, a: i32) {
+    let mut i = 0;
+    while i < 23 {
+        pool[a + i] = (pool[a + i] >> 1)
+            | ((pool[a + i + 1] & 1) << 15);
+        i = i + 1;
+    }
+    pool[a + 23] = pool[a + 23] >> 1;
+}
+
+// x = x / 2 if x even, else (x + modulus) / 2, keeping
+// x in [0, modulus). x is 25 limbs.
+fn inv384_halve_x(pool: &mut Vec<i64>, x: i32, which: i32) {
+    if (pool[x] & 1) == 1 {
+        let mut carry: i64 = 0;
+        let mut i = 0;
+        while i < 24 {
+            let nv = pool[x + i] + p384_mod_limb(which, i)
+                + carry;
+            pool[x + i] = nv & 65535;
+            carry = nv >> 16;
+            i = i + 1;
+        }
+        pool[x + 24] = pool[x + 24] + carry;
+    }
+    inv384_shr25(&mut *pool, x);
+}
+
+// x = x - y mod modulus, x/y in [0, modulus), 25 limbs.
+fn inv384_sub_x(pool: &mut Vec<i64>, x: i32, y: i32,
+                which: i32) {
+    let mut borrow: i64 = 0;
+    let mut i = 0;
+    while i < 25 {
+        let d = pool[x + i] - pool[y + i] - borrow;
+        if d < 0 {
+            pool[x + i] = d + 65536;
+            borrow = 1;
+        } else {
+            pool[x + i] = d;
+            borrow = 0;
+        }
+        i = i + 1;
+    }
+    if borrow != 0 {
+        let mut carry: i64 = 0;
+        let mut j = 0;
+        while j < 24 {
+            let nv = pool[x + j] + p384_mod_limb(which, j)
+                + carry;
+            pool[x + j] = nv & 65535;
+            carry = nv >> 16;
+            j = j + 1;
+        }
+        // wrap limb24: the 25-limb subtraction borrowed
+        // 2^400, adding the modulus back must cancel it
+        pool[x + 24] = (pool[x + 24] + carry) & 65535;
+    }
+}
+
+// out = a^-1 mod modulus (which: 0 = p, 1 = n), binary
+// extended GCD. Fermat inversion (a^(m-2)) cost ~760 field
+// muls / 576 mod-n muls per verify and dominated guest
+// time under QEMU TCG; this is ~768 iterations of 24-limb
+// shift/subtract. Temps: u 288, v 312, x1 336 (25 limbs),
+// x2 368 (25), a-copy 400. a must be in [1, modulus).
+fn inv384_mod(pool: &mut Vec<i64>, out: i32, a: i32,
+              which: i32) {
+    let u = 288;
+    let v = 312;
+    let x1 = 336;
+    let x2 = 368;
+    fe384_copy(&mut *pool, 400, a);
+    fe384_copy(&mut *pool, u, 400);
+    let mut i = 0;
+    while i < 24 {
+        pool[v + i] = p384_mod_limb(which, i);
+        pool[x1 + i] = 0;
+        pool[x2 + i] = 0;
+        i = i + 1;
+    }
+    pool[x1 + 24] = 0;
+    pool[x2 + 24] = 0;
+    pool[x1] = 1;
+    let mut guard = 0;
+    let mut done = false;
+    while !done && guard < 4096 {
+        guard = guard + 1;
+        if inv384_is_one(&mut *pool, u) {
+            done = true;
+        }
+        if inv384_is_one(&mut *pool, v) {
+            done = true;
+        }
+        if done {
+            break;
+        }
+        while (pool[u] & 1) == 0 {
+            inv384_shr24(&mut *pool, u);
+            inv384_halve_x(&mut *pool, x1, which);
+        }
+        while (pool[v] & 1) == 0 {
+            inv384_shr24(&mut *pool, v);
+            inv384_halve_x(&mut *pool, x2, which);
+        }
+        // if u >= v: u -= v, x1 -= x2; else mirrored
+        let mut u_ge_v = true;
+        let mut m: i32 = 23;
+        while m >= 0 {
+            if pool[u + m] > pool[v + m] {
+                break;
+            }
+            if pool[u + m] < pool[v + m] {
+                u_ge_v = false;
+                break;
+            }
+            m = m - 1;
+        }
+        if u_ge_v {
+            let mut borrow: i64 = 0;
+            let mut k = 0;
+            while k < 24 {
+                let d = pool[u + k] - pool[v + k] - borrow;
+                if d < 0 {
+                    pool[u + k] = d + 65536;
+                    borrow = 1;
+                } else {
+                    pool[u + k] = d;
+                    borrow = 0;
+                }
+                k = k + 1;
+            }
+            inv384_sub_x(&mut *pool, x1, x2, which);
+        } else {
+            let mut borrow: i64 = 0;
+            let mut k = 0;
+            while k < 24 {
+                let d = pool[v + k] - pool[u + k] - borrow;
+                if d < 0 {
+                    pool[v + k] = d + 65536;
+                    borrow = 1;
+                } else {
+                    pool[v + k] = d;
+                    borrow = 0;
+                }
+                k = k + 1;
+            }
+            inv384_sub_x(&mut *pool, x2, x1, which);
+        }
+    }
+    if inv384_is_one(&mut *pool, u) {
+        fe384_copy(&mut *pool, out, x1);
+    } else {
+        fe384_copy(&mut *pool, out, x2);
+    }
+}
+
+fn fe384_invert(pool: &mut Vec<i64>, out: i32, a: i32) {
+    inv384_mod(&mut *pool, out, a, 0);
+}
+
+fn fe384_from_bytes(pool: &mut Vec<i64>, out: i32, b: &[u8]) {
+    fe384_zero(&mut *pool, out);
+    let mut j = 0;
+    while j < 48 {
+        let bitpos: i64 = 8i64 * (47 - j) as i64;
+        let limb = (bitpos / 16) as i32;
+        let shift = (bitpos % 16) as i64;
+        pool[out + limb] = pool[out + limb]
+            + ((b[j] as i64) << shift);
+        j = j + 1;
+    }
+}
+
+fn fe384_to_bytes(pool: &mut Vec<i64>, a: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut j = 0;
+    while j < 48 {
+        let bitpos: i64 = 8i64 * (47 - j) as i64;
+        let limb = (bitpos / 16) as i32;
+        let shift = (bitpos % 16) as i64;
+        let byte = (pool[a + limb] >> shift) & 255;
+        out.push(byte as u8);
+        j = j + 1;
+    }
+    return out;
+}
+
+
+fn p384_gx(pool: &mut Vec<i64>, out: i32) {
+    pool[out + 0] = 2743;
+    pool[out + 1] = 29302;
+    pool[out + 2] = 24120;
+    pool[out + 3] = 14932;
+    pool[out + 4] = 10604;
+    pool[out + 5] = 48981;
+    pool[out + 6] = 62045;
+    pool[out + 7] = 21762;
+    pool[out + 8] = 10808;
+    pool[out + 9] = 33364;
+    pool[out + 10] = 16864;
+    pool[out + 11] = 23031;
+    pool[out + 12] = 39832;
+    pool[out + 13] = 35751;
+    pool[out + 14] = 15202;
+    pool[out + 15] = 28189;
+    pool[out + 16] = 44404;
+    pool[out + 17] = 62240;
+    pool[out + 18] = 50974;
+    pool[out + 19] = 36529;
+    pool[out + 20] = 1335;
+    pool[out + 21] = 48779;
+    pool[out + 22] = 51746;
+    pool[out + 23] = 43655;
+}
+
+fn p384_gy(pool: &mut Vec<i64>, out: i32) {
+    pool[out + 0] = 3679;
+    pool[out + 1] = 37098;
+    pool[out + 2] = 7548;
+    pool[out + 3] = 31299;
+    pool[out + 4] = 33181;
+    pool[out + 5] = 7550;
+    pool[out + 6] = 45518;
+    pool[out + 7] = 2656;
+    pool[out + 8] = 47296;
+    pool[out + 9] = 46576;
+    pool[out + 10] = 12563;
+    pool[out + 11] = 59866;
+    pool[out + 12] = 5244;
+    pool[out + 13] = 10394;
+    pool[out + 14] = 7613;
+    pool[out + 15] = 63732;
+    pool[out + 16] = 56361;
+    pool[out + 17] = 37522;
+    pool[out + 18] = 39103;
+    pool[out + 19] = 23966;
+    pool[out + 20] = 11375;
+    pool[out + 21] = 38438;
+    pool[out + 22] = 56906;
+    pool[out + 23] = 13847;
+}
+
+fn p384_b(pool: &mut Vec<i64>, out: i32) {
+    pool[out + 0] = 10991;
+    pool[out + 1] = 54252;
+    pool[out + 2] = 51437;
+    pool[out + 3] = 10885;
+    pool[out + 4] = 53661;
+    pool[out + 5] = 35374;
+    pool[out + 6] = 14733;
+    pool[out + 7] = 50774;
+    pool[out + 8] = 34650;
+    pool[out + 9] = 20499;
+    pool[out + 10] = 2191;
+    pool[out + 11] = 788;
+    pool[out + 12] = 16658;
+    pool[out + 13] = 65153;
+    pool[out + 14] = 40046;
+    pool[out + 15] = 6173;
+    pool[out + 16] = 11545;
+    pool[out + 17] = 58360;
+    pool[out + 18] = 1387;
+    pool[out + 19] = 39054;
+    pool[out + 20] = 59364;
+    pool[out + 21] = 57918;
+    pool[out + 22] = 12199;
+    pool[out + 23] = 45873;
+}
+
+
+// Point double, Jacobian, a = -3. Points are 3 consecutive
+// elements; temps at 240... Alias-safe (out may be inp).
+fn pt384_double(pool: &mut Vec<i64>, out: i32, inp: i32) {
+    let x = inp;
+    let y = inp + 24;
+    let z = inp + 48;
+    if fe384_is_zero(&mut *pool, z) {
+        fe384_zero(&mut *pool, out);
+        fe384_zero(&mut *pool, out + 24);
+        fe384_zero(&mut *pool, out + 48);
+        return;
+    }
+    let xx = 288;
+    let yy = 312;
+    let yyyy = 336;
+    let zz = 360;
+    let xyy = 384;
+    let xyy2 = 408;
+    let s1 = 432;
+    let s2 = 456;
+    let s = 480;
+    let zz2 = 504;
+    let m1 = 528;
+    let m2 = 552;
+    let m = 576;
+    let mm = 600;
+    let s2x = 624;
+    let t = 648;
+    let st = 672;
+    let mst = 696;
+    let y8 = 720;
+    let y8b = 744;
+    let y8c = 768;
+    let yp = 792;
+    let yz = 816;
+    let zp = 840;
+    fe384_mul(&mut *pool, xx, x, x);
+    fe384_mul(&mut *pool, yy, y, y);
+    fe384_mul(&mut *pool, yyyy, yy, yy);
+    fe384_mul(&mut *pool, zz, z, z);
+    fe384_add(&mut *pool, xyy, x, yy);
+    fe384_mul(&mut *pool, xyy2, xyy, xyy);
+    fe384_sub(&mut *pool, s1, xyy2, xx);
+    fe384_sub(&mut *pool, s2, s1, yyyy);
+    fe384_add(&mut *pool, s, s2, s2);
+    fe384_mul(&mut *pool, zz2, zz, zz);
+    fe384_sub(&mut *pool, m1, xx, zz2);
+    fe384_add(&mut *pool, m2, m1, m1);
+    fe384_add(&mut *pool, m, m2, m1);
+    fe384_mul(&mut *pool, mm, m, m);
+    fe384_add(&mut *pool, s2x, s, s);
+    fe384_sub(&mut *pool, t, mm, s2x);
+    fe384_sub(&mut *pool, st, s, t);
+    fe384_mul(&mut *pool, mst, m, st);
+    fe384_add(&mut *pool, y8, yyyy, yyyy);
+    fe384_add(&mut *pool, y8b, y8, y8);
+    fe384_add(&mut *pool, y8c, y8b, y8b);
+    fe384_sub(&mut *pool, yp, mst, y8c);
+    fe384_mul(&mut *pool, yz, y, z);
+    fe384_add(&mut *pool, zp, yz, yz);
+    fe384_copy(&mut *pool, out, t);
+    fe384_copy(&mut *pool, out + 24, yp);
+    fe384_copy(&mut *pool, out + 48, zp);
+}
+
+// Point add, Jacobian. Temps at 240... Alias-safe.
+fn pt384_add(pool: &mut Vec<i64>, out: i32, p1: i32, p2: i32) {
+    if fe384_is_zero(&mut *pool, p1 + 48) {
+        fe384_copy(&mut *pool, out, p2);
+        fe384_copy(&mut *pool, out + 24, p2 + 24);
+        fe384_copy(&mut *pool, out + 48, p2 + 48);
+        return;
+    }
+    if fe384_is_zero(&mut *pool, p2 + 48) {
+        fe384_copy(&mut *pool, out, p1);
+        fe384_copy(&mut *pool, out + 24, p1 + 24);
+        fe384_copy(&mut *pool, out + 48, p1 + 48);
+        return;
+    }
+    let z1z1 = 288;
+    let z2z2 = 312;
+    let u1 = 336;
+    let u2 = 360;
+    let z1c = 384;
+    let z2c = 408;
+    let s1 = 432;
+    let s2 = 456;
+    let h = 480;
+    let r2 = 504;
+    let r = 528;
+    let h2 = 552;
+    let h2x2 = 576;
+    let i2 = 600;
+    let j = 624;
+    let v = 648;
+    let rr = 672;
+    let jv = 696;
+    let jv2 = 720;
+    let x3 = 744;
+    let s1j = 768;
+    let s1j2 = 792;
+    let vx3 = 816;
+    let rvx3 = 840;
+    let y3 = 864;
+    let z1pz2 = 888;
+    let z1pz2sq = 912;
+    let z1z2a = 936;
+    let z1z2b = 960;
+    let z3 = 984;
+    fe384_mul(&mut *pool, z1z1, p1 + 48, p1 + 48);
+    fe384_mul(&mut *pool, z2z2, p2 + 48, p2 + 48);
+    fe384_mul(&mut *pool, u1, p1, z2z2);
+    fe384_mul(&mut *pool, u2, p2, z1z1);
+    fe384_mul(&mut *pool, z1c, p1 + 48, z1z1);
+    fe384_mul(&mut *pool, z2c, p2 + 48, z2z2);
+    fe384_mul(&mut *pool, s1, p1 + 24, z2c);
+    fe384_mul(&mut *pool, s2, p2 + 24, z1c);
+    fe384_sub(&mut *pool, h, u2, u1);
+    fe384_sub(&mut *pool, r2, s2, s1);
+    fe384_add(&mut *pool, r, r2, r2);
+    if fe384_is_zero(&mut *pool, h) {
+        if fe384_is_zero(&mut *pool, r) {
+            pt384_double(&mut *pool, out, p1);
+        } else {
+            fe384_zero(&mut *pool, out);
+            fe384_zero(&mut *pool, out + 24);
+            fe384_zero(&mut *pool, out + 48);
+        }
+        return;
+    }
+    fe384_mul(&mut *pool, h2, h, h);
+    fe384_add(&mut *pool, h2x2, h2, h2);
+    fe384_add(&mut *pool, i2, h2x2, h2x2);
+    fe384_mul(&mut *pool, j, h, i2);
+    fe384_mul(&mut *pool, v, u1, i2);
+    fe384_mul(&mut *pool, rr, r, r);
+    fe384_add(&mut *pool, jv, j, v);
+    fe384_add(&mut *pool, jv2, jv, v);
+    fe384_sub(&mut *pool, x3, rr, jv2);
+    fe384_mul(&mut *pool, s1j, s1, j);
+    fe384_add(&mut *pool, s1j2, s1j, s1j);
+    fe384_sub(&mut *pool, vx3, v, x3);
+    fe384_mul(&mut *pool, rvx3, r, vx3);
+    fe384_sub(&mut *pool, y3, rvx3, s1j2);
+    fe384_add(&mut *pool, z1pz2, p1 + 48, p2 + 48);
+    fe384_mul(&mut *pool, z1pz2sq, z1pz2, z1pz2);
+    fe384_sub(&mut *pool, z1z2a, z1pz2sq, z1z1);
+    fe384_sub(&mut *pool, z1z2b, z1z2a, z2z2);
+    fe384_mul(&mut *pool, z3, z1z2b, h);
+    fe384_copy(&mut *pool, out, x3);
+    fe384_copy(&mut *pool, out + 24, y3);
+    fe384_copy(&mut *pool, out + 48, z3);
+}
+
+// out = a * b mod n (group order). Schoolbook product at
+// 288..336, remainder at 336..361. Alias-safe.
+fn mn384_mul(pool: &mut Vec<i64>, out: i32, a: i32, b: i32) {
+    let prod = 288;
+    let rem = 336;
+    let mut i = 0;
+    while i < 48 {
+        pool[prod + i] = 0;
+        i = i + 1;
+    }
+    let mut ii = 0;
+    while ii < 24 {
+        let av = pool[a + ii];
+        let mut jj = 0;
+        while jj < 24 {
+            pool[prod + ii + jj] = pool[prod + ii + jj]
+                + av * pool[b + jj];
+            jj = jj + 1;
+        }
+        ii = ii + 1;
+    }
+    let mut j = 0;
+    while j < 47 {
+        let c = pool[prod + j] >> 16;
+        if c != 0 {
+            pool[prod + j] = pool[prod + j] - c * 65536;
+            pool[prod + j + 1] = pool[prod + j + 1] + c;
+        }
+        j = j + 1;
+    }
+    let mut r0 = 0;
+    while r0 < 25 {
+        pool[rem + r0] = 0;
+        r0 = r0 + 1;
+    }
+    let mut bit: i32 = 767;
+    while bit >= 0 {
+        let mut carry: i64 = 0;
+        let mut k = 0;
+        while k < 25 {
+            let nv = pool[rem + k] * 2 + carry;
+            pool[rem + k] = nv & 65535;
+            carry = nv >> 16;
+            k = k + 1;
+        }
+        let limb = (bit / 16) as i32;
+        let shift = (bit % 16) as i64;
+        pool[rem] = pool[rem]
+            + ((pool[prod + limb] >> shift) & 1);
+        let mut ge = true;
+        if pool[rem + 24] == 0 {
+            let mut mm: i32 = 23;
+            while mm >= 0 {
+                if pool[rem + mm] > p384_n_limb(mm) {
+                    break;
+                }
+                if pool[rem + mm] < p384_n_limb(mm) {
+                    ge = false;
+                    break;
+                }
+                mm = mm - 1;
+            }
+        }
+        if ge {
+            let mut borrow: i64 = 0;
+            let mut k2 = 0;
+            while k2 < 24 {
+                let d = pool[rem + k2] - p384_n_limb(k2)
+                    - borrow;
+                if d < 0 {
+                    pool[rem + k2] = d + 65536;
+                    borrow = 1;
+                } else {
+                    pool[rem + k2] = d;
+                    borrow = 0;
+                }
+                k2 = k2 + 1;
+            }
+            pool[rem + 24] = pool[rem + 24] - borrow;
+        }
+        bit = bit - 1;
+    }
+    fe384_copy(&mut *pool, out, rem);
+}
+
+fn mn384_invert(pool: &mut Vec<i64>, out: i32, a: i32) {
+    inv384_mod(&mut *pool, out, a, 1);
+}
+
+fn mn384_scalar_valid(pool: &mut Vec<i64>, a: i32) -> bool {
+    if fe384_is_zero(&mut *pool, a) {
+        return false;
+    }
+    let mut i: i32 = 23;
+    while i >= 0 {
+        if pool[a + i] < p384_n_limb(i) {
+            return true;
+        }
+        if pool[a + i] > p384_n_limb(i) {
+            return false;
+        }
+        i = i - 1;
+    }
+    return false;
+}
+
+// out = int(b) mod n, b is 48 bytes (< 2^384 < 2n).
+fn mn384_from_bytes(pool: &mut Vec<i64>, out: i32, b: &[u8]) {
+    fe384_from_bytes(&mut *pool, out, b);
+    let mut tries = 0;
+    while tries < 4 {
+        let mut ge = true;
+        let mut j: i32 = 23;
+        while j >= 0 {
+            if pool[out + j] > p384_n_limb(j) {
+                break;
+            }
+            if pool[out + j] < p384_n_limb(j) {
+                ge = false;
+                break;
+            }
+            j = j - 1;
+        }
+        if j < 0 {
+            ge = true;
+        }
+        if !ge {
+            break;
+        }
+        let mut borrow: i64 = 0;
+        let mut k = 0;
+        while k < 24 {
+            let d = pool[out + k] - p384_n_limb(k) - borrow;
+            if d < 0 {
+                pool[out + k] = d + 65536;
+                borrow = 1;
+            } else {
+                pool[out + k] = d;
+                borrow = 0;
+            }
+            k = k + 1;
+        }
+        tries = tries + 1;
+    }
+}
+
+// ECDSA P-384 verify: point is 97-byte uncompressed, hash
+// is the message digest (48-byte SHA-384, or 32-byte
+// SHA-256 left-padded), sig is raw r||s (96 bytes).
+fn ecdsa_p384_verify(point: &[u8], hash: &[u8], sig: &[u8]) -> bool {
+    if hash.len() != 48 && hash.len() != 32 {
+        return false;
+    }
+    if sig.len() != 96 || point.len() != 97 || point[0] != 4 {
+        return false;
+    }
+    let mut pool: Vec<i64> = Vec::new();
+    let mut pi = 0;
+    while pi < 1200 {
+        pool.push(0);
+        pi = pi + 1;
+    }
+    // Q at 0/24, with x, y < p and on-curve checks.
+    let mut xb: Vec<u8> = Vec::new();
+    let mut yb: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 48 {
+        xb.push(point[1 + i]);
+        yb.push(point[49 + i]);
+        i = i + 1;
+    }
+    fe384_from_bytes(&mut pool, 0, &xb);
+    fe384_from_bytes(&mut pool, 24, &yb);
+    let mut x_lt = false;
+    let mut x_gt = false;
+    let mut y_lt = false;
+    let mut y_gt = false;
+    let mut k: i32 = 23;
+    while k >= 0 {
+        if !x_lt && !x_gt {
+            if pool[k] < p384_p_limb(k) {
+                x_lt = true;
+            }
+            if pool[k] > p384_p_limb(k) {
+                x_gt = true;
+            }
+        }
+        if !y_lt && !y_gt {
+            if pool[24 + k] < p384_p_limb(k) {
+                y_lt = true;
+            }
+            if pool[24 + k] > p384_p_limb(k) {
+                y_gt = true;
+            }
+        }
+        k = k - 1;
+    }
+    if x_gt || y_gt || !x_lt || !y_lt {
+        return false;
+    }
+    // y^2 == x^3 - 3x + b (mod p); temps 288...
+    fe384_mul(&mut pool, 288, 24, 24);
+    fe384_mul(&mut pool, 312, 0, 0);
+    fe384_mul(&mut pool, 336, 312, 0);
+    fe384_add(&mut pool, 360, 0, 0);
+    fe384_add(&mut pool, 384, 360, 0);
+    fe384_sub(&mut pool, 408, 336, 384);
+    p384_b(&mut pool, 432);
+    fe384_add(&mut pool, 456, 408, 432);
+    if !fe384_eq(&mut pool, 288, 456) {
+        return false;
+    }
+    // Scalars: r 1056, s 1080, z 1104, w 1128, u1 1152,
+    // u2 1176 (kept clear of point/mod-n temps).
+    let mut rb: Vec<u8> = Vec::new();
+    let mut sb: Vec<u8> = Vec::new();
+    let mut hb: Vec<u8> = Vec::new();
+    let mut pad = 48 - hash.len();
+    while pad > 0 {
+        hb.push(0);
+        pad = pad - 1;
+    }
+    let mut j = 0;
+    while j < 48 {
+        rb.push(sig[j]);
+        sb.push(sig[48 + j]);
+        if j < hash.len() {
+            hb.push(hash[j]);
+        }
+        j = j + 1;
+    }
+    fe384_from_bytes(&mut pool, 1056, &rb);
+    fe384_from_bytes(&mut pool, 1080, &sb);
+    if !mn384_scalar_valid(&mut pool, 1056) {
+        return false;
+    }
+    if !mn384_scalar_valid(&mut pool, 1080) {
+        return false;
+    }
+    mn384_from_bytes(&mut pool, 1104, &hb);
+    mn384_invert(&mut pool, 1128, 1080);
+    mn384_mul(&mut pool, 1152, 1104, 1128);
+    mn384_mul(&mut pool, 1176, 1056, 1128);
+    let u1_bytes = fe384_to_bytes(&mut pool, 1152);
+    let u2_bytes = fe384_to_bytes(&mut pool, 1176);
+    // G at 72/96/120, Q z at 48, acc at 144, S = G+Q
+    // at 216. Shamir double-and-add: acc = u1*G + u2*Q.
+    p384_gx(&mut pool, 72);
+    p384_gy(&mut pool, 96);
+    pool[48] = 1;
+    pool[120] = 1;
+    pt384_add(&mut pool, 216, 72, 0);
+    fe384_zero(&mut pool, 144);
+    fe384_zero(&mut pool, 168);
+    fe384_zero(&mut pool, 192);
+    let mut bit: i32 = 383;
+    while bit >= 0 {
+        pt384_double(&mut pool, 144, 144);
+        let byte = 47 - (bit / 8) as i32;
+        let shift = (bit % 8) as i64;
+        let b1 = ((u1_bytes[byte] as i64) >> shift) & 1;
+        let b2 = ((u2_bytes[byte] as i64) >> shift) & 1;
+        if b1 == 1 && b2 == 1 {
+            pt384_add(&mut pool, 144, 144, 216);
+        } else if b1 == 1 {
+            pt384_add(&mut pool, 144, 144, 72);
+        } else if b2 == 1 {
+            pt384_add(&mut pool, 144, 144, 0);
+        }
+        bit = bit - 1;
+    }
+    if fe384_is_zero(&mut pool, 192) {
+        return false;
+    }
+    // x_affine = acc_x / acc_z^2; compare x mod n == r.
+    fe384_invert(&mut pool, 288, 192);
+    fe384_mul(&mut pool, 312, 288, 288);
+    fe384_mul(&mut pool, 360, 144, 312);
+    let x_bytes = fe384_to_bytes(&mut pool, 360);
+    mn384_from_bytes(&mut pool, 384, &x_bytes);
+    return fe384_eq(&mut pool, 384, 1056);
+}
+
 // ---- DER encoding helpers ----
 fn der_len(out: &mut Vec<u8>, len: i32) {
     if len < 128 {
@@ -3340,6 +4556,14 @@ fn oid_ecdsa_sha256() -> Vec<u8> {
     v
 }
 
+fn oid_ecdsa_sha384() -> Vec<u8> {
+    // 1.2.840.10045.4.3.3
+    let mut v: Vec<u8> = Vec::new();
+    v.push(42); v.push(134); v.push(72); v.push(206); v.push(61);
+    v.push(4); v.push(3); v.push(3);
+    v
+}
+
 fn oid_ec_pubkey() -> Vec<u8> {
     // 1.2.840.10045.2.1
     let mut v: Vec<u8> = Vec::new();
@@ -3353,6 +4577,13 @@ fn oid_p256() -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
     v.push(42); v.push(134); v.push(72); v.push(206); v.push(61);
     v.push(3); v.push(1); v.push(7);
+    v
+}
+
+fn oid_p384() -> Vec<u8> {
+    // 1.3.132.0.34 (secp384r1)
+    let mut v: Vec<u8> = Vec::new();
+    v.push(43); v.push(129); v.push(4); v.push(0); v.push(34);
     v
 }
 
@@ -3433,8 +4664,14 @@ fn ecdsa_der_sig(raw: &Vec<u8>) -> Vec<u8> {
     der_seq(&body)
 }
 
-// DER ECDSA signature -> raw r||s (64 bytes), empty on error.
+// DER ECDSA signature -> raw r||s (32-byte halves).
 fn ecdsa_raw_sig(der: &Vec<u8>) -> Vec<u8> {
+    ecdsa_raw_sig_n(der, 32)
+}
+
+// DER ECDSA signature -> raw r||s with half_len-byte halves
+// (32 for P-256, 48 for P-384), empty on error.
+fn ecdsa_raw_sig_n(der: &Vec<u8>, half_len: i32) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut off: i32 = 0;
     // outer SEQUENCE
@@ -3452,14 +4689,14 @@ fn ecdsa_raw_sig(der: &Vec<u8>) -> Vec<u8> {
         }
         let mut start = off + h2;
         let mut slen = l2;
-        while slen > 32 && der[start] == 0u8 {
+        while slen > half_len && der[start] == 0u8 {
             start += 1;
             slen -= 1;
         }
-        if slen > 32 {
+        if slen > half_len {
             return Vec::new();
         }
-        let mut pad = 32 - slen;
+        let mut pad = half_len - slen;
         while pad > 0 {
             out.push(0);
             pad -= 1;
@@ -3608,6 +4845,8 @@ fn parse_time(tag: i32, v: &Vec<u8>) -> i64 {
 
 struct CertInfo {
     ok: bool,
+    curve: i32,
+    sig_hash: i32,
     tbs: Vec<u8>,
     issuer: Vec<u8>,
     subject: Vec<u8>,
@@ -3623,6 +4862,8 @@ struct CertInfo {
 fn empty_cert() -> CertInfo {
     CertInfo {
         ok: false,
+        curve: 0,
+        sig_hash: 0,
         tbs: Vec::new(),
         issuer: Vec::new(),
         subject: Vec::new(),
@@ -3636,7 +4877,8 @@ fn empty_cert() -> CertInfo {
     }
 }
 
-// Parse one X.509 certificate (ECDSA P-256/SHA-256 only).
+// Parse one X.509 certificate (EC key P-256 or P-384,
+// signature ecdsa-with-SHA256 or ecdsa-with-SHA384).
 fn parse_cert(cert: &Vec<u8>) -> CertInfo {
     let mut info = empty_cert();
     let (tag, hdr, len) = tlv_at(cert, 0);
@@ -3652,19 +4894,29 @@ fn parse_cert(cert: &Vec<u8>) -> CertInfo {
     info.tbs = tlv_whole(cert, off);
     let tbs_off = off;
     off += tlv_total(cert, off);
-    // signatureAlgorithm must be ecdsa-with-SHA256
+    // signatureAlgorithm: ecdsa-with-SHA256 or -SHA384. The
+    // raw signature width follows the *issuer* curve, which
+    // is only known at chain-validation time, so keep the
+    // DER signature here and convert there.
     let (a_tag, a_hdr, _a_len) = tlv_at(cert, off);
-    if a_tag != 48 || !oid_at(cert, off + a_hdr, &oid_ecdsa_sha256()) {
+    if a_tag != 48 {
+        return empty_cert();
+    }
+    if oid_at(cert, off + a_hdr, &oid_ecdsa_sha256()) {
+        info.sig_hash = 256;
+    } else if oid_at(cert, off + a_hdr, &oid_ecdsa_sha384()) {
+        info.sig_hash = 384;
+    } else {
         return empty_cert();
     }
     off += tlv_total(cert, off);
-    // signatureValue BIT STRING
+    // signatureValue BIT STRING (DER ECDSA signature)
     let (s_tag, s_hdr, s_len) = tlv_at(cert, off);
     if s_tag != 3 || s_len < 1 || cert[off + s_hdr] != 0u8 {
         return empty_cert();
     }
-    info.sig = ecdsa_raw_sig(&vslice(cert, off + s_hdr + 1, s_len - 1));
-    if info.sig.len() != 64 {
+    info.sig = vslice(cert, off + s_hdr + 1, s_len - 1);
+    if info.sig.len() == 0 {
         return empty_cert();
     }
     // Walk TBS fields.
@@ -3677,6 +4929,21 @@ fn parse_cert(cert: &Vec<u8>) -> CertInfo {
         p += tlv_total(cert, p);
     }
     p += tlv_total(cert, p); // serial
+    // TBS signature alg must match the outer one
+    let (ta_tag, ta_hdr, _ta_len) = tlv_at(cert, p);
+    if ta_tag != 48 {
+        return empty_cert();
+    }
+    let tbs_hash = if oid_at(cert, p + ta_hdr, &oid_ecdsa_sha256()) {
+        256
+    } else if oid_at(cert, p + ta_hdr, &oid_ecdsa_sha384()) {
+        384
+    } else {
+        0
+    };
+    if tbs_hash != info.sig_hash {
+        return empty_cert();
+    }
     p += tlv_total(cert, p); // signature alg
     info.issuer = tlv_whole(cert, p);
     p += tlv_total(cert, p);
@@ -3697,7 +4964,7 @@ fn parse_cert(cert: &Vec<u8>) -> CertInfo {
     p += tlv_total(cert, p);
     info.subject = tlv_whole(cert, p);
     p += tlv_total(cert, p);
-    // subjectPublicKeyInfo: EC P-256 only
+    // subjectPublicKeyInfo: EC P-256 or P-384, uncompressed
     let (sp_tag, sp_hdr, _sp_len) = tlv_at(cert, p);
     if sp_tag != 48 {
         return empty_cert();
@@ -3708,17 +4975,23 @@ fn parse_cert(cert: &Vec<u8>) -> CertInfo {
         return empty_cert();
     }
     let curve_off = r + sa_hdr + tlv_total(cert, r + sa_hdr);
-    if !oid_at(cert, curve_off, &oid_p256()) {
+    if oid_at(cert, curve_off, &oid_p256()) {
+        info.curve = 256;
+    } else if oid_at(cert, curve_off, &oid_p384()) {
+        info.curve = 384;
+    } else {
         return empty_cert();
     }
+    let point_len = if info.curve == 384 { 97 } else { 65 };
     r += tlv_total(cert, r);
     let (pk_tag, pk_hdr, pk_len) = tlv_at(cert, r);
-    if pk_tag != 3 || pk_len != 66 || cert[r + pk_hdr] != 0u8
+    if pk_tag != 3 || pk_len != point_len + 1
+        || cert[r + pk_hdr] != 0u8
         || cert[r + pk_hdr + 1] != 4u8
     {
         return empty_cert();
     }
-    info.pubkey = vslice(cert, r + pk_hdr + 1, 65);
+    info.pubkey = vslice(cert, r + pk_hdr + 1, point_len);
     p += tlv_total(cert, p);
     // Optional [1]/[2] unique ids, then [3] extensions.
     while p < tbs_end {
@@ -3936,20 +5209,31 @@ fn validate_chain(chain: &Vec<u8>, ca_der: &Vec<u8>,
     }
     let ca = parse_cert(ca_der);
     if !ca.ok {
-        return fail("pinned CA certificate unparsable (need ECDSA P-256)");
+        return fail("pinned CA certificate unparsable (need ECDSA P-256/P-384)");
     }
     if !ca.is_ca {
         return fail("pinned CA lacks basicConstraints CA:TRUE");
     }
     let now = time_now() as i64;
+    // 1h clock-skew tolerance: the guest clock is the RTC
+    // at boot plus ticks and can lag real time under QEMU
+    // TCG (measured: a just-issued leaf looked not-yet-
+    // valid); real CAs also backdate notBefore.
+    if now > 0 && (now + 3600i64 < ca.not_before
+        || now > ca.not_after + 3600i64)
+    {
+        return fail("pinned CA outside validity window");
+    }
     // Verify each link: cert[i] signed by cert[i+1], last by CA.
     let mut i: i32 = 0;
     while i < ncerts {
         let cert = parse_cert(&chain_get(chain, i));
         if !cert.ok {
-            return fail("certificate unparsable (need ECDSA P-256/SHA-256)");
+            return fail("certificate unparsable (need ECDSA P-256/P-384)");
         }
-        if now > 0 && (now < cert.not_before || now > cert.not_after) {
+        if now > 0 && (now + 3600i64 < cert.not_before
+            || now > cert.not_after + 3600i64)
+        {
             return fail("certificate outside validity window");
         }
         let issuer = if i + 1 < ncerts {
@@ -3968,8 +5252,26 @@ fn validate_chain(chain: &Vec<u8>, ca_der: &Vec<u8>,
         let is_anchor = i + 1 == ncerts
             && bytes_eq(&chain_get(chain, i), ca_der);
         if !is_anchor {
-            let hash = sha256(&cert.tbs);
-            if !ecdsa_p256_verify(&issuer.pubkey, &hash, &cert.sig) {
+            // Verify by issuer curve; hash per the cert's
+            // signature algorithm (LE: P-384 issuer +
+            // SHA-384, whatever the subject key curve is).
+            let hash = if cert.sig_hash == 384 {
+                sha384(&cert.tbs)
+            } else {
+                sha256(&cert.tbs)
+            };
+            let half = if issuer.curve == 384 { 48 } else { 32 };
+            let raw_sig = ecdsa_raw_sig_n(&cert.sig, half);
+            let sig_ok = if issuer.curve == 384 {
+                raw_sig.len() == 96
+                    && ecdsa_p384_verify(&issuer.pubkey, &hash,
+                                         &raw_sig)
+            } else {
+                raw_sig.len() == 64
+                    && ecdsa_p256_verify(&issuer.pubkey, &hash,
+                                         &raw_sig)
+            };
+            if !sig_ok {
                 return fail("certificate signature does not verify to CA");
             }
         }
@@ -4474,16 +5776,30 @@ fn https_request(url: &Vec<u8>, method: &str, body: &Vec<u8>,
         let _f = fail("cannot resolve directory host");
         return empty_resp();
     }
-    let s = sys_call(SYS_SOCKET, 2, 1, 0);
-    if s < 0 {
-        let _f = fail("socket failed");
-        return empty_resp();
+    // Retry fresh sockets on connect failure only
+    // (status < 0 sentinel): nothing was sent, so even a
+    // POST is safe to retry. Observed in the gate: one
+    // connect returned -22 right after a successful
+    // directory fetch and killed the whole issuance.
+    let mut attempt: usize = 0;
+    while attempt < 3 {
+        attempt += 1;
+        let s = sys_call(SYS_SOCKET, 2, 1, 0);
+        if s < 0 {
+            let _f = fail("socket failed");
+            return empty_resp();
+        }
+        let si = s as usize;
+        let resp = https_on_socket(si, ip, &u, method, body,
+                                   content_type, ca_der);
+        let _c = sys_call(SYS_SOCK_CLOSE, si, 0, 0);
+        if resp.status >= 0 || attempt >= 3 {
+            return resp;
+        }
+        print_str("ACME connect retry\r\n");
+        sleep_ms(1000);
     }
-    let si = s as usize;
-    let resp = https_on_socket(si, ip, &u, method, body,
-                               content_type, ca_der);
-    let _c = sys_call(SYS_SOCK_CLOSE, si, 0, 0);
-    resp
+    empty_resp()
 }
 
 fn https_on_socket(si: usize, ip: usize, u: &Url, method: &str,
@@ -4509,7 +5825,14 @@ fn https_on_socket(si: usize, ip: usize, u: &Url, method: &str,
         print_num(u.port as usize);
         print_str("\r\n");
         let _f = fail("TCP connect failed");
-        return empty_resp();
+        // Negative status = connect never established;
+        // https_request retries on a fresh socket.
+        return HttpResp {
+            status: -1,
+            headers: Vec::new(),
+            body: Vec::new(),
+            ok: false,
+        };
     }
     // --- ClientHello ---
     let client_priv = match random_bytes(32) {
@@ -4559,11 +5882,21 @@ fn https_on_socket(si: usize, ip: usize, u: &Url, method: &str,
     push16(&mut exts, 4);
     push16(&mut exts, 2);
     push16(&mut exts, 29);
-    // signature_algorithms: ecdsa_secp256r1_sha256 only
+    // signature_algorithms: ecdsa_secp256r1_sha256 +
+    // ecdsa_secp384r1_sha384 (LE ECDSA chain/CertificateVerify)
     push16(&mut exts, 13);
+    push16(&mut exts, 6);
     push16(&mut exts, 4);
-    push16(&mut exts, 2);
     push16(&mut exts, 1027);
+    push16(&mut exts, 1283);
+    // signature_algorithms_cert: same pair, so the server
+    // may send a chain signed with SHA-384 (RFC 8446 4.2.3;
+    // without it signature_algorithms would govern both)
+    push16(&mut exts, 50);
+    push16(&mut exts, 6);
+    push16(&mut exts, 4);
+    push16(&mut exts, 1027);
+    push16(&mut exts, 1283);
     // key_share: x25519
     push16(&mut exts, 51);
     push16(&mut exts, 38);
@@ -4753,22 +6086,38 @@ fn https_on_socket(si: usize, ip: usize, u: &Url, method: &str,
                         let leaf = parse_cert(&chain_get(&chain_blob, 0));
                         leaf_pubkey = leaf.pubkey;
                     } else if mtype == 15 {
-                        // CertificateVerify over transcript so far
-                        if leaf_pubkey.len() != 65 {
+                        // CertificateVerify over transcript so far.
+                        // Alg must match the leaf key curve:
+                        // 0x0403 P-256/SHA-256, 0x0503 P-384/SHA-384.
+                        // The transcript hash stays SHA-256 (the
+                        // cipher suite hash); only the signature
+                        // digest changes.
+                        if leaf_pubkey.len() != 65
+                            && leaf_pubkey.len() != 97
+                        {
                             let _f = fail("CertificateVerify before Certificate");
                             return empty_resp();
                         }
                         let cvb = vslice(&msg, 4, msg.len() - 4);
-                        if cvb.len() < 4 || get16(&cvb, 0) != 1027 {
-                            let _f = fail("CertificateVerify alg not ecdsa_secp256r1_sha256");
+                        if cvb.len() < 4 {
+                            return empty_resp();
+                        }
+                        let cv_alg = get16(&cvb, 0);
+                        let cv_ok_alg = (cv_alg == 1027
+                                && leaf_pubkey.len() == 65)
+                            || (cv_alg == 1283
+                                && leaf_pubkey.len() == 97);
+                        if !cv_ok_alg {
+                            let _f = fail("CertificateVerify alg not ecdsa P-256/P-384 matching leaf");
                             return empty_resp();
                         }
                         let sig_len = get16(&cvb, 2);
                         if 4 + sig_len > cvb.len() {
                             return empty_resp();
                         }
-                        let raw_sig = ecdsa_raw_sig(
-                            &vslice(&cvb, 4, sig_len));
+                        let half = if cv_alg == 1283 { 48 } else { 32 };
+                        let raw_sig = ecdsa_raw_sig_n(
+                            &vslice(&cvb, 4, sig_len), half);
                         let mut content: Vec<u8> = Vec::new();
                         let mut i: i32 = 0;
                         while i < 64 {
@@ -4779,11 +6128,21 @@ fn https_on_socket(si: usize, ip: usize, u: &Url, method: &str,
                                   "TLS 1.3, server CertificateVerify");
                         content.push(0);
                         vpush(&mut content, &sha256(&transcript));
-                        let hash = sha256(&content);
-                        if raw_sig.len() != 64
-                            || !ecdsa_p256_verify(&leaf_pubkey, &hash,
-                                                  &raw_sig)
-                        {
+                        let hash = if cv_alg == 1283 {
+                            sha384(&content)
+                        } else {
+                            sha256(&content)
+                        };
+                        let cv_sig_ok = if cv_alg == 1283 {
+                            raw_sig.len() == 96
+                                && ecdsa_p384_verify(&leaf_pubkey,
+                                                     &hash, &raw_sig)
+                        } else {
+                            raw_sig.len() == 64
+                                && ecdsa_p256_verify(&leaf_pubkey,
+                                                     &hash, &raw_sig)
+                        };
+                        if !cv_sig_ok {
                             let _f = fail("CertificateVerify signature invalid");
                             return empty_resp();
                         }
@@ -5613,14 +6972,97 @@ fn default_cfg_path() -> Vec<u8> {
     v
 }
 
-fn run() -> bool {
+// Ensure /etc/crontab has the daily renewal entry (cron
+// re-reads the file every check; format is
+// "minute hour dom month dow user command"). Idempotent:
+// any existing "acme renew" line counts as wired, so an
+// operator-edited schedule is left alone.
+fn ensure_cron_entry() {
+    let path = str_vec("/etc/crontab");
+    let cur = read_file_vec(&path, 3000);
+    if cur.len() >= 3000 {
+        // Refuse to rewrite a crontab we cannot read whole:
+        // truncating operator entries would be worse than
+        // missing the renewal entry.
+        print_str("ACME warning: /etc/crontab too large to update safely\r\n");
+        return;
+    }
+    if find_str(&cur, "acme renew", 0) >= 0 {
+        print_str("ACME renewal cron entry already present\r\n");
+        return;
+    }
+    let mut out = vcopy(&cur);
+    let out_len = out.len();
+    let need_header = out_len == 0;
+    let need_nl = out_len > 0 && out[out_len - 1] != 10u8;
+    if need_header {
+        vpush_str(&mut out,
+                  "# minute hour dom month dow user command\n");
+    }
+    if need_nl {
+        out.push(10);
+    }
+    vpush_str(&mut out, "17 3 * * * root acme renew\n");
+    if write_file_vec(&path, &out, 420) {
+        print_str("ACME renewal cron entry installed (daily 03:17)\r\n");
+    } else {
+        print_str("ACME warning: cannot write /etc/crontab\r\n");
+    }
+}
+
+// Best effort: ask the supervisor to restart httpsd so it
+// reloads the new cert/key. Unknown/stopped httpsd (or a
+// non-root caller) just logs; httpsd also reloads on its
+// next supervised restart.
+fn restart_httpsd() {
+    let name = scratch() + 6500;
+    let _e = buf_put_str(name, 0, "httpsd");
+    let mut r: i64 = -11;
+    let mut tries: usize = 0;
+    while r == -11 && tries < 50 {
+        r = sys_call(SYS_SERVICE, 3, name, 0);
+        if r == -11 {
+            tries += 1;
+            sleep_ms(20);
+        }
+    }
+    if r >= 0 {
+        print_str("ACME httpsd restart requested\r\n");
+    } else {
+        print_str("ACME httpsd restart not available (rc=");
+        print_i64(r);
+        print_str("); new cert loads on next httpsd restart\r\n");
+    }
+}
+
+// Does the cert SAN cover domain (exact or one-label
+// wildcard, same matcher as chain validation)?
+fn cert_covers_domain(san_dns: &Vec<u8>, domain: &Vec<u8>) -> bool {
+    let mut start: i32 = 0;
+    let mut k: i32 = 0;
+    while k <= san_dns.len() {
+        if k == san_dns.len() || san_dns[k] == 10u8 {
+            if k > start {
+                let name = vslice(san_dns, start, k - start);
+                if dns_name_match(&name, domain) {
+                    return true;
+                }
+            }
+            start = k + 1;
+        }
+        k += 1;
+    }
+    false
+}
+
+fn run(renew_mode: bool, cfg_arg: i32) -> bool {
     // Not an if-else expression: the else-branch Vec buffer
     // gets recycled by later allocations (observed corruption
     // of the default config path in the gate).
     let mut cfg_path = default_cfg_path();
     let mut cfg_default = true;
-    if argc() >= 2 {
-        cfg_path = argv_vec(1);
+    if cfg_arg > 0 {
+        cfg_path = argv_vec(cfg_arg as usize);
         cfg_default = false;
     }
     let cfg = read_file_vec(&cfg_path, 2000);
@@ -5636,6 +7078,44 @@ fn run() -> bool {
     let key_path = cfg_or(&cfg, "key", "/etc/https/key.bin");
     if directory.len() == 0 || domain.len() == 0 {
         return fail("config needs directory= and domain=");
+    }
+    if renew_mode {
+        // Re-issue only when the installed cert is missing,
+        // unparsable, not yet valid, expired, expiring
+        // within 30 days, or does not cover the domain.
+        let installed = read_file_vec(&cert_path, 3800);
+        let info = parse_cert(&installed);
+        let now = time_now() as i64;
+        if info.ok && now > 0
+            && now + 3600i64 >= info.not_before
+            && info.not_after - now > 30i64 * 86400i64
+            && cert_covers_domain(&info.san_dns, &domain)
+        {
+            print_str("ACME renew not due (cert valid ");
+            print_i64((info.not_after - now) / 86400i64);
+            print_str(" more days)\r\n");
+            ensure_cron_entry();
+            return true;
+        }
+        print_str("ACME renew due (");
+        if installed.len() == 0 {
+            print_str("no installed cert");
+        } else if !info.ok {
+            print_str("installed cert unparsable");
+        } else if now <= 0 {
+            print_str("clock unset");
+        } else if now + 3600i64 < info.not_before {
+            print_str("cert not yet valid");
+        } else if now > info.not_after {
+            print_str("cert expired");
+        } else if !cert_covers_domain(&info.san_dns, &domain) {
+            print_str("cert SAN does not cover domain");
+        } else {
+            print_str("cert expires in ");
+            print_i64((info.not_after - now) / 86400i64);
+            print_str(" days");
+        }
+        print_str("), reissuing\r\n");
     }
     print_str("ACME directory ");
     print_vec(&directory);
@@ -5845,6 +7325,8 @@ fn run() -> bool {
     print_str(" (DER ");
     print_num(leaf_der.len() as usize);
     print_str(" bytes)\r\n");
+    ensure_cron_entry();
+    restart_httpsd();
     true
 }
 
@@ -5860,8 +7342,16 @@ fn main() {
             }
             exit(1);
         }
+        if bytes_eq(&a1, &str_vec("renew")) {
+            let cfg_arg = if argc() >= 3 { 2 } else { 0 };
+            if run(true, cfg_arg) {
+                exit(0);
+            }
+            exit(1);
+        }
     }
-    if run() {
+    let cfg_arg = if argc() >= 2 { 1 } else { 0 };
+    if run(false, cfg_arg) {
         exit(0);
     }
     exit(1);

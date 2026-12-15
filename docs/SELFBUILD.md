@@ -68,21 +68,245 @@ the self-built image (first-time setup, root login,
 `/bin/hello`), and runs `mkimage check /etc/edition.toml`
 inside it — the self-build loop closes.
 
+## Compiler-on-FerOS stages
+
+- **Stage 1 done (2026-12-14): Ferra target for FerOS user
+  space.** `ferra build prog.fer --target feros-x86_64` on
+  the Linux host emits an ELF64 FerOS user program (load
+  base 0x2000000, `int 0x80` FerOS syscall ABI via a
+  runtime translation trampoline, bump heap in the
+  loader-mapped region, args from the argv page). Hosted
+  subset: `println!`, `std::env::args`, heap types,
+  `std::fs` read/write/append, stdin, `std::time` at FerOS
+  resolution, sleep/yield, atomics, single-threaded
+  Mutex/channels. Not yet: `std::net`, thread spawn/async,
+  `read_dir`, `current_dir` (compile errors), and the
+  target exists only in the Rust compiler — the
+  Ferra-written compiler and `--emit-asm` ports are the
+  Stage 3 port. Design: Ferra repo
+  `docs/design/FEROS-TARGET.md`. Gate:
+  `tests/qemu/feros-target.sh` compiles hello, fib(10)=55
+  and a file-reading program on the host and runs all
+  three on FerOS in QEMU (serial evidence
+  `build/screenshots/stage1-serial.log`).
+- **Stage 2 done (2026-12-14): FerFS large files.**
+  The chained-indirect layout is unchanged; the chain cap
+  rises 16 -> 512 blocks, so the format maximum file is
+  65,289 blocks = 33,427,968 bytes (was 1,176,064). The
+  bitmap extends into the old padding sectors 23-31
+  (skipping sector 22, the disk-encryption header), 13
+  bitmap sectors in all, so a volume holds at most 53,280
+  sectors = 27,279,360 bytes. No field changes meaning and
+  the superblock version stays 1: the kernel now honours
+  the superblock geometry (`total`, `bitmap_sectors`)
+  instead of assuming 16,384 sectors, and
+  `tools/mkferfs.py --sectors N` builds a large volume
+  (default stays the legacy 16,384 sectors, byte-identical
+  to a pre-Stage-2 image; `--slots` requires the legacy
+  size because the A/B slot offsets are fixed). A blank
+  disk still formats at the legacy size, so formatting
+  never swallows the A/B slot area; large volumes are
+  created explicitly with `--sectors`. Sequential large
+  I/O stays linear via a chain-block cache and a bitmap
+  allocation hint in the FS state page. Gate:
+  `tests/qemu/stage2-largefile.sh` (13/13, QEMU TCG,
+  minimal kernel, 53,280-sector volumes): an 8 MiB file
+  embedded by mkferfs checks in the guest (FNV-1a32
+  a7b89dc5), an 8 MiB file written on FerOS reads back
+  with the same checksum, both persist across reboot, a
+  16 MiB embedded file checks (ee549dc5), and a 16 MiB
+  file written on FerOS checks; the host extracts every
+  file and verifies the bitmap used-set equals the
+  reachable block set. Serial evidence:
+  `build/screenshots/stage2-boot*.log`. Measured on the
+  loaded gate host with `cache=unsafe` (see the gate
+  script): 8 MiB write 25.9 s / check 15.0 s, 16 MiB
+  write 53.9 s / check 29.9 s. With the default QEMU
+  cache on the workspace filesystem, host fsync per
+  sector write made an 8 MiB write exceed 15 min
+  (6.1 MiB in 900 s) — FerFS writes bitmap + container +
+  data sector per 512-byte block, so large-file write
+  throughput is host-cache-bound, not format-bound.
+
+- **Stage 3 done (2026-12-14): the Ferra-written compiler
+  runs on FerOS and compiles programs on-device.** The
+  `feros-x86_64` target was ported into the Ferra-written
+  compiler (`ferra-src-clean/`: driver plumbing, the
+  `int 0x80` translation trampoline, the FerOS ELF writer),
+  bootstrap stage2 == stage3 byte-identical on Linux
+  (5,849,528 bytes). Both compilers also gained the
+  stdlib pieces the compiler itself needs on FerOS:
+  `read_dir` over `SYS_LIST`, `current_dir` returning
+  `"/"` (no per-process cwd), `run_capture` as a failure
+  stub (so `ferra test` cannot execute test binaries
+  on-device), and `--feros-heap <MiB>` (1..56) for the
+  PT_NOTE heap request. `/bin/ferra` in the gate image is
+  built by stage-1 of the Ferra-written compiler with
+  `--target feros-x86_64 --feros-heap 48`: 5,852,344
+  bytes, in a 53,280-sector volume with the gate sources.
+  Gate: `tests/qemu/stage3-compiler.sh` — 5 host checks +
+  19/19 guest checks, QEMU TCG, minimal kernel, 512 MiB
+  RAM. On FerOS: `ferra --version` prints `ferra 4.7.0`;
+  `ferra build /home/stage3.fer --target feros-x86_64`
+  (fib + file IO + `read_dir`/`current_dir`) took 30.0 s
+  wall including exec (the loader eagerly zeroes the
+  48 MiB heap) and the output printed `fib=55`, the file
+  contents, `cwd=/` and the `/home` entries, and wrote a
+  copy the shell then read back; as a stretch,
+  `examples/wordfreq.fer` compiled on-device in 39.2 s
+  and printed `3 the / 2 fox / 1 quick`. Serial evidence:
+  `build/screenshots/stage3-serial.log`. Host-side checks
+  the same day: Rust unit tests 547/547, Ferra-written
+  compiler e2e 175/175, LSP harness 144/144.
+- **Stage 4 done (2026-12-15): a real FerOS package is
+  rebuilt on FerOS, and mkimage uses the Stage 2 limits.**
+  The package is `/bin/top`: its shipped source
+  `user/top/top.fer` (24,800 bytes, the generated single
+  file = `tools/prelude.fer` + `src/top.body.fer`) is
+  compiled unchanged on FerOS by `/bin/ferra`
+  (5,847,728 bytes, heap 48 MiB), installed as `/bin/top`
+  via `/bin/sh` `rm`/`mv` (the recovery shell has no
+  rm/mv builtins), and `top --once` behaves the same
+  before and after. Three compiler gaps blocked this;
+  all are fixed (Ferra repo
+  `docs/design/FEROS-TARGET.md` §10): `int imm8` joined
+  the direct-emitter `asm!` whitelist in both compilers
+  (the prelude issues every syscall as
+  `asm!("int 128...")`); the Ferra-written compiler's
+  std::io buffered-prelude trigger now mirrors the Rust
+  AST-based trigger instead of scanning interned strings
+  (it injected the prelude into every FerOS program,
+  whose prelude defines `read_line`; `top.fer` now checks
+  as 127 items in both compilers, was 143); and the
+  FerOS program stack reservation rose 256 KiB -> 2 MiB
+  in both compilers, because codegen recursion overflowed
+  256 KiB on-device and silently corrupted the allocator
+  state in the writable `.rodata` tail below the stack,
+  dying with a spurious "out of memory" in runtime
+  emission. The driver also no longer runs the Linux
+  emitter before overwriting it for freestanding/FerOS
+  targets. `mkimage` now uses the Stage 2 FerFS limits:
+  package cap 1,176,064 -> 33,427,968 bytes, layout cap
+  2,297 -> 65,289 blocks, volume cap 16,384 -> 53,280
+  sectors, bitmap extension sectors 23-31 (skipping the
+  encryption header at 22), superblock `bitmap_sectors`
+  written from the volume total; legacy-size images are
+  unchanged in structure. Gate:
+  `tests/qemu/stage4-rebuild.sh` — 9 host checks + 25/25
+  guest checks (boot 1) + 7/7 (inner boot), QEMU TCG,
+  minimal kernel, 512 MiB RAM. Measured in the passing
+  run: on-device `top.fer` rebuild 87.2 s (45.9 s and
+  46.6 s in two earlier runs the same night; TCG timing
+  varies with host load), rebuilt `top` 62,584 bytes vs
+  host-built 44,040 bytes; `mkimage` assembled a
+  20,000-sector image in 22.8 s embedding the 5,847,728-
+  byte compiler as `/bin/burn` (no shipped package
+  exceeds the old cap, so the compiler under a registry
+  name is the multi-MB package), host verification:
+  inner total=20000, bitmap_sectors=5, used_blocks=12084,
+  embedded burn bytes identical, inner `/bin/top` is the
+  on-device-rebuilt binary; the self-built image then
+  boots, `hello` runs, and the rebuilt `top --once`
+  works inside it. Serial evidence:
+  `build/screenshots/stage4-serial.log` and
+  `stage4-inner-serial.log`. Note the output image must
+  go to `/home`, not `/tmp` (a 256 KiB ramdisk). Host
+  checks the same night: Rust unit tests 549/549,
+  bootstrap stage2 == stage3 byte-identical
+  (5,844,912 bytes), fib=55, wc=4 13 75, stage3 gate
+  re-run 5 host + 19/19 guest, selfbuild gate re-run
+  20/20 (legacy-size mkimage images unchanged).
+
+## Kernel / self-rebuild feasibility (Stage 4 assessment)
+
+Measured on the host with the Ferra-written compiler
+(stage2) unless stated; RSS is peak child RSS.
+
+- **Compiler memory is the hard blocker.** Checking
+  `ferra-src-clean/main.fer` (2,268 items) peaks at
+  900.6 MiB RSS; a full self-build peaks at 1,702.7 MiB.
+  The loader heap cap is 56 MiB inside a 64 MiB load
+  region (argv page at the top), so self-compilation
+  needs ~16x the heap cap just to check, ~30x to build.
+  Raising the cap is not cheap: the argv page, httpd
+  shared page and framebuffer/SHM windows sit directly
+  above the load region, and every prelude hardcodes the
+  argv address. Even the largest single FerOS source,
+  `gui/desktop/desktop.fer` (602,194 bytes), builds at
+  262.7 MiB RSS — 4.7x the cap. By contrast `top.fer`
+  checks within a 16 MiB heap on-device and builds
+  within 48 MiB. Unlock: a compiler memory diet
+  (arena/freeing discipline, streaming phases, dropping
+  the expanded program before codegen) and/or a loader
+  redesign with a much larger heap window; neither is a
+  small change.
+- **No freestanding path in the on-device compiler.**
+  The Ferra-written compiler has no `--emit-asm` at all
+  ("unknown flag"), and the kernel build is
+  `--emit-asm` + GNU `as`/`ld` with `kernel/boot.s`,
+  `kernel/isr.s` and `kernel/linker.ld`. Direct
+  freestanding compilation of the assembled kernel
+  (`build/minimal/kernel-main.fer`, 869,011 bytes,
+  24,562 lines) fails in codegen: `cannot parse asm!
+  operand 'feros_boot_flags'` (symbol operands in
+  `asm!`), at 456.8 MiB RSS when it fails. There is no
+  assembler or linker on FerOS. Unlock, in order:
+  symbol operands in the direct emitter, then either an
+  on-device assembler/linker or a direct-emitter kernel
+  layout that replaces boot.s/isr.s/linker.ld.
+- **Kernel fragment assembly is host Python.**
+  `tools/edition.py` concatenates the 50
+  `KERNEL_FRAGMENTS` sources and rewrites `EDITION_*`
+  constants per edition; there is no Python on FerOS and
+  `mkimage` embeds only registry packages from `/bin`.
+  Unlock: port the fragment assembly (a small Ferra
+  program could do the concatenation) once the compiler
+  can build kernel-sized inputs.
+- **Source size is not the blocker it was recorded as.**
+  The compiler sources are 49 files / 3,934,674 bytes —
+  they fit one 27,279,360-byte volume (the earlier
+  "~30 MB tree" counted stage binaries). All FerOS
+  `.fer` sources are 120 files / 4,353,764 bytes. The
+  binding constraint is the 120-inode cap: 49 compiler
+  files plus a system image's files fit, but a full
+  FerOS tree (120 `.fer` files before any system files)
+  does not. Unlock: raise the inode cap (format change)
+  or ship sources as a tar-like archive file.
+- **mkimage legacy caps are gone (Stage 4, above).**
+  Remaining mkimage limits: 120 inodes, prebuilt ELFs
+  only (it compiles nothing), no kernel/ISO assembly.
+- **Stack guard:** there is no guard page below the
+  2 MiB FerOS stack; recursion past it corrupts the
+  program image instead of faulting (Stage 4 root
+  cause). A loader guard page would turn that class of
+  bug into a clean fault.
+
+Ordered unlock list for on-device kernel/self-rebuild:
+(1) compiler memory diet and/or larger loader heap
+window; (2) `asm!` symbol operands in the direct
+emitter; (3) on-device fragment assembly; (4) inode cap
+or source archive; (5) assembler/linker or direct
+kernel layout. None is cheap; (1) alone is a redesign.
+
 ## Honest limits (what is NOT done)
 
-- **The Ferra compiler does not run on FerOS.** This is the
-  main gap against the original backlog item. The pinned
-  compiler is a 5.9 MB Linux ELF: larger than the FerFS
-  maximum file size (1,176,064 bytes), built for the Linux
-  syscall ABI (FerOS has its own), and its Ferra-written
-  source tree is ~30 MB. There is also no assembler/linker
-  on FerOS (the host build links with GNU `as`/`ld`).
-  Packaging the compiler therefore needs, in order: a Ferra
-  target for FerOS user space (syscall ABI + runtime), a
-  compiler build that fits FerFS file/disk limits (or a
-  larger FerFS), and an assembler/linker port. Until then
-  `mkimage` assembles **prebuilt** package ELFs already
-  installed on the builder; it does not compile anything.
+- **The compiler cannot compile itself or the kernel on
+  FerOS.** It runs on FerOS, compiles ordinary
+  single-file programs (Stage 3) and rebuilds a real
+  user package from source (Stage 4), but checking
+  `ferra-src-clean/main.fer` peaks at 900.6 MiB RSS on
+  the host and a full self-build at 1,702.7 MiB — far
+  above the loader's 56 MiB heap cap. The compiler
+  sources themselves (49 files, 3,934,674 bytes) do fit
+  one maximum FerFS volume; memory, the missing
+  freestanding/`--emit-asm` path, host-Python fragment
+  assembly and the 120-inode cap are the blockers (see
+  the feasibility assessment above). `mkimage` still
+  assembles **prebuilt** package ELFs; it does not
+  compile anything. `std::net` and thread spawn/`async`
+  remain compile errors on the FerOS target, `munmap`
+  leaks until exit (bump heap), and QEMU TCG is the only
+  verification — no physical hardware.
 - **The kernel is not rebuilt on-device.** Kernel modules
   and `httpd_autostart` are compiled into the kernel as
   `EDITION_*` constants by the host build. `mkimage` warns
@@ -100,13 +324,19 @@ inside it — the self-build loop closes.
   file=<img>,if=virtio,format=raw`) or put it next to a
   host-built ISO. Host ISO creation still uses
   grub-mkrescue/xorriso (`scripts/make-iso.sh`).
-- **Exact-size disks.** The kernel requires the superblock
-  total to equal the disk capacity (capped at 16384
-  sectors), so an image must be presented/written at
-  exactly its sector count. Default images are exact-fit
-  plus headroom for runtime writes; `--sectors 16384` pads
-  to the usual 8 MiB disk, but that size only fits via
-  `send` (a FerFS file holds at most 2297 sectors).
+- **mkimage builds Stage 2-size images (Stage 4).**
+  On-device `mkimage` caps files at 33,427,968 bytes and
+  volumes at 53,280 sectors, the format maxima; the
+  A/B slot offsets are unchanged, so a large self-built
+  volume must not be placed where slots are expected.
+- **Volume size comes from the superblock.** The kernel
+  mounts a volume at its superblock total (up to 53,280
+  sectors) when the disk holds at least that much, so an
+  image may be followed by A/B slots; a superblock
+  claiming more than the disk holds is rejected. An old
+  (pre-Stage-2) kernel still rejects a large volume and
+  would format it — do not downgrade a disk carrying a
+  large volume or a file with more than 16 chain blocks.
 - Desktop wallpaper/icon assets (`/share/feros/*`) are not
   copied yet (mkimage warns); the Desktop edition still
   needs a host build for its assets. The Vietnamese sample
@@ -119,5 +349,6 @@ inside it — the self-build loop closes.
 A minimal self-built image (shell + hello + sh + login +
 setup + mkimage + top) is well under 1 MiB; the exact
 sector count is printed by `mkimage` and checked by the
-gate. Images are capped at the 16384-sector FerFS volume
-and 120 inodes, like host-built images.
+gate. Self-built and host-built images both go to
+53,280 sectors (`mkimage --sectors` /
+`mkferfs.py --sectors`). Both are capped at 120 inodes.

@@ -16,12 +16,34 @@
 //   16-17: reserved scratch (the F4 raw-sector tests use these
 //     sectors; never allocated by the filesystem)
 //   18-21: free-space bitmap (bit i <-> sector data_start+i)
-//   22-31: unused padding
+//   22: reserved (disk-encryption header, Group 3; never a
+//     bitmap sector, so an encrypted volume keeps its header)
+//   23-31: bitmap extension (Stage 2, large volumes only)
 //   32+: data blocks (file/dir data, indirect blocks)
 // An inode is 64 bytes: type u8 @0, mode u8 @1, size u64 @8,
 // direct[10] u32 @16..56, indirect[2] u32 @56..64. A directory
 // entry is 64 bytes: name[48] @0, inode u32 @48, kind u8 @52.
-// Max file: 10*512 + 2*128*512 = 136,192 bytes.
+//
+// Stage 2 (compiler-on-FerOS, 2026-12-14): large files. The
+// Phase D chained-indirect layout is unchanged (direct[10],
+// indirect[0] 128 entries, indirect[1] 127 entries + chain
+// head, each chain block 127 data entries + next pointer);
+// only the chain-length cap rises, 16 -> 512 chain blocks, so
+// the format maximum file is 10+128+127+512*127 = 65,289
+// blocks = 33,427,968 bytes. Volumes grow with it: the bitmap
+// extends into the old padding sectors 23-31 (skipping the
+// encryption header at 22), 13 bitmap sectors in all, so a
+// volume holds at most 32 + 13*4096 = 53,280 sectors
+// (27,279,360 bytes) and a 16 MiB file fits with room for the
+// system. No field changes meaning and the superblock version
+// stays 1: geometry comes from the superblock fields that
+// were always written (total, bitmap_sectors), now honoured
+// on mount instead of assumed. A volume of at most 16,384
+// sectors keeps bitmap_sectors=4 and is byte-identical to a
+// pre-Stage-2 image; existing images mount unchanged. An old
+// kernel reading a large volume still rejects it (total
+// mismatch) and would format it — do not downgrade a disk
+// that carries a large volume or a >16-chain file.
 //
 // Scratch-page discipline (each FS instance has four, allocated
 // at mount): A = data block, B = indirect block, D = bitmap
@@ -38,8 +60,14 @@ const FS_INODE_COUNT: usize = 120;
 const FS_ITABLE_START: usize = 1;
 const FS_ITABLE_SECTORS: usize = 15;
 const FS_BITMAP_START: usize = 18;
-const FS_BITMAP_SECTORS: usize = 4;
+const FS_BITMAP_SECTORS: usize = 4; // legacy volume (<= 16384 sectors)
+const FS_BITMAP_SECTORS_MAX: usize = 13; // Stage 2: 18-21 + 23-31
 const FS_DATA_START: usize = 32;
+const FS_MAX_TOTAL: usize = 53280; // 32 + 13*4096 sectors (27,279,360 B)
+const FS_LEGACY_TOTAL: usize = 16384; // pre-Stage-2 volume cap (8 MiB)
+const FS_MAX_CHAIN: usize = 512; // chain blocks per file (Stage 2)
+const FS_MAX_FILE_BLOCKS: usize = 65289; // 265 + 512*127
+const FS_MAX_FILE_BYTES: usize = 33427968; // FS_MAX_FILE_BLOCKS * 512
 const FS_INODE_SIZE: usize = 64;
 const FS_DIRENT_SIZE: usize = 64;
 const FS_NAME_MAX: usize = 48;
@@ -84,6 +112,12 @@ const FSK_SCRATCH_A: usize = 9; // data-block scratch page
 const FSK_SCRATCH_B: usize = 10; // indirect-block scratch page
 const FSK_SCRATCH_D: usize = 11; // bitmap-sector scratch page
 const FSK_SCRATCH_E: usize = 12; // inode-table-sector scratch page
+// Words 13-15 are the disk-encryption state (kernel/src/
+// diskcrypt.fer: FSK_ENC/FSK_KEYPAGE/FSK_ENC_SCRATCH).
+const FSK_ALLOC_HINT: usize = 16; // Stage 2: next bitmap bit to try
+const FSK_CHAIN_INO: usize = 17; // Stage 2: chain cache inode + 1 (0 = empty)
+const FSK_CHAIN_HOP: usize = 18; // Stage 2: chain cache hop index
+const FSK_CHAIN_SEC: usize = 19; // Stage 2: chain cache sector
 // VFS state page (one PMM page), word indices.
 const VFS_MOUNT_COUNT: usize = 0;
 const VFS_ERR: usize = 1; // last VFS errno (0 = ok), stored as an i64 bit pattern
@@ -301,42 +335,99 @@ fn fs_set_meta(fs: usize, ino: usize, uid: usize, gid: usize, mode: usize) -> bo
 
 // ---- F5: block allocation (free-space bitmap, SCRATCH_D) ----
 
+// Disk sector holding bitmap sector `idx` (0-based). Stage 2:
+// bitmap sectors 0-3 live at 18-21 as always; sectors 4-12
+// live at 23-31, skipping sector 22 (the disk-encryption
+// header). With bitmap_sectors <= 4 this is the legacy layout.
+fn fs_bitmap_sector(fs: usize, idx: usize) -> usize {
+    let base = st_get(fs, FSK_BITMAP);
+    if idx < 4 {
+        base + idx
+    } else {
+        base + idx + 1
+    }
+}
+
+// Bitmap sectors a volume of `total` sectors needs (at least
+// the legacy 4, at most the Stage 2 maximum 13).
+fn fs_bitmap_sectors_for(total: usize) -> usize {
+    if total <= FS_DATA_START {
+        return FS_BITMAP_SECTORS;
+    }
+    let need = (total - FS_DATA_START + 4095) / 4096;
+    if need < FS_BITMAP_SECTORS {
+        FS_BITMAP_SECTORS
+    } else if need > FS_BITMAP_SECTORS_MAX {
+        FS_BITMAP_SECTORS_MAX
+    } else {
+        need
+    }
+}
+
 // Allocate one data sector, or 0 when the filesystem is full.
 // Bit i of the bitmap <-> sector data_start+i; a set bit is used.
+// Stage 2: the scan starts at FSK_ALLOC_HINT (the bit after the
+// last allocation) and wraps once, so writing a multi-MB file
+// does not rescan the bitmap from sector 18 for every block.
+// The hint is only a starting point: the wrap makes a stale
+// hint (frees below it, a remount) a performance detail, never
+// a correctness one. Out-of-range bits are marked used on disk
+// (fs_format / mkferfs), and the end_bit bound keeps a crafted
+// bitmap from handing out a sector past the volume.
 fn fs_alloc_block(fs: usize) -> usize {
     let total = st_get(fs, FSK_TOTAL);
     let data = st_get(fs, FSK_DATA);
+    if total <= data {
+        return 0;
+    }
     let nbits = total - data;
+    let nsec = st_get(fs, FSK_BITMAP_SECTORS);
     let sc = st_get(fs, FSK_SCRATCH_D);
-    let mut sec_i: usize = 0;
-    while sec_i < st_get(fs, FSK_BITMAP_SECTORS) {
-        let sector = st_get(fs, FSK_BITMAP) + sec_i;
-        if !fs_read_sector(fs, sector, sc) {
-            return 0;
-        }
-        let mut byte_i: usize = 0;
-        while byte_i < FS_SECTOR {
-            let b = read_u8_at(sc + byte_i);
-            if b != 255u8 {
-                let mut bit_i: usize = 0;
-                while bit_i < 8 {
-                    if (b >> (bit_i as u8)) & 1u8 == 0u8 {
-                        let found = sec_i * 4096 + byte_i * 8 + bit_i;
-                        if found >= nbits {
-                            return 0;
-                        }
-                        write_u8_at(sc + byte_i, b | (1u8 << (bit_i as u8)));
-                        if !fs_write_sector(fs, sector, sc) {
-                            return 0;
-                        }
-                        return data + found;
-                    }
-                    bit_i += 1;
-                }
+    let mut hint = st_get(fs, FSK_ALLOC_HINT);
+    if hint >= nbits {
+        hint = 0;
+    }
+    let mut pass: usize = 0;
+    while pass < 2 {
+        let start_bit = if pass == 0 { hint } else { 0 };
+        let end_bit = if pass == 0 { nbits } else { hint };
+        let mut sec_i = start_bit / 4096;
+        while sec_i < nsec && sec_i * 4096 < end_bit {
+            let sector = fs_bitmap_sector(fs, sec_i);
+            if !fs_read_sector(fs, sector, sc) {
+                return 0;
             }
-            byte_i += 1;
+            let mut byte_i: usize = 0;
+            if sec_i == start_bit / 4096 {
+                byte_i = (start_bit % 4096) / 8;
+            }
+            while byte_i < FS_SECTOR {
+                let b = read_u8_at(sc + byte_i);
+                if b != 255u8 {
+                    let mut bit_i: usize = 0;
+                    while bit_i < 8 {
+                        if (b >> (bit_i as u8)) & 1u8 == 0u8 {
+                            let found = sec_i * 4096 + byte_i * 8 + bit_i;
+                            if found >= start_bit && found < end_bit {
+                                write_u8_at(
+                                    sc + byte_i,
+                                    b | (1u8 << (bit_i as u8)),
+                                );
+                                if !fs_write_sector(fs, sector, sc) {
+                                    return 0;
+                                }
+                                st_set(fs, FSK_ALLOC_HINT, found + 1);
+                                return data + found;
+                            }
+                        }
+                        bit_i += 1;
+                    }
+                }
+                byte_i += 1;
+            }
+            sec_i += 1;
         }
-        sec_i += 1;
+        pass += 1;
     }
     0
 }
@@ -349,7 +440,10 @@ fn fs_free_block(fs: usize, sector: usize) -> bool {
         return false;
     }
     let bit = sector - st_get(fs, FSK_DATA);
-    let sec = st_get(fs, FSK_BITMAP) + bit / 4096;
+    if bit / 4096 >= st_get(fs, FSK_BITMAP_SECTORS) {
+        return false;
+    }
+    let sec = fs_bitmap_sector(fs, bit / 4096);
     let sc = st_get(fs, FSK_SCRATCH_D);
     if !fs_read_sector(fs, sec, sc) {
         return false;
@@ -374,10 +468,38 @@ fn fs_zero_sector(fs: usize, sector: usize) -> bool {
 
 // ---- F5: block mapping (direct + indirect, via the inode buffer) ----
 
-// The data sector for logical block `idx` of the inode in `ibuf`,
-// or 0 when the block is not allocated (a hole reads as zeros).
-// The indirect block is staged in SCRATCH_B.
-fn fs_block_of_buf(fs: usize, ibuf: usize, idx: usize) -> usize {
+// Stage 2 chain cache: the last chain block walked for an
+// inode (hop index + sector), in the FS state page. Sequential
+// access to a multi-MB file otherwise rewalks the chain from
+// indirect[1] for every 512-byte block — O(blocks^2 / 127)
+// sector reads, ~1M reads for an 8 MiB file. With the cache a
+// sequential walk starts at the previous chain block. The
+// cache is keyed by inode and only ever holds a sector read
+// from that inode's own chain; fs_truncate invalidates it (a
+// freed chain sector may be reallocated to another file, and
+// the inode itself may be reused). Single-threaded FS access
+// (the VFS lock) makes the cache race-free.
+fn fs_chain_cache_put(fs: usize, ino: usize, hop: usize, sec: usize) {
+    st_set(fs, FSK_CHAIN_INO, ino + 1);
+    st_set(fs, FSK_CHAIN_HOP, hop);
+    st_set(fs, FSK_CHAIN_SEC, sec);
+}
+
+fn fs_chain_cache_clear(fs: usize) {
+    st_set(fs, FSK_CHAIN_INO, 0);
+    st_set(fs, FSK_CHAIN_SEC, 0);
+}
+
+// The data sector for logical block `idx` of inode `ino` (its
+// inode buffer is `ibuf`), or 0 when the block is not allocated
+// (a hole reads as zeros). The indirect block is staged in
+// SCRATCH_B.
+fn fs_block_of_buf(fs: usize, ino: usize, ibuf: usize, idx: usize) -> usize {
+    if idx >= FS_MAX_FILE_BLOCKS {
+        // Past the format maximum (crafted inode size): a hole,
+        // never an unbounded chain walk.
+        return 0;
+    }
     if idx < FS_DIRECT {
         return read_u32_at(ibuf + INO_DIRECT + idx * 4) as usize;
     }
@@ -398,19 +520,42 @@ fn fs_block_of_buf(fs: usize, ibuf: usize, idx: usize) -> usize {
         }
         return read_u32_at(sc + (idx - 10) * 4) as usize;
     }
-    let isec = read_u32_at(ibuf + INO_INDIRECT + 4) as usize;
-    if isec == 0 {
-        return 0;
-    }
-    if !fs_read_sector(fs, isec, sc) {
-        return 0;
-    }
     if idx < 265 {
+        let isec = read_u32_at(ibuf + INO_INDIRECT + 4) as usize;
+        if isec == 0 {
+            return 0;
+        }
+        if !fs_read_sector(fs, isec, sc) {
+            return 0;
+        }
         return read_u32_at(sc + (idx - 138) * 4) as usize;
     }
-    let mut chain = read_u32_at(sc + 508usize) as usize;
-    let mut rel = idx - 265;
-    while rel >= 127 {
+    // Chain region. The walk is bounded by idx itself, so a
+    // crafted cyclic chain still terminates; the cache only
+    // shortens the walk, starting at the last chain block seen
+    // for this inode when it is not past the target hop.
+    let rel = idx - 265;
+    let hops = rel / 127;
+    let slot = rel % 127;
+    let mut chain: usize = 0;
+    let mut hop: usize = 0;
+    if st_get(fs, FSK_CHAIN_INO) == ino + 1
+        && st_get(fs, FSK_CHAIN_SEC) != 0
+        && st_get(fs, FSK_CHAIN_HOP) <= hops
+    {
+        chain = st_get(fs, FSK_CHAIN_SEC);
+        hop = st_get(fs, FSK_CHAIN_HOP);
+    } else {
+        let isec = read_u32_at(ibuf + INO_INDIRECT + 4) as usize;
+        if isec == 0 {
+            return 0;
+        }
+        if !fs_read_sector(fs, isec, sc) {
+            return 0;
+        }
+        chain = read_u32_at(sc + 508usize) as usize;
+    }
+    while hop < hops {
         if chain == 0 {
             return 0;
         }
@@ -418,24 +563,37 @@ fn fs_block_of_buf(fs: usize, ibuf: usize, idx: usize) -> usize {
             return 0;
         }
         chain = read_u32_at(sc + 508usize) as usize;
-        rel -= 127;
+        hop += 1;
     }
     if chain == 0 {
         return 0;
     }
+    fs_chain_cache_put(fs, ino, hops, chain);
     if !fs_read_sector(fs, chain, sc) {
         return 0;
     }
-    read_u32_at(sc + rel * 4) as usize
+    read_u32_at(sc + slot * 4) as usize
 }
 
 // The data sector for logical block `idx`, allocating it (and its
-// indirect block, if needed) when missing; 0 = no space. A newly
-// allocated data sector is zeroed on disk (through SCRATCH_A), so
-// a hole inside a file always reads as zeros and a partial write
-// to a fresh block never exposes stale disk content. The inode
-// buffer is updated and written back when a pointer changes.
-fn fs_block_alloc(fs: usize, ino: usize, ibuf: usize, idx: usize) -> usize {
+// indirect block, if needed) when missing; 0 = no space (or past
+// the Stage 2 maximum file size). A newly allocated data sector
+// is zeroed on disk (through SCRATCH_A) when `zero_new` is set,
+// so a hole inside a file always reads as zeros and a partial
+// write to a fresh block never exposes stale disk content; a
+// full-block overwrite passes zero_new=false and skips the
+// extra sector write. The inode buffer is updated and written
+// back when a pointer changes.
+fn fs_block_alloc(
+    fs: usize,
+    ino: usize,
+    ibuf: usize,
+    idx: usize,
+    zero_new: bool,
+) -> usize {
+    if idx >= FS_MAX_FILE_BLOCKS {
+        return 0;
+    }
     if idx < FS_DIRECT {
         let s = read_u32_at(ibuf + INO_DIRECT + idx * 4) as usize;
         if s != 0 {
@@ -445,7 +603,7 @@ fn fs_block_alloc(fs: usize, ino: usize, ibuf: usize, idx: usize) -> usize {
         if ns == 0 {
             return 0;
         }
-        if !fs_zero_sector(fs, ns) {
+        if zero_new && !fs_zero_sector(fs, ns) {
             return 0;
         }
         write_u32_at(ibuf + INO_DIRECT + idx * 4, ns as u32);
@@ -475,11 +633,31 @@ fn fs_block_alloc(fs: usize, ino: usize, ibuf: usize, idx: usize) -> usize {
         let rel = idx - 265;
         let hops = rel / 127;
         slot = rel % 127;
+        if hops >= FS_MAX_CHAIN {
+            return 0;
+        }
         // Walk/create chain blocks: link slot is entry 127 of
-        // indirect[1], then entry 127 of each chain block.
+        // indirect[1], then entry 127 of each chain block. The
+        // Stage 2 chain cache starts the walk at the last chain
+        // block seen for this inode (sequential writes stay
+        // O(1) chain reads per block instead of O(hops)).
+        if st_get(fs, FSK_CHAIN_INO) == ino + 1
+            && st_get(fs, FSK_CHAIN_SEC) != 0
+            && st_get(fs, FSK_CHAIN_HOP) == hops
+        {
+            container = st_get(fs, FSK_CHAIN_SEC);
+        }
         let mut link_block = isec;
         let mut hop: usize = 0;
-        loop {
+        if container == 0
+            && st_get(fs, FSK_CHAIN_INO) == ino + 1
+            && st_get(fs, FSK_CHAIN_SEC) != 0
+            && st_get(fs, FSK_CHAIN_HOP) < hops
+        {
+            link_block = st_get(fs, FSK_CHAIN_SEC);
+            hop = st_get(fs, FSK_CHAIN_HOP) + 1;
+        }
+        while container == 0 {
             if !fs_read_sector(fs, link_block, sc) {
                 return 0;
             }
@@ -502,14 +680,15 @@ fn fs_block_alloc(fs: usize, ino: usize, ibuf: usize, idx: usize) -> usize {
             }
             if hop == hops {
                 container = chain;
-                break;
-            }
-            link_block = chain;
-            hop += 1;
-            if hop > 16 {
-                return 0;
+            } else {
+                link_block = chain;
+                hop += 1;
+                if hop >= FS_MAX_CHAIN {
+                    return 0;
+                }
             }
         }
+        fs_chain_cache_put(fs, ino, hops, container);
     }
     if container == 0 {
         return 0;
@@ -525,12 +704,11 @@ fn fs_block_alloc(fs: usize, ino: usize, ibuf: usize, idx: usize) -> usize {
     if ns == 0 {
         return 0;
     }
-    if !fs_zero_sector(fs, ns) {
+    if zero_new && !fs_zero_sector(fs, ns) {
         return 0;
     }
-    if !fs_read_sector(fs, container, sc) {
-        return 0;
-    }
+    // SCRATCH_B still holds the container block: allocation
+    // used SCRATCH_D (bitmap) and zeroing used SCRATCH_A.
     write_u32_at(sc + slot * 4, ns as u32);
     if !fs_write_sector(fs, container, sc) {
         return 0;
@@ -586,7 +764,7 @@ fn fs_read(fs: usize, ino: usize, offset: usize, buf: usize, len: usize) -> i64 
         let pos = offset + done;
         let blk = pos / FS_SECTOR;
         let within = pos % FS_SECTOR;
-        let sec = fs_block_of_buf(fs, ibp, blk);
+        let sec = fs_block_of_buf(fs, ino, ibp, blk);
         let mut chunk = FS_SECTOR - within;
         if chunk > to_read - done {
             chunk = to_read - done;
@@ -635,7 +813,7 @@ fn fs_write(fs: usize, ino: usize, offset: usize, buf: usize, len: usize) -> i64
         if chunk > len - done {
             chunk = len - done;
         }
-        let sec = fs_block_alloc(fs, ino, ibp, blk);
+        let sec = fs_block_alloc(fs, ino, ibp, blk, chunk < FS_SECTOR);
         if sec == 0 {
             if done == 0 {
                 return -1;
@@ -670,6 +848,9 @@ fn fs_write(fs: usize, ino: usize, offset: usize, buf: usize, len: usize) -> i64
 // Truncate file `ino` to zero length, freeing every data block
 // and indirect block it owned (no disk-space leak on O_TRUNC).
 fn fs_truncate(fs: usize, ino: usize) -> bool {
+    // Freed chain sectors may be reallocated at once; the chain
+    // cache must not point into them (or into a reused inode).
+    fs_chain_cache_clear(fs);
     let mut ibuf: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
     let ibp: usize = unsafe { (&raw const ibuf[7]) as usize };
     if !fs_inode_read(fs, ino, ibp) {
@@ -719,8 +900,10 @@ fn fs_truncate(fs: usize, ino: usize) -> bool {
         }
         fs_free_block(fs, isec1);
         write_u32_at(ibp + INO_INDIRECT + 4, 0u32);
+        // Stage 2: up to FS_MAX_CHAIN chain blocks; the guard
+        // also bounds a crafted cyclic chain.
         let mut guard: usize = 0;
-        while chain != 0 && guard < 32 {
+        while chain != 0 && guard < FS_MAX_CHAIN {
             let mut next: usize = 0;
             if fs_read_sector(fs, chain, sc) {
                 let mut j: usize = 0;
@@ -809,7 +992,7 @@ fn fs_dir_lookup(fs: usize, dir_ino: usize, name: usize, name_len: usize) -> i64
     let mut off: usize = 0;
     while off < size {
         let blk = off / FS_SECTOR;
-        let sec = fs_block_of_buf(fs, ibp, blk);
+        let sec = fs_block_of_buf(fs, dir_ino, ibp, blk);
         if sec == 0 {
             return -1;
         }
@@ -848,7 +1031,7 @@ fn fs_dir_add(fs: usize, dir_ino: usize, name: usize, name_len: usize, child: us
     let mut off: usize = 0;
     while off < size {
         let blk = off / FS_SECTOR;
-        let sec = fs_block_of_buf(fs, ibp, blk);
+        let sec = fs_block_of_buf(fs, dir_ino, ibp, blk);
         if sec == 0 {
             return false;
         }
@@ -870,7 +1053,7 @@ fn fs_dir_add(fs: usize, dir_ino: usize, name: usize, name_len: usize, child: us
         off += FS_SECTOR;
     }
     let blk = size / FS_SECTOR;
-    let sec = fs_block_alloc(fs, dir_ino, ibp, blk);
+    let sec = fs_block_alloc(fs, dir_ino, ibp, blk, true);
     if sec == 0 {
         return false;
     }
@@ -903,7 +1086,7 @@ fn fs_dir_list(fs: usize, dir_ino: usize, buf: usize, buf_len: usize) -> i64 {
     let mut off: usize = 0;
     while off < size {
         let blk = off / FS_SECTOR;
-        let sec = fs_block_of_buf(fs, ibp, blk);
+        let sec = fs_block_of_buf(fs, dir_ino, ibp, blk);
         if sec == 0 {
             return -1;
         }
@@ -1012,6 +1195,14 @@ fn fs_create(
 // (inode 0). The caller creates the FHS subdirectories.
 fn fs_format(fs: usize) -> bool {
     let total = st_get(fs, FSK_TOTAL);
+    if total <= FS_DATA_START || total > FS_MAX_TOTAL {
+        return false;
+    }
+    // Stage 2: bitmap width follows the volume size (legacy
+    // volumes keep 4 sectors and stay byte-identical).
+    st_set(fs, FSK_BITMAP_SECTORS, fs_bitmap_sectors_for(total));
+    st_set(fs, FSK_ALLOC_HINT, 0);
+    fs_chain_cache_clear(fs);
     let sc = st_get(fs, FSK_SCRATCH_A);
     let mut i: usize = 0;
     while i < FS_SECTOR {
@@ -1078,7 +1269,7 @@ fn fs_format(fs: usize) -> bool {
                 b += 1;
             }
         }
-        if !fs_write_sector(fs, st_get(fs, FSK_BITMAP) + s, sc) {
+        if !fs_write_sector(fs, fs_bitmap_sector(fs, s), sc) {
             return false;
         }
         s += 1;
@@ -1093,9 +1284,19 @@ fn fs_format(fs: usize) -> bool {
     fs_inode_write(fs, 0, ibp)
 }
 
-// Does sector 0 hold a FerFS superblock whose geometry matches
-// this instance? A blank or foreign disk fails here and the
-// caller formats it.
+// Does sector 0 hold a valid FerFS superblock? A blank or
+// foreign disk fails here and the caller formats it. Stage 2:
+// the superblock geometry is honoured, not assumed — on
+// success the volume total and bitmap width are adopted from
+// the superblock, so a legacy 16,384-sector image, a large
+// mkferfs --sectors image, and a volume followed by A/B slots
+// all mount at their own size. The bound is the FSK_TOTAL the
+// mount set up (disk capacity capped at FS_MAX_TOTAL, or the
+// ramdisk buffer size): a superblock claiming more than the
+// device holds is rejected, never followed. Every other
+// geometry field must equal the fixed layout constants, and
+// bitmap_sectors must be exactly the width the total needs
+// (kernel, mkferfs and mkimage all write it that way).
 fn fs_check_superblock(fs: usize) -> bool {
     let sc = st_get(fs, FSK_SCRATCH_A);
     if !fs_read_sector(fs, 0, sc) {
@@ -1115,15 +1316,27 @@ fn fs_check_superblock(fs: usize) -> bool {
     if read_u64_at(sc + SB_VERSION) != 1u64 {
         return false;
     }
-    if read_u64_at(sc + SB_TOTAL) as usize != st_get(fs, FSK_TOTAL) {
+    let total = read_u64_at(sc + SB_TOTAL) as usize;
+    if total <= FS_DATA_START
+        || total > FS_MAX_TOTAL
+        || total > st_get(fs, FSK_TOTAL)
+    {
         return false;
     }
-    if read_u64_at(sc + SB_INODES) as usize != st_get(fs, FSK_INODES) {
+    if read_u64_at(sc + SB_INODES) as usize != FS_INODE_COUNT
+        || read_u64_at(sc + SB_ITABLE) as usize != FS_ITABLE_START
+        || read_u64_at(sc + SB_ITABLE_SECTORS) as usize != FS_ITABLE_SECTORS
+        || read_u64_at(sc + SB_BITMAP) as usize != FS_BITMAP_START
+        || read_u64_at(sc + SB_DATA) as usize != FS_DATA_START
+        || read_u64_at(sc + SB_BITMAP_SECTORS) as usize
+            != fs_bitmap_sectors_for(total)
+    {
         return false;
     }
-    if read_u64_at(sc + SB_DATA) as usize != st_get(fs, FSK_DATA) {
-        return false;
-    }
+    st_set(fs, FSK_TOTAL, total);
+    st_set(fs, FSK_BITMAP_SECTORS, fs_bitmap_sectors_for(total));
+    st_set(fs, FSK_ALLOC_HINT, 0);
+    fs_chain_cache_clear(fs);
     true
 }
 
@@ -1155,8 +1368,8 @@ fn fs_alloc_state(pmm: &mut Pmm) -> usize {
     st_set(fs, FSK_ENC_SCRATCH, enc_stage);
     st_set(fs, FSK_ENC, 0);
     st_set(fs, FSK_KEYPAGE, 0);
-    // Geometry is the same for every FerFS instance (the layout
-    // is fixed; only the total sector count varies).
+    // Fixed layout geometry; total and bitmap width are set by
+    // the mount (and adopted from the superblock on check).
     st_set(fs, FSK_INODES, FS_INODE_COUNT);
     st_set(fs, FSK_ITABLE, FS_ITABLE_START);
     st_set(fs, FSK_ITABLE_SECTORS, FS_ITABLE_SECTORS);
@@ -1164,6 +1377,71 @@ fn fs_alloc_state(pmm: &mut Pmm) -> usize {
     st_set(fs, FSK_BITMAP_SECTORS, FS_BITMAP_SECTORS);
     st_set(fs, FSK_DATA, FS_DATA_START);
     fs
+}
+
+// Peek at a disk before the encryption prepare step to learn
+// the volume size: FSK_TOTAL must already be the volume total
+// when diskcrypt_prepare converts/unlocks (it encrypts exactly
+// FSK_TOTAL sectors), and a legacy volume followed by A/B
+// slots must not grow into the slots. A plain FerFS superblock
+// gives the total directly; an encrypted volume's sector 0 is
+// ciphertext, but its plain header at sector 22 records the
+// total at offset 88. Anything else (blank/foreign) keeps the
+// legacy format size, min(cap, 16384), so formatting a blank
+// large disk never swallows the A/B slot area — large volumes
+// are created explicitly (mkferfs --sectors).
+fn fs_peek_disk_total(fs: usize, cap: usize) -> usize {
+    let bound = if cap > FS_MAX_TOTAL { FS_MAX_TOTAL } else { cap };
+    st_set(fs, FSK_TOTAL, bound);
+    let sc = st_get(fs, FSK_SCRATCH_A);
+    if fs_read_sector(fs, 0, sc)
+        && read_u8_at(sc + 0) == 70u8
+        && read_u8_at(sc + 1) == 69u8
+        && read_u8_at(sc + 2) == 82u8
+        && read_u8_at(sc + 3) == 70u8
+        && read_u8_at(sc + 4) == 83u8
+        && read_u8_at(sc + 5) == 48u8
+        && read_u8_at(sc + 6) == 48u8
+        && read_u8_at(sc + 7) == 49u8
+        && read_u64_at(sc + SB_VERSION) == 1u64
+        && read_u64_at(sc + SB_INODES) as usize == FS_INODE_COUNT
+        && read_u64_at(sc + SB_ITABLE) as usize == FS_ITABLE_START
+        && read_u64_at(sc + SB_ITABLE_SECTORS) as usize == FS_ITABLE_SECTORS
+        && read_u64_at(sc + SB_BITMAP) as usize == FS_BITMAP_START
+        && read_u64_at(sc + SB_DATA) as usize == FS_DATA_START
+    {
+        let total = read_u64_at(sc + SB_TOTAL) as usize;
+        if total > FS_DATA_START
+            && total <= bound
+            && read_u64_at(sc + SB_BITMAP_SECTORS) as usize
+                == fs_bitmap_sectors_for(total)
+        {
+            return total;
+        }
+    }
+    if cap > 22 && fs_read_sector(fs, 22, sc) {
+        // "FERENC01" disk-encryption header (sector 22 is plain
+        // even on an encrypted volume).
+        if read_u8_at(sc + 0) == 70u8
+            && read_u8_at(sc + 1) == 69u8
+            && read_u8_at(sc + 2) == 82u8
+            && read_u8_at(sc + 3) == 69u8
+            && read_u8_at(sc + 4) == 78u8
+            && read_u8_at(sc + 5) == 67u8
+            && read_u8_at(sc + 6) == 48u8
+            && read_u8_at(sc + 7) == 49u8
+        {
+            let total = read_u64_at(sc + 88) as usize;
+            if total > FS_DATA_START && total <= bound {
+                return total;
+            }
+        }
+    }
+    if cap > FS_LEGACY_TOTAL {
+        FS_LEGACY_TOTAL
+    } else {
+        cap
+    }
 }
 
 // Mount the virtio-blk disk as a FerFS instance. Returns the FS
@@ -1176,11 +1454,14 @@ fn fs_mount_disk(drv: usize, pmm: &mut Pmm) -> usize {
     }
     st_set(fs, FSK_KIND, 0);
     st_set(fs, FSK_BACKEND, drv);
-    // The FerFS volume is the first 16384 sectors (8 MiB); a
-    // larger disk carries the A/B kernel slots after it
-    // (Phase C), which are not part of the filesystem.
+    // Stage 2: the volume size comes from the superblock (or
+    // the encryption header), up to FS_MAX_TOTAL sectors; a
+    // larger disk carries the A/B kernel slots after a legacy
+    // volume (Phase C), which are not part of the filesystem.
     let cap = st_get(drv, DRV_BLK_CAP);
-    st_set(fs, FSK_TOTAL, if cap > 16384 { 16384 } else { cap });
+    let total = fs_peek_disk_total(fs, cap);
+    st_set(fs, FSK_TOTAL, total);
+    st_set(fs, FSK_BITMAP_SECTORS, fs_bitmap_sectors_for(total));
     fs
 }
 
@@ -1215,7 +1496,7 @@ fn fs_dir_remove(fs: usize, dir_ino: usize, name: usize, name_len: usize) -> boo
     let mut off: usize = 0;
     while off < size {
         let blk = off / FS_SECTOR;
-        let sec = fs_block_of_buf(fs, ibp, blk);
+        let sec = fs_block_of_buf(fs, dir_ino, ibp, blk);
         if sec == 0 {
             return false;
         }
