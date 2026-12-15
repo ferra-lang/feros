@@ -68,7 +68,7 @@ fn settings_load(a: usize) {
         let mut off2 = buf_put_str(set_line(a, 4), 0, "Wall time (epoch):  ");
         off2 = put_num(set_line(a, 4), off2, time_now());
         let _l5 = buf_put_str(set_line(a, 5), 0, "Display server:  running");
-        let _l6 = buf_put_str(set_line(a, 6), 0, "GUI clients:  shell + up to 3");
+        let _l6 = buf_put_str(set_line(a, 6), 0, "GUI clients:  shell + up to 2");
     } else if cat == 2 {
         let _l = buf_put_str(set_line(a, 0), 0, "User");
         let mut off = buf_put_str(set_line(a, 2), 0, "Name:  ");
@@ -236,6 +236,13 @@ fn draw_settings(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
         let mut off5 = buf_put_str(line, 0, "Vietnamese input: ");
         off5 = buf_put_str(line, off5, ime_label(a));
         draw_button_buf(a, &mut *fb, font, theme, C_SET_BTN5, line);
+        let mut off6 = buf_put_str(line, 0, "Animations: ");
+        off6 = buf_put_str(
+            line,
+            off6,
+            if fg(a, F_ANIM_OFF) == 1 { "Off" } else { "On" },
+        );
+        draw_button_buf(a, &mut *fb, font, theme, C_SET_BTN6, line);
     } else if cat == 2 {
         let line = a + B_LINE;
         let mut off = buf_put_str(line, 0, "Vietnamese input: ");
@@ -325,14 +332,29 @@ fn settings_config_path(a: usize, out: usize) {
     off = buf_put_str(out, off, "/.feros-settings");
 }
 
-// Per-user config: ime=0|1|2, wallpaper=0|1, resolution=idx.
+// Reduced-motion switch: sync the persisted choice into
+// the compositor animation engine and log it for the gate.
+fn anim_apply_setting(a: usize) {
+    let on: usize = if fg(a, F_ANIM_OFF) == 1 { 0 } else { 1 };
+    let _r = disp_anim_set_enabled(on);
+    print_str("desktop: animations ");
+    print_str(if on == 1 { "on" } else { "off" });
+    print_str("\r\n");
+}
+
+// Per-user config: ime=0|1|2, wallpaper=0|1, resolution=idx,
+// animations=0|1 (reduced motion).
 // Loaded at sign-in and applied (IME, wallpaper, scanout).
 fn settings_config_load(a: usize) {
+    // Default on; a previous user's choice must not leak
+    // into this sign-in when the file/key is absent.
+    fs(a, F_ANIM_OFF, 0);
     let path = a + B_LINE + 256;
     settings_config_path(a, path);
     let n = read_file_buf(path, a + B_TEMP, 1024);
     if n <= 0 {
         print_str("desktop: no user settings file\r\n");
+        anim_apply_setting(a);
         return;
     }
     poke(a + B_TEMP, n as usize, 0u8);
@@ -408,6 +430,15 @@ fn settings_config_load(a: usize) {
             if v == 100 || v == 125 || v == 150 {
                 fs(a, F_UI_SCALE, v);
             }
+        } else if line_len > 11
+            && peek(a + B_TEMP, start + 10) == 61u8
+            && peek(a + B_TEMP, start) == 97u8
+        {
+            // animations=0|1
+            let v = peek(a + B_TEMP, start + 11);
+            if v == 48u8 || v == 49u8 {
+                fs(a, F_ANIM_OFF, if v == 48u8 { 1 } else { 0 });
+            }
         } else if line_len > 7
             && peek(a + B_TEMP, start + 6) == 61u8
             && peek(a + B_TEMP, start) == 108u8
@@ -431,6 +462,7 @@ fn settings_config_load(a: usize) {
     if rw != disp_prim_w() || rh != disp_prim_h() {
         let _m = disp_set_mode(rw, rh);
     }
+    anim_apply_setting(a);
     print_str("desktop: user settings loaded ime=");
     print_num(fg(a, F_IME));
     print_str(" res=");
@@ -456,6 +488,9 @@ fn settings_config_save(a: usize) {
     off = put_num(buf, off, fg(a, F_UI_SCALE));
     off = buf_put_str(buf, off, "\nlayout=");
     poke(buf, off, (48usize + fg(a, F_LAYOUT)) as u8);
+    off += 1;
+    off = buf_put_str(buf, off, "\nanimations=");
+    poke(buf, off, if fg(a, F_ANIM_OFF) == 1 { 48u8 } else { 49u8 });
     off += 1;
     poke(buf, off, 10u8);
     off += 1;
@@ -499,6 +534,9 @@ fn settings_button(a: usize, btn: usize) {
         }
     } else if (cat == 0 && btn == 5) || (cat == 2 && btn == 1) {
         fs(a, F_IME, (fg(a, F_IME) + 1) % 3);
+    } else if cat == 0 && btn == 6 {
+        fs(a, F_ANIM_OFF, if fg(a, F_ANIM_OFF) == 1 { 0 } else { 1 });
+        anim_apply_setting(a);
     } else {
         return;
     }

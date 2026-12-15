@@ -705,7 +705,10 @@ fn get_i16(p: usize, off: usize) -> i64 {
 // leaves kernel/shell/httpd running, clients see pipe EOF and
 // exit, and the restarted server re-execs the desktop shell.
 //
-// Client model (v0.1): up to 4 clients, one window each. The
+// Client model (v0.1): up to 4 client slots, one window
+// each; the animation snapshot segment holds one of the 4
+// kernel shm slots, so 3 clients can hold framebuffers at
+// once (shell + 2). The
 // first client is the desktop shell layer (full-screen, always
 // composited bottom); later clients are windows above it.
 // Decorations are client-side (V4.3 §1.3): the server draws only
@@ -823,7 +826,11 @@ fn fill_rect_s(
     }
 }
 
-// Damage union buffer: 4 u64 words x, y, w, h (w=0 = clean).
+// Damage rect list: word 0 = count, then up to 8 rects
+// (x, y, w, h words each). Separate rects keep a window
+// region, the taskbar strip and the cursor rect from
+// unioning into a near-full-screen composite; overlapping
+// rects merge, and a 9th rect unions into rect 0.
 fn dmg_add(dmg: usize, x: usize, y: usize, w: usize, h: usize) {
     if w == 0 || h == 0 {
         return;
@@ -836,25 +843,52 @@ fn dmg_add(dmg: usize, x: usize, y: usize, w: usize, h: usize) {
     if y1 > virt_h() {
         y1 = virt_h();
     }
-    if read_u64(dmg + 16) == 0u64 {
-        write_u64(dmg, x as u64);
-        write_u64(dmg + 8, y as u64);
-        write_u64(dmg + 16, (x1 - x) as u64);
-        write_u64(dmg + 24, (y1 - y) as u64);
+    if x1 <= x || y1 <= y {
         return;
     }
-    let ox = read_u64(dmg) as usize;
-    let oy = read_u64(dmg + 8) as usize;
-    let ox1 = ox + (read_u64(dmg + 16) as usize);
-    let oy1 = oy + (read_u64(dmg + 24) as usize);
+    let count = read_u64(dmg) as usize;
+    let mut i: usize = 0;
+    while i < count {
+        let r = dmg + 8 + i * 32;
+        let ox = read_u64(r) as usize;
+        let oy = read_u64(r + 8) as usize;
+        let ox1 = ox + (read_u64(r + 16) as usize);
+        let oy1 = oy + (read_u64(r + 24) as usize);
+        if x <= ox1 && ox <= x1 && y <= oy1 && oy <= y1 {
+            let nx = if x < ox { x } else { ox };
+            let ny = if y < oy { y } else { oy };
+            let nx1 = if x1 > ox1 { x1 } else { ox1 };
+            let ny1 = if y1 > oy1 { y1 } else { oy1 };
+            write_u64(r, nx as u64);
+            write_u64(r + 8, ny as u64);
+            write_u64(r + 16, (nx1 - nx) as u64);
+            write_u64(r + 24, (ny1 - ny) as u64);
+            return;
+        }
+        i += 1;
+    }
+    if count < 8 {
+        let r = dmg + 8 + count * 32;
+        write_u64(r, x as u64);
+        write_u64(r + 8, y as u64);
+        write_u64(r + 16, (x1 - x) as u64);
+        write_u64(r + 24, (y1 - y) as u64);
+        write_u64(dmg, (count + 1) as u64);
+        return;
+    }
+    // Full: union into rect 0 (rare; correctness over area).
+    let ox = read_u64(dmg + 8) as usize;
+    let oy = read_u64(dmg + 16) as usize;
+    let ox1 = ox + (read_u64(dmg + 24) as usize);
+    let oy1 = oy + (read_u64(dmg + 32) as usize);
     let nx = if x < ox { x } else { ox };
     let ny = if y < oy { y } else { oy };
     let nx1 = if x1 > ox1 { x1 } else { ox1 };
     let ny1 = if y1 > oy1 { y1 } else { oy1 };
-    write_u64(dmg, nx as u64);
-    write_u64(dmg + 8, ny as u64);
-    write_u64(dmg + 16, (nx1 - nx) as u64);
-    write_u64(dmg + 24, (ny1 - ny) as u64);
+    write_u64(dmg + 8, nx as u64);
+    write_u64(dmg + 16, ny as u64);
+    write_u64(dmg + 24, (nx1 - nx) as u64);
+    write_u64(dmg + 32, (ny1 - ny) as u64);
 }
 
 fn fill_rect_clip(
@@ -882,6 +916,477 @@ fn fill_rect_clip(
     if x1 > x0 && y1 > y0 {
         fill_rect(fb, x0, y0, x1 - x0, y1 - y0, c);
     }
+}
+
+
+// ---- Animation engine (docs/DESKTOP-UI.md section 8) ----
+// ONE shared engine in the compositor. Clients declare an
+// effect (opcode 19) over a region of their own surface
+// before drawing the after-state; the engine snapshots the
+// before layer, freezes the region while armed, and on
+// AnimCommit (opcode 20) snapshots the after layer and
+// animates between the two snapshots: rect (position/size)
+// and opacity interpolation with easing, damage-rect only.
+// Frame pacing is timer-driven: at most one frame per
+// 2 ticks (20 ms at the 100 Hz timer, i.e. a ~50 fps cap;
+// no display refresh rate is known from virtio-gpu, so the
+// cap is the 60 fps class bound the tick granularity
+// allows). Input is processed in the main loop between
+// frames; animation never blocks input. Opcode 21 is the
+// reduced-motion switch: while off, declarations are
+// refused and transitions land instantly on the final state.
+// Glass/blur/refraction are out of scope (needs a GPU).
+// State words at scratch+7264 (field index * 8):
+// 0 state (0 idle 1 armed 2 running) 1 client 2 kind
+// 3 easing 4 duration_ms 5 start_tick 6..9 region x y w h
+// (client logical coords) 10 layer 11..14 from-rect
+// 15..18 to-rect 19 opacity_from 20 opacity_to 21 frames
+// 22 snap_from ptr 23 snap_to ptr 24 last_frame_tick
+// 25 armed_tick 26 input events during 27 disabled flag
+// 28 mid_hash 29 start_hash 30 end_hash 31 progress
+// 32 mid progress distance 33 damage-list ptr
+// 34 animation clock ms 35 last clock tick
+const ANIM_MAX_PX: usize = 786432; // 1024x768 snapshot cap
+
+fn anim_get(f: usize) -> usize {
+    read_u64(scratch() + 7264 + f * 8) as usize
+}
+fn anim_set(f: usize, v: usize) {
+    write_u64(scratch() + 7264 + f * 8, v as u64);
+}
+fn anim_get_i(f: usize) -> i64 {
+    read_u64(scratch() + 7264 + f * 8) as i64
+}
+fn anim_set_i(f: usize, v: i64) {
+    write_u64(scratch() + 7264 + f * 8, v as u64);
+}
+
+// Easing curves over permille t (0..1000).
+fn anim_ease(easing: usize, t: usize) -> usize {
+    if easing == 1 {
+        // ease-out quadratic
+        1000usize - (1000usize - t) * (1000usize - t) / 1000usize
+    } else if easing == 2 {
+        // ease-in-out quadratic
+        if t < 500 {
+            2usize * t * t / 1000usize
+        } else {
+            1000usize - 2usize * (1000usize - t) * (1000usize - t) / 1000usize
+        }
+    } else {
+        t
+    }
+}
+
+// Progress from the animation clock, not raw elapsed time:
+// the clock advances by the real frame interval capped at
+// duration/4 per frame (dropped-frame catch-up cap). On a
+// compositor fast enough for the duration this is real
+// time; under QEMU TCG, where one full-window frame costs
+// seconds, the effect stretches over 3 intermediate
+// frames (25/50/75%) plus the final composite instead of being skipped entirely. Real elapsed
+// time and fps are still logged at completion.
+fn anim_progress() -> usize {
+    if anim_get(0) != 2 {
+        return 0;
+    }
+    let dur = anim_get(4);
+    if dur == 0 {
+        return 1000;
+    }
+    let clock = anim_get(34);
+    if clock >= dur {
+        1000
+    } else {
+        clock * 1000 / dur
+    }
+}
+
+// Sampled hash of a snapshot (16x16 grid) for gate evidence
+// that a mid-animation frame differs from start/end.
+fn anim_snap_hash(ptr: usize, w: usize, h: usize) -> usize {
+    if ptr == 0 || w == 0 || h == 0 {
+        return 0;
+    }
+    let mut hash: usize = 5381;
+    let mut gy: usize = 0;
+    while gy < 16 {
+        let y = gy * h / 16;
+        let mut gx: usize = 0;
+        while gx < 16 {
+            let x = gx * w / 16;
+            let px = read_u32(ptr + (y * w + x) * 4) as usize;
+            hash = ((hash * 33) + px) & 4294967295;
+            gx += 1;
+        }
+        gy += 1;
+    }
+    hash
+}
+
+// Copy the declared region out of the client's shared
+// framebuffer (stride = desired width) into a snapshot.
+fn anim_snapshot(clients: usize, i: usize, dest: usize) {
+    let shm = cl_get(clients, i, 2);
+    let stride = cl_get(clients, i, 10);
+    let rx = anim_get(6);
+    let ry = anim_get(7);
+    let rw = anim_get(8);
+    let rh = anim_get(9);
+    if shm == 0 || dest == 0 || stride == 0 {
+        return;
+    }
+    let mut y: usize = 0;
+    while y < rh {
+        let src_row = (ry + y) * stride + rx;
+        let dst_row = y * rw;
+        let mut x: usize = 0;
+        if src_row % 2 == 0 && dst_row % 2 == 0 {
+            while x + 1 < rw {
+                let pair = read_u64(shm + (src_row + x) * 4);
+                write_u64(dest + (dst_row + x) * 4, pair);
+                x += 2;
+            }
+        }
+        while x < rw {
+            let c = read_u32(shm + (src_row + x) * 4);
+            write_u32(dest + (dst_row + x) * 4, c);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+// Damage the current animation region (virtual coords) so a
+// replaced/cancelled animation repaints its final state.
+fn anim_damage_region(clients: usize) {
+    let dmg = anim_get(33);
+    if dmg == 0 || anim_get(0) == 0 {
+        return;
+    }
+    let i = anim_get(1);
+    let sc = cl_scale(clients, i);
+    dmg_add(
+        dmg,
+        cl_get(clients, i, 4) + anim_get(6) * sc / 100,
+        cl_get(clients, i, 5) + anim_get(7) * sc / 100,
+        anim_get(8) * sc / 100 + 2,
+        anim_get(9) * sc / 100 + 2,
+    );
+}
+
+fn anim_cancel(clients: usize) {
+    if anim_get(0) != 0 {
+        anim_damage_region(clients);
+        anim_set(0, 0);
+    }
+}
+
+// Opcode 19: declare an effect. Snapshots the before layer
+// from the client's surface as it is right now.
+fn anim_declare(clients: usize, i: usize, msg: usize, plen: usize) -> bool {
+    if plen < 36 {
+        return false;
+    }
+    let kind = get_u16(msg, 1);
+    if anim_get(27) != 0 {
+        print_str("anim: rejected disabled kind=");
+        print_num(kind);
+        print_str("\r\n");
+        return true;
+    }
+    // A hover fade never preempts a window/launcher/screen
+    // effect; the hover state itself still lands instantly.
+    if kind == 7 && anim_get(0) != 0 && anim_get(2) != 7 {
+        return true;
+    }
+    let rx = get_u16(msg, 9);
+    let ry = get_u16(msg, 11);
+    let rw = get_u16(msg, 13);
+    let rh = get_u16(msg, 15);
+    if rw == 0 || rh == 0 || rw * rh > ANIM_MAX_PX
+        || rx + rw > cl_get(clients, i, 10)
+        || ry + rh > cl_get(clients, i, 11)
+        || anim_get(22) == 0
+    {
+        print_str("anim: rejected region kind=");
+        print_num(kind);
+        print_str("\r\n");
+        return true;
+    }
+    // Replacing a live animation: repaint its region final.
+    anim_damage_region(clients);
+    anim_set(1, i);
+    anim_set(2, kind);
+    anim_set(3, get_u16(msg, 3));
+    let mut dur = get_u16(msg, 5);
+    if dur < 50 {
+        dur = 50;
+    }
+    if dur > 1000 {
+        dur = 1000;
+    }
+    anim_set(4, dur);
+    anim_set(10, get_u16(msg, 7));
+    anim_set(6, rx);
+    anim_set(7, ry);
+    anim_set(8, rw);
+    anim_set(9, rh);
+    anim_set_i(11, get_i16(msg, 17));
+    anim_set_i(12, get_i16(msg, 19));
+    anim_set(13, get_u16(msg, 21));
+    anim_set(14, get_u16(msg, 23));
+    anim_set_i(15, get_i16(msg, 25));
+    anim_set_i(16, get_i16(msg, 27));
+    anim_set(17, get_u16(msg, 29));
+    anim_set(18, get_u16(msg, 31));
+    anim_set(19, get_u16(msg, 33));
+    anim_set(20, get_u16(msg, 35));
+    anim_set(21, 0);
+    anim_set(24, 0);
+    anim_set(26, 0);
+    anim_set(28, 0);
+    anim_set(31, 0);
+    anim_set(32, 1000);
+    anim_snapshot(clients, i, anim_get(22));
+    anim_set(29, anim_snap_hash(anim_get(22), rw, rh));
+    anim_set(30, 0);
+    anim_set(25, ticks());
+    anim_set(0, 1);
+    true
+}
+
+// Opcode 20: the after-state is drawn; snapshot it and run.
+fn anim_commit(clients: usize, i: usize) {
+    if anim_get(0) != 1 || anim_get(1) != i {
+        return;
+    }
+    anim_snapshot(clients, i, anim_get(23));
+    anim_set(30, anim_snap_hash(anim_get(23), anim_get(8), anim_get(9)));
+    anim_set(5, ticks());
+    anim_set(34, 0);
+    anim_set(35, ticks());
+    anim_set(0, 2);
+    print_str("anim: start kind=");
+    print_num(anim_get(2));
+    print_str(" dur=");
+    print_num(anim_get(4));
+    print_str(" region=");
+    print_num(anim_get(8));
+    print_str("x");
+    print_num(anim_get(9));
+    print_str(" ease=");
+    print_num(anim_get(3));
+    print_str("\r\n");
+}
+
+// Blend fg over bg with alpha a256 (0..256), packed RB/G.
+fn anim_blend(fg: u32, bg: u32, a256: usize) -> u32 {
+    let f = fg as usize;
+    let b = bg as usize;
+    let rb = (((f & 16711935) * a256) + ((b & 16711935) * (256usize - a256))) >> 8;
+    let g = (((f & 65280) * a256) + ((b & 65280) * (256usize - a256))) >> 8;
+    ((rb & 16711935) | (g & 65280)) as u32
+}
+
+// Overlay the animation onto one display's framebuffer,
+// clipped to the composite clip rect (virtual coords).
+// Armed: the frozen before layer. Running: base layer plus
+// the animated layer at its interpolated rect/opacity.
+fn anim_overlay(
+    fb: usize,
+    disp: usize,
+    clients: usize,
+    cx0: usize,
+    cy0: usize,
+    cx1: usize,
+    cy1: usize,
+) {
+    let state = anim_get(0);
+    if state == 0 {
+        return;
+    }
+    let i = anim_get(1);
+    if cl_get(clients, i, 0) == 0 {
+        return;
+    }
+    let sc = cl_scale(clients, i) as i64;
+    let wx = cl_get(clients, i, 4) as i64;
+    let wy = cl_get(clients, i, 5) as i64;
+    let rw = anim_get(8);
+    let rh = anim_get(9);
+    // Region in virtual coords.
+    let rdx = wx + (anim_get(6) as i64) * sc / 100;
+    let rdy = wy + (anim_get(7) as i64) * sc / 100;
+    let rdw = ((rw as i64) * sc / 100) as usize;
+    let rdh = ((rh as i64) * sc / 100) as usize;
+    if rdw == 0 || rdh == 0 {
+        return;
+    }
+    let ox = disp_ox(disp) as i64;
+    let dw = disp_w_of(disp);
+    let dh = disp_h_of(disp);
+    // Intersect region with clip and this display.
+    let mut ix0 = rdx;
+    if ix0 < cx0 as i64 {
+        ix0 = cx0 as i64;
+    }
+    if ix0 < ox {
+        ix0 = ox;
+    }
+    let mut iy0 = rdy;
+    if iy0 < cy0 as i64 {
+        iy0 = cy0 as i64;
+    }
+    if iy0 < 0 {
+        iy0 = 0;
+    }
+    let mut ix1 = rdx + rdw as i64;
+    if ix1 > cx1 as i64 {
+        ix1 = cx1 as i64;
+    }
+    if ix1 > ox + dw as i64 {
+        ix1 = ox + dw as i64;
+    }
+    let mut iy1 = rdy + rdh as i64;
+    if iy1 > cy1 as i64 {
+        iy1 = cy1 as i64;
+    }
+    if iy1 > dh as i64 {
+        iy1 = dh as i64;
+    }
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return;
+    }
+    let layer = anim_get(10);
+    let base = if state == 1 || layer == 0 {
+        anim_get(22)
+    } else {
+        anim_get(23)
+    };
+    if base == 0 {
+        return;
+    }
+    // Base layer over the whole region (nearest sampling,
+    // fixed-point x step; no per-pixel division).
+    let xstep = rw * 65536 / rdw;
+    let mut dy = iy0;
+    while dy < iy1 {
+        let sy = ((dy - rdy) as usize) * rh / rdh;
+        let mut acc = ((ix0 - rdx) as usize) * xstep;
+        let mut dx = ix0;
+        while dx < ix1 {
+            let sx = acc >> 16;
+            let c = read_u32(base + (sy * rw + sx) * 4);
+            write_u32(fb + ((dy as usize) * dw + (dx - ox) as usize) * 4, c);
+            acc += xstep;
+            dx += 1;
+        }
+        dy += 1;
+    }
+    if state == 1 {
+        return;
+    }
+    // Interpolated animated rect + opacity.
+    let p = anim_ease(anim_get(3), anim_progress()) as i64;
+    anim_set(31, p as usize);
+    let lx = anim_get_i(11) + (anim_get_i(15) - anim_get_i(11)) * p / 1000;
+    let ly = anim_get_i(12) + (anim_get_i(16) - anim_get_i(12)) * p / 1000;
+    let lw = (anim_get(13) as i64)
+        + ((anim_get(17) as i64) - (anim_get(13) as i64)) * p / 1000;
+    let lh = (anim_get(14) as i64)
+        + ((anim_get(18) as i64) - (anim_get(14) as i64)) * p / 1000;
+    let op = (anim_get(19) as i64)
+        + ((anim_get(20) as i64) - (anim_get(19) as i64)) * p / 1000;
+    if lw <= 0 || lh <= 0 || op <= 0 {
+        return;
+    }
+    let anim_snap = if layer == 0 { anim_get(23) } else { anim_get(22) };
+    if anim_snap == 0 {
+        return;
+    }
+    let adx = wx + lx * sc / 100;
+    let ady = wy + ly * sc / 100;
+    let adw = (lw * sc / 100) as usize;
+    let adh = (lh * sc / 100) as usize;
+    if adw == 0 || adh == 0 {
+        return;
+    }
+    let mut ax0 = adx;
+    if ax0 < ix0 {
+        ax0 = ix0;
+    }
+    let mut ay0 = ady;
+    if ay0 < iy0 {
+        ay0 = iy0;
+    }
+    let mut ax1 = adx + adw as i64;
+    if ax1 > ix1 {
+        ax1 = ix1;
+    }
+    let mut ay1 = ady + adh as i64;
+    if ay1 > iy1 {
+        ay1 = iy1;
+    }
+    if ax1 <= ax0 || ay1 <= ay0 {
+        return;
+    }
+    let astep = rw * 65536 / adw;
+    let a256 = if op >= 255 { 256usize } else { (op as usize) * 256 / 255 };
+    let mut yy = ay0;
+    while yy < ay1 {
+        let sy = ((yy - ady) as usize) * rh / adh;
+        let mut acc = ((ax0 - adx) as usize) * astep;
+        let mut xx = ax0;
+        while xx < ax1 {
+            let sx = acc >> 16;
+            let fg = read_u32(anim_snap + (sy * rw + sx) * 4);
+            let at = fb + ((yy as usize) * dw + (xx - ox) as usize) * 4;
+            if a256 >= 256 {
+                write_u32(at, fg);
+            } else {
+                let bg = read_u32(at);
+                write_u32(at, anim_blend(fg, bg, a256));
+            }
+            acc += astep;
+            xx += 1;
+        }
+        yy += 1;
+    }
+}
+
+// Sampled hash of the primary framebuffer over the region,
+// recorded for the frame nearest the midpoint.
+fn anim_fb_hash(fb: usize, clients: usize) -> usize {
+    let i = anim_get(1);
+    let sc = cl_scale(clients, i);
+    let rdx = cl_get(clients, i, 4) + anim_get(6) * sc / 100;
+    let rdy = cl_get(clients, i, 5) + anim_get(7) * sc / 100;
+    let rdw = anim_get(8) * sc / 100;
+    let rdh = anim_get(9) * sc / 100;
+    if rdw == 0 || rdh == 0 || rdx >= scr_w() || rdy >= scr_h() {
+        return 0;
+    }
+    let mut hash: usize = 5381;
+    let mut gy: usize = 0;
+    while gy < 16 {
+        let mut y = rdy + gy * rdh / 16;
+        if y >= scr_h() {
+            y = scr_h() - 1;
+        }
+        let mut gx: usize = 0;
+        while gx < 16 {
+            let mut x = rdx + gx * rdw / 16;
+            if x >= scr_w() {
+                x = scr_w() - 1;
+            }
+            let px = read_u32(fb + (y * scr_w() + x) * 4) as usize;
+            hash = ((hash * 33) + px) & 4294967295;
+            gx += 1;
+        }
+        gy += 1;
+    }
+    hash
 }
 
 // Composite the damage region (virtual coords) onto each
@@ -955,9 +1460,30 @@ fn composite_disp(
     let ly = iy0;
     let lw = ix1 - ix0;
     let lh = iy1 - iy0;
-    fill_rect_s(fb, disp, lx, ly, lw, lh, rgb(14, 26, 43));
+    // Animation fast path: when the clip lies wholly inside
+    // the effect region, the overlay (base + animated layer)
+    // covers every pixel, so compositing the background and
+    // client surfaces underneath is pure waste -- under TCG
+    // it cost more than the effect duration. Other clients
+    // inside the region are covered by the overlay during
+    // the effect and repaint on completion.
+    let mut anim_covers = false;
+    if anim_get(0) != 0 {
+        let ai = anim_get(1);
+        let asc = cl_scale(clients, ai);
+        let arx = cl_get(clients, ai, 4) + anim_get(6) * asc / 100;
+        let ary = cl_get(clients, ai, 5) + anim_get(7) * asc / 100;
+        let arw = anim_get(8) * asc / 100;
+        let arh = anim_get(9) * asc / 100;
+        if ix0 >= arx && iy0 >= ary && ix1 <= arx + arw && iy1 <= ary + arh {
+            anim_covers = true;
+        }
+    }
+    if !anim_covers {
+        fill_rect_s(fb, disp, lx, ly, lw, lh, rgb(14, 26, 43));
+    }
     let mut i: usize = 0;
-    while i < MAX_CLIENTS {
+    while i < MAX_CLIENTS && !anim_covers {
         if cl_get(clients, i, 0) != 0 && cl_get(clients, i, 8) == 1 {
             let wx = cl_get(clients, i, 4);
             let wy = cl_get(clients, i, 5);
@@ -1037,6 +1563,9 @@ fn composite_disp(
         }
         i += 1;
     }
+    // Animation overlay (armed freeze / running effect),
+    // under the cursor, inside the same damage flush.
+    anim_overlay(fb, disp, clients, ix0, iy0, ix1, iy1);
     // Software cursor (virtual coords, drawn on its display).
     if mx >= ox && mx < ox + dw {
         draw_cursor(fb, disp, mx - ox, my, lx, ly, lw, lh);
@@ -1137,6 +1666,9 @@ fn draw_cursor(
 fn close_client(clients: usize, i: usize) {
     if cl_get(clients, i, 0) == 0 {
         return;
+    }
+    if anim_get(0) != 0 && anim_get(1) == i {
+        anim_set(0, 0);
     }
     print_str("display-server: client ");
     print_num(i);
@@ -1312,6 +1844,7 @@ fn handle_msg(clients: usize, i: usize, msg: usize, plen: usize) -> bool {
         return true;
     }
     if op == 12 {
+        anim_cancel(clients);
         // SetMode: u16 w, u16 h [, u16 disp]. Shell only; the
         // kernel rejects modes above the display's native.
         if i != 0 || plen < 4 {
@@ -1342,6 +1875,7 @@ fn handle_msg(clients: usize, i: usize, msg: usize, plen: usize) -> bool {
         return true;
     }
     if op == 17 {
+        anim_cancel(clients);
         // SetScale: u16 percent (100/125/150), shell only.
         if i != 0 || plen < 2 {
             return false;
@@ -1357,6 +1891,7 @@ fn handle_msg(clients: usize, i: usize, msg: usize, plen: usize) -> bool {
         return true;
     }
     if op == 18 {
+        anim_cancel(clients);
         // SetLayout: u16 0=secondary right, 1=secondary left.
         if i != 0 || plen < 2 {
             return false;
@@ -1380,6 +1915,30 @@ fn handle_msg(clients: usize, i: usize, msg: usize, plen: usize) -> bool {
             cl_set(clients, i, 4, if x < 0 { 0 } else { x as usize });
             cl_set(clients, i, 5, if y < 0 { 0 } else { y as usize });
         }
+        return true;
+    }
+    if op == 19 {
+        // AnimDeclare: see anim_declare / display-client.
+        return anim_declare(clients, i, msg, plen);
+    }
+    if op == 20 {
+        // AnimCommit: after-state drawn, run the effect.
+        anim_commit(clients, i);
+        return true;
+    }
+    if op == 21 {
+        // AnimSetEnabled: reduced-motion switch (shell only).
+        if i != 0 || plen < 2 {
+            return false;
+        }
+        let on = get_u16(msg, 1);
+        anim_set(27, if on == 0 { 1 } else { 0 });
+        if on == 0 {
+            anim_cancel(clients);
+        }
+        print_str("anim: enabled=");
+        print_num(on);
+        print_str("\r\n");
         return true;
     }
     print_str("display-server: bad opcode ");
@@ -1503,7 +2062,32 @@ fn main() {
     let rxbufs = bufs + 640;
     let rp = bufs + 640 + 4096;
     let msg = rp + 2048;
-    let dmg = bufs + 7808; // damage union rect (4 words)
+    let dmg = bufs + 7808; // damage rect list (count + 8 rects)
+    // Animation snapshot layers (before/after), each up to
+    // ANIM_MAX_PX u32 pixels, in one SYS_SHM segment (6 MiB
+    // exact; a heap Vec this size churns ~2x its size in
+    // growth copies and OOM-panicked the 1 MiB default heap,
+    // and a 16 MiB heap request still panicked). This costs
+    // one of the kernel's 4 shm slots, so at most 3 clients
+    // (shell + 2) can hold framebuffers while the engine
+    // buffers exist. If creation fails, declarations are
+    // refused and transitions are instant.
+    let anim_shm = sys_call(SYS_SHM, 0, ANIM_MAX_PX * 8, 0);
+    let mut anim_base: usize = 0;
+    if anim_shm >= 0 {
+        let va = sys_call(SYS_SHM, 1, anim_shm as usize, 0);
+        if va > 0 {
+            anim_base = va as usize;
+        }
+    }
+    if anim_base == 0 {
+        print_str("anim: snapshot shm failed, effects disabled\r\n");
+    }
+    anim_set(22, anim_base);
+    anim_set(23, if anim_base == 0 { 0 } else { anim_base + ANIM_MAX_PX * 4 });
+    anim_set(33, dmg);
+    anim_set(0, 0);
+    anim_set(27, 0);
 
     // Claim framebuffer + input.
     let mut info: [u64; 16] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
@@ -1721,6 +2305,9 @@ fn main() {
                 let x = read_u64(rp + e * 32 + 8) as usize;
                 let y = read_u64(rp + e * 32 + 16) as usize;
                 let btn = read_u64(rp + e * 32 + 24) as usize;
+                if anim_get(0) == 2 {
+                    anim_set(26, anim_get(26) + 1);
+                }
                 if kind == 1 || kind == 2 || kind == 3 {
                     dmg_add(dmg, mx, my, 12, 18);
                 }
@@ -1820,20 +2407,96 @@ fn main() {
             }
         }
 
-        if read_u64(dmg + 16) != 0u64 {
-            composite(
-                fb as usize,
-                clients,
-                focused,
-                mx,
-                my,
-                read_u64(dmg) as usize,
-                read_u64(dmg + 8) as usize,
-                read_u64(dmg + 16) as usize,
-                read_u64(dmg + 24) as usize,
-            );
-            write_u64(dmg + 16, 0u64);
-            write_u64(dmg + 24, 0u64);
+        // Animation frame pacing: input above is processed
+        // between frames, so an effect never blocks input.
+        // One frame per 2 ticks (20 ms) caps the rate in the
+        // 60 fps class; completion composites the region
+        // with no overlay, landing exactly on the final state.
+        let mut anim_finished = false;
+        if anim_get(0) == 1 && ticks() - anim_get(25) > 1000 {
+            // Armed but never committed (client died/bug):
+            // unfreeze the region rather than wedge it.
+            print_str("anim: armed timeout kind=");
+            print_num(anim_get(2));
+            print_str("\r\n");
+            anim_cancel(clients);
+        }
+        if anim_get(0) == 2
+            && (anim_get(24) == 0 || ticks() - anim_get(24) >= 2)
+        {
+            // Advance the animation clock (capped per frame,
+            // see anim_progress), then either finish exactly
+            // on the final state or queue the next frame.
+            let now = ticks();
+            let dt_ms = (now - anim_get(35)) * 10;
+            let cap = anim_get(4) / 4;
+            let advance = if dt_ms < cap { dt_ms } else { cap };
+            anim_set(34, anim_get(34) + advance);
+            anim_set(35, now);
+            if anim_get(21) > 0 && anim_get(34) >= anim_get(4) {
+                anim_damage_region(clients);
+                anim_set(0, 0);
+                anim_finished = true;
+            } else {
+                anim_damage_region(clients);
+                anim_set(24, now);
+                anim_set(21, anim_get(21) + 1);
+            }
+        }
+        if read_u64(dmg) != 0u64 {
+            let dmg_count = read_u64(dmg) as usize;
+            let mut di: usize = 0;
+            while di < dmg_count {
+                let dr = dmg + 8 + di * 32;
+                composite(
+                    fb as usize,
+                    clients,
+                    focused,
+                    mx,
+                    my,
+                    read_u64(dr) as usize,
+                    read_u64(dr + 8) as usize,
+                    read_u64(dr + 16) as usize,
+                    read_u64(dr + 24) as usize,
+                );
+                di += 1;
+            }
+            write_u64(dmg, 0u64);
+            if anim_get(0) == 2 {
+                // Record the frame nearest the midpoint.
+                let prog = anim_get(31);
+                let dist = if prog > 500 { prog - 500usize } else { 500usize - prog };
+                if prog > 0 && prog < 1000 && dist < anim_get(32) {
+                    anim_set(32, dist);
+                    anim_set(28, anim_fb_hash(fb as usize, clients));
+                }
+            }
+            if anim_finished {
+                let elapsed_ms = (ticks() - anim_get(5)) * 10;
+                let frames = anim_get(21);
+                let fps_x10 = if elapsed_ms > 0 {
+                    frames * 10000 / elapsed_ms
+                } else {
+                    0
+                };
+                print_str("anim: done kind=");
+                print_num(anim_get(2));
+                print_str(" frames=");
+                print_num(frames);
+                print_str(" elapsed_ms=");
+                print_num(elapsed_ms);
+                print_str(" fps_x10=");
+                print_num(fps_x10);
+                print_str(" input=");
+                print_num(anim_get(26));
+                print_str(" start_hash=");
+                print_num(anim_get(29));
+                print_str(" mid_hash=");
+                print_num(anim_get(28));
+                print_str(" end_hash=");
+                print_num(anim_get(30));
+                print_str("\r\n");
+            }
         }
         sleep_ms(10);
     }

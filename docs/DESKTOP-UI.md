@@ -1,7 +1,9 @@
 # FerOS Desktop UI — design and implementation notes
 
 Status: implemented 2026-12-12 on the Phase E stack; Group 1
-(Desktop & input) implemented 2026-12-13 (section 6d). This is the
+(Desktop & input) implemented 2026-12-13 (section 6d);
+animation engine implemented 2026-12-15 (section 8, approved
+by Dat 2026-12-15). This is the
 English design record for the desktop UI approved by Dat on
 2026-12-12 (source design package: `feros-ui-design/spec.md`,
 mockup and Stitch screenshots, kept outside the repo). Where the
@@ -13,8 +15,10 @@ choice that was built and verified in QEMU.
 - 1024x768 layout anchored centred on the primary display,
   inside a 2048x800 shell canvas spanning the virtual desktop
   (multi-monitor, section 6d); integer coordinates.
-  Rectangles, solid colours, 1 px borders. No transparency,
-  shadows or animation. One deliberate exception (Dat supplied
+  Rectangles, solid colours, 1 px borders. No shadows;
+  transparency and motion exist only as the compositor
+  animation engine's crossfades (section 8). One deliberate
+  exception (Dat supplied
   the asset pack v2 and chose it): the desktop wallpaper is a
   gradient image (navy waves, burnt-orange accent); all chrome
   stays flat spec colours.
@@ -183,7 +187,8 @@ edition, uptime, wall time, user/uid/gid/home, network
 config. Group 1 editable Display values: resolution (kernel
 allowed-mode list, never above native), UI scale
 100/125/150%, layout (secondary right/left), wallpaper,
-Vietnamese input; persisted per user to ~/.feros-settings
+Vietnamese input, animations on/off (reduced motion,
+section 8); persisted per user to ~/.feros-settings
 (0600) and applied at sign-in (a saved mode is re-validated
 against the current display). System-wide values stay
 read-only. `Settings unavailable` instead of invented
@@ -203,7 +208,9 @@ see section 7):
 
 - Hover: the display server now forwards mouse-move events
   (kind 3) to the client under the cursor; hovered controls get
-  a `#8FA3B8` border, menu/list rows highlight.
+  a `#8FA3B8` border, menu/list rows highlight. The colour
+  change crossfades through the animation engine (section 8)
+  unless animations are off.
 - Disabled: `#1A2839` background, `#8FA3B8` text; disabled
   controls ignore clicks, Enter and Tab focus. Used by the
   sign-in button while authenticating.
@@ -337,8 +344,129 @@ FEROS.md §17.1); the layout itself is unchanged.
 - Displays: max two scanouts, 1280x800 backing cap each,
   CPU compositing, QEMU virtio-gpu/tablet only; shell
   canvas 2048x800; taskbar primary-only; real-hardware
-  frame rate unmeasured.
+  frame rate unmeasured. Animation limits are in section 8.
 - Settings persist per user only; system-wide values are
   read-only (no privileged helper).
 - No TrueType rasterizer (explicitly out of scope): the
   pre-rendered Inter atlas remains.
+
+## 8. Animation engine (2026-12-15)
+
+One shared animation engine lives in the display
+server/compositor (`gui/display-server`); the shell declares
+effects, it does not animate anything itself. App windows,
+the launcher and hover states are regions of the shell's
+single full-screen surface, so an effect is a declaration
+over a region of the declaring client's surface:
+
+- Protocol: opcode 19 AnimDeclare (kind, easing, duration,
+  layer, region rect, animated-rect from/to, opacity
+  from/to), opcode 20 AnimCommit, opcode 21 AnimSetEnabled
+  (reduced-motion switch, shell only). Client helpers are
+  `disp_anim_declare/commit/set_enabled` in
+  `gui/ui/display-client.fer`.
+- The shell declares BEFORE drawing the after-state. The
+  engine snapshots the before layer from the client's
+  shared framebuffer and freezes that region while armed
+  (damage composites overlay the frozen layer, so the
+  after-state never flashes early). On commit it snapshots
+  the after layer and animates between the two snapshots:
+  position/size (rect) and opacity interpolation. Layer 0
+  animates the after layer over the before layer (open,
+  restore, launcher, hover, screen); layer 1 animates the
+  before layer over the after layer (close, minimize).
+  Completion composites the region with no overlay, landing
+  exactly on the final state. A declaration that replaces a
+  live effect, a mode/scale/layout change, a client
+  disconnect, or an armed effect never committed within 10 s
+  (guest ticks; a slow shell draw under TCG must not
+  trip it)
+  cancels to the final state instead of wedging the region.
+- Frame loop: timer-driven in the compositor main loop, at
+  most one frame per 2 ticks (20 ms at the 100 Hz timer).
+  No display refresh rate is known from virtio-gpu, so this
+  is the 60 fps-class cap the tick granularity allows
+  (~50 fps ceiling), not a vsync claim. Input events and
+  client messages are processed between frames; an effect
+  never blocks input, and the engine counts input events
+  handled while an effect runs (logged at completion).
+  Rendering is damage-rect only: the compositor keeps a
+  list of up to 8 damage rects (a window region, the
+  taskbar strip and the cursor rect no longer union into a
+  near-full-screen composite), and when a clip lies wholly
+  inside the effect region the background/client copy under
+  the overlay is skipped entirely. Sampling is
+  nearest-neighbour with fixed-point steps and packed RB/G
+  alpha blending, all on the CPU.
+- Animation clock: progress advances by the real frame
+  interval capped at duration/4 per frame (dropped-frame
+  catch-up cap). On a compositor fast enough for the
+  150-250 ms duration this is real time; under QEMU TCG,
+  where one full-window frame costs far more than the
+  duration, the effect stretches over 3
+  intermediate frames (progress 25/50/75%) plus the final
+  composite instead of being skipped in one jump
+  to the final state. Real elapsed time and measured fps
+  are logged at completion either way, so the stretch is
+  visible in the numbers, not hidden.
+- Easing curves: linear, ease-out quadratic, ease-in-out
+  quadratic (permille fixed point).
+- Effects are declarations with 150-250 ms durations:
+  window open scale/fade-in from centre (200 ms, ease-out),
+  window close scale/fade-out (180 ms), minimize shrink
+  into the taskbar button / restore grow from it (220 ms,
+  ease-in-out/ease-out), launcher slide/fade up from the
+  taskbar and back (180/150 ms), hover colour crossfade of
+  the old/new control rects (150 ms; a hover fade never
+  preempts a window/launcher/screen effect), and screen
+  transition slide/fade (250 ms, ease-in-out) between
+  setup/sign-in/desktop and between setup steps. FerOS has
+  no workspaces, so screens are the transition surface;
+  there is no workspace-switch effect to declare.
+- Settings toggle: Display category "Animations: On/Off",
+  persisted per user as `animations=0|1` in
+  ~/.feros-settings and synced into the engine at sign-in
+  and on toggle. Off means the shell declares nothing and
+  the engine refuses declarations: every transition lands
+  instantly on its final state. Before sign-in (setup and
+  the sign-in screen itself) no per-user choice is known
+  yet, so effects default on there; the choice applies
+  from sign-in, including the sign-in-to-desktop slide.
+- Snapshot cap: regions up to 1024x768 pixels (two layers
+  in one 6 MiB SYS_SHM segment). A window resized larger
+  than that, or a region outside the client surface, is
+  refused and the transition is instant. The segment costs
+  one of the kernel's 4 shm slots, so at most 3 clients
+  (shell + 2 others) can hold framebuffers while the
+  engine buffers exist; a 4th client's Hello fails. (A heap
+  Vec for the layers was tried first: growth copies churn
+  ~2x the size and OOM-panicked even a 16 MiB heap
+  request, so the exact-size shm segment is deliberate.)
+  The 6 MiB of physical pages is new Desktop RAM use; the
+  minimum-RAM figure in BACKLOG.md predates this and was
+  not re-measured.
+- Glass/blur/refraction are explicitly out of scope: they
+  need GPU acceleration FerOS does not have (CPU
+  compositing only). No backdrop blur, no shadows.
+- Honest CPU-compositing limits: every effect logs
+  `anim: done kind=.. frames=.. elapsed_ms=.. fps_x10=..
+  input=.. start_hash=.. mid_hash=.. end_hash=..` with
+  guest-tick elapsed time, so fps is measured, never
+  claimed. Under QEMU TCG a full-window frame composite
+  costs far more than the 150-250 ms duration, so effects
+  typically render very few frames and stretch past their
+  nominal duration in wall-clock time; the gate
+  (tests/qemu/animation.sh, 39/39 on 2026-12-15) prints the
+  measured table. That run (QEMU TCG, guest ticks):
+  screen slide 4 frames / 9.4 s = 0.4 fps, window open
+  3 / 8.5 s = 0.3 fps (99 input events handled meanwhile),
+  minimize 3 / 3.6 s = 0.8 fps, restore 3 / 4.4 s =
+  0.6 fps, close 3 / 4.8 s = 0.6 fps, launcher 3 / 0.58 s
+  = 5.1 fps, hover 5 / 0.46 s = 10.8 fps. So on TCG the
+  large-region effects are a slow crossfade, not motion;
+  only small regions approach usable rates. This is a
+  TCG/CPU-compositing cost, not a pacing limit (the cap
+  is ~50 fps), but no higher rate is claimed anywhere:
+  real-hardware frame rate is unmeasured. Mid-animation
+  screendumps: build/screenshots/anim-window-open-mid.png
+  and anim-launcher-mid.png.

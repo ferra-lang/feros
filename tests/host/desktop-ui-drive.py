@@ -10,7 +10,7 @@ in /home, error modal), Terminal
 (real /bin/sh over stdio pipe), Settings (real values).
 Screendump pixel probes + serial log lines.
 Dumps land in build/desktop-ui/."""
-import importlib.util, os, sys, time
+import importlib.util, os, re, sys, time
 
 spec = importlib.util.spec_from_file_location(
     "phasee_drive",
@@ -31,8 +31,29 @@ SECONDARY = (143, 163, 184)
 WHITE = (255, 255, 255)
 LIST_BG = (22, 38, 58)
 
+SCREEN_W, SCREEN_H = 1024, 768
+
+
+def mouse(g, x, y):
+    ox = max(0, (SCREEN_W - 1024) // 2)
+    oy = max(0, (SCREEN_H - 768) // 2)
+    g.qmp_cmd({"execute": "input-send-event", "arguments": {
+        "events": [
+            {"type": "abs", "data": {"axis": "x",
+             "value": (x + ox) * 32768 // SCREEN_W}},
+            {"type": "abs", "data": {"axis": "y",
+             "value": (y + oy) * 32768 // SCREEN_H}},
+        ]}})
+
+
+def px(ppm, x, y):
+    ox = max(0, (SCREEN_W - 1024) // 2)
+    oy = max(0, (SCREEN_H - 768) // 2)
+    return pixel(ppm, x + ox, y + oy)
+
+
 def click(g, x, y):
-    g.mouse_abs(x, y)
+    mouse(g, x, y)
     time.sleep(0.4)
     g.mouse_button_qmp(True)
     time.sleep(0.4)
@@ -55,7 +76,7 @@ def region_count(ppm, x0, y0, x1, y1, colour):
     n = 0
     for y in range(y0, y1):
         for x in range(x0, x1):
-            if pixel(ppm, x, y) == colour:
+            if px(ppm, x, y) == colour:
                 n += 1
     return n
 
@@ -67,11 +88,11 @@ def region_bright(ppm, x0, y0, x1, y1):
     n = 0
     for y in range(y0, y1):
         for x in range(x0, x1):
-            if sum(pixel(ppm, x, y)) > 400:
+            if sum(px(ppm, x, y)) > 400:
                 n += 1
     return n
 
-def wait_ppm(g, name, pred, timeout=40):
+def wait_ppm(g, name, pred, timeout=300):
     """Poll screendumps until pred(ppm) or timeout; returns ppm.
     Region presents under TCG take seconds; fixed sleeps flake."""
     ppm = None
@@ -82,6 +103,19 @@ def wait_ppm(g, name, pred, timeout=40):
             return ppm
         time.sleep(1)
     return ppm
+
+def wait_re(g, pattern, timeout=120):
+    # Serial lines can interleave character-wise (shell +
+    # display server print concurrently, e.g. the animation
+    # engine's "anim: start" inside a desktop log line).
+    end = time.time() + timeout
+    while time.time() < end:
+        if re.search(pattern, g.buf):
+            return True
+        if not g.pump(1):
+            break
+    return re.search(pattern, g.buf) is not None
+
 
 def region_diff(p1, p2, x0, y0, x1, y1):
     n = 0
@@ -96,18 +130,26 @@ def main():
         "build/desktop/feros-desktop.elf"
     disk = sys.argv[2] if len(sys.argv) > 2 else \
         "build/desktop/feros-desktop.img"
+    global SCREEN_W, SCREEN_H
     r = Results()
     g = Guest(kernel, disk, "ui")
     try:
         r.note(g.wait_for("edition: desktop", 30), "boot edition desktop")
+        r.note(g.wait_for("display-server: scanout", 300),
+               "display server scanout log")
+        ppm0 = g.screendump("ui-boot-mode")
+        SCREEN_W, SCREEN_H = ppm0[0], ppm0[1]
         r.note(g.wait_for("desktop: assets wallpaper=1 icons=4095", 180),
                "wallpaper+icons loaded")
         # Fresh image: first-time setup wizard before sign-in.
         r.note(g.wait_for("desktop: setup screen up", 180),
                "setup screen up on fresh image")
-        ppm = g.screendump("ui-00-setup")
-        r.note(pixel(ppm, 740, 120) == WINDOW, "setup panel colour",
-               str(pixel(ppm, 740, 120)))
+        # Wait out the screen-transition slide (animation
+        # engine) before probing the panel colour.
+        ppm = wait_ppm(g, "ui-00-setup",
+                       lambda p: px(p, 740, 120) == WINDOW)
+        r.note(px(ppm, 740, 120) == WINDOW, "setup panel colour",
+               str(px(ppm, 740, 120)))
         # Step 1: root password + confirm (Enter = Next).
         type_text(g, "rootpass1")
         key(g, "tab")
@@ -138,40 +180,44 @@ def main():
         for _ in range(16):
             g.monitor("sendkey backspace")
             time.sleep(0.05)
-        time.sleep(1)
-        ppm = g.screendump("ui-01-signin")
-        r.note(pixel(ppm, 60, 60) == WALL_60, "sign-in wallpaper",
-               str(pixel(ppm, 60, 60)))
-        r.note(pixel(ppm, 330, 214) == WINDOW, "sign-in panel colour",
-               str(pixel(ppm, 330, 214)))
-        r.note(pixel(ppm, 360, 344) == NAVY, "username input colour",
-               str(pixel(ppm, 360, 344)))
-        r.note(pixel(ppm, 360, 466) == TITLE, "sign-in button colour",
-               str(pixel(ppm, 360, 466)))
-        r.note(pixel(ppm, 512, 750) != TASKBAR,
-               "no taskbar before sign-in", str(pixel(ppm, 512, 750)))
+        # Predicate must only hold on the settled final frame,
+        # not mid screen-slide (animation engine).
+        ppm = wait_ppm(g, "ui-01-signin",
+                       lambda p: px(p, 330, 214) == WINDOW
+                       and px(p, 360, 344) == NAVY
+                       and px(p, 345, 333) == WHITE)
+        r.note(px(ppm, 60, 60) == WALL_60, "sign-in wallpaper",
+               str(px(ppm, 60, 60)))
+        r.note(px(ppm, 330, 214) == WINDOW, "sign-in panel colour",
+               str(px(ppm, 330, 214)))
+        r.note(px(ppm, 360, 344) == NAVY, "username input colour",
+               str(px(ppm, 360, 344)))
+        r.note(px(ppm, 360, 466) == TITLE, "sign-in button colour",
+               str(px(ppm, 360, 466)))
+        r.note(px(ppm, 512, 750) != TASKBAR,
+               "no taskbar before sign-in", str(px(ppm, 512, 750)))
         # Keyboard focus starts on username (white inner border),
         # Tab moves to password, Shift+Tab moves back.
-        r.note(pixel(ppm, 345, 333) == WHITE,
+        r.note(px(ppm, 345, 333) == WHITE,
                "username focused (white border)",
-               str(pixel(ppm, 345, 333)))
+               str(px(ppm, 345, 333)))
         key(g, "tab")
         ppm = wait_ppm(g, "ui-02-tab",
-                       lambda p: pixel(p, 345, 397) == WHITE)
-        r.note(pixel(ppm, 345, 397) == WHITE,
-               "Tab focuses password", str(pixel(ppm, 345, 397)))
+                       lambda p: px(p, 345, 397) == WHITE)
+        r.note(px(ppm, 345, 397) == WHITE,
+               "Tab focuses password", str(px(ppm, 345, 397)))
         key(g, "shift-tab")
         ppm = wait_ppm(g, "ui-03-shifttab",
-                       lambda p: pixel(p, 345, 333) == WHITE)
-        r.note(pixel(ppm, 345, 333) == WHITE,
-               "Shift+Tab focuses username", str(pixel(ppm, 345, 333)))
+                       lambda p: px(p, 345, 333) == WHITE)
+        r.note(px(ppm, 345, 333) == WHITE,
+               "Shift+Tab focuses username", str(px(ppm, 345, 333)))
         # Hover over the sign-in button: secondary border.
-        g.mouse_abs(512, 466)
+        mouse(g, 512, 466)
         ppm = wait_ppm(g, "ui-04-hover",
-                       lambda p: pixel(p, 345, 449) == SECONDARY)
-        r.note(pixel(ppm, 345, 449) == SECONDARY,
+                       lambda p: px(p, 345, 449) == SECONDARY)
+        r.note(px(ppm, 345, 449) == SECONDARY,
                "hover border on sign-in button",
-               str(pixel(ppm, 345, 449)))
+               str(px(ppm, 345, 449)))
         # Empty submit shows the empty-fields error.
         click(g, 512, 466)
         ppm = wait_ppm(g, "ui-05-empty",
@@ -183,7 +229,8 @@ def main():
         type_text(g, "alice")
         key(g, "tab")
         type_text(g, "wrong1")
-        ppm = g.screendump("ui-06-masked")
+        ppm = wait_ppm(g, "ui-06-masked",
+                       lambda p: region_bright(p, 352, 398, 420, 418) > 5)
         stars = region_bright(ppm, 352, 398, 420, 418)
         r.note(stars > 5, "password masked with stars", f"{stars}px")
         key(g, "ret")
@@ -203,28 +250,28 @@ def main():
         r.note(g.wait_for("desktop: signed in user=alice uid=1000", 120),
                "sign-in success as alice")
         ppm = wait_ppm(g, "ui-08-desktop",
-                       lambda p: pixel(p, 512, 750) == TASKBAR)
-        r.note(pixel(ppm, 512, 750) == TASKBAR, "taskbar after sign-in",
-               str(pixel(ppm, 512, 750)))
-        r.note(pixel(ppm, 60, 60) == WALL_60, "desktop wallpaper")
+                       lambda p: px(p, 512, 750) == TASKBAR)
+        r.note(px(ppm, 512, 750) == TASKBAR, "taskbar after sign-in",
+               str(px(ppm, 512, 750)))
+        r.note(px(ppm, 60, 60) == WALL_60, "desktop wallpaper")
         # Launcher -> Files.
         click(g, 68, 748)
         ppm = wait_ppm(g, "ui-09-launcher",
-                       lambda p: pixel(p, 200, 714) == WINDOW)
-        r.note(pixel(ppm, 200, 714) == WINDOW, "launcher menu shown",
-               str(pixel(ppm, 200, 714)))
+                       lambda p: px(p, 200, 714) == WINDOW)
+        r.note(px(ppm, 200, 714) == WINDOW, "launcher menu shown",
+               str(px(ppm, 200, 714)))
         click(g, 118, 634)
-        r.note(g.wait_for("desktop: files listed /home/alice", 60),
+        r.note(g.wait_for("desktop: files listed /home/alice", 180),
                "files listed home")
         ppm = wait_ppm(g, "ui-10-files-home",
-                       lambda p: pixel(p, 700, 94) == TITLE)
-        r.note(pixel(ppm, 700, 94) == TITLE, "files title bar",
-               str(pixel(ppm, 700, 94)))
-        r.note(pixel(ppm, 700, 400) == LIST_BG, "files list background",
-               str(pixel(ppm, 700, 400)))
+                       lambda p: px(p, 700, 94) == TITLE)
+        r.note(px(ppm, 700, 94) == TITLE, "files title bar",
+               str(px(ppm, 700, 94)))
+        r.note(px(ppm, 700, 400) == LIST_BG, "files list background",
+               str(px(ppm, 700, 400)))
         # Navigate to /etc via the navigation pane.
         click(g, 216, 219)
-        r.note(g.wait_for("desktop: files listed /etc", 60),
+        r.note(wait_re(g, rb"files listed /etc", 180),
                "files listed /etc")
         time.sleep(1)
         ppm = g.screendump("ui-11-files-etc")
@@ -240,7 +287,7 @@ def main():
             time.sleep(0.05)
         type_text(g, "/home")
         key(g, "ret")
-        r.note(g.wait_for("desktop: files listed /home", 60),
+        r.note(g.wait_for("desktop: files listed /home", 180),
                "files listed /home")
         # Entries: alice (DIR) row 0, Vietnamese file row 1
         # (byte order before readme.txt); name text at x=344,
@@ -272,33 +319,33 @@ def main():
             time.sleep(0.05)
         type_text(g, "/nonexistent")
         key(g, "ret")
-        r.note(g.wait_for("desktop: files cannot open folder", 60),
+        r.note(g.wait_for("desktop: files cannot open folder", 180),
                "files error logged")
         ppm = wait_ppm(g, "ui-12-error-modal",
-                       lambda p: pixel(p, 312, 300) == ACCENT)
-        r.note(pixel(ppm, 312, 300) == ACCENT, "error modal border",
-               str(pixel(ppm, 312, 300)))
-        r.note(pixel(ppm, 400, 380) == WINDOW, "error modal body",
-               str(pixel(ppm, 400, 380)))
+                       lambda p: px(p, 312, 300) == ACCENT)
+        r.note(px(ppm, 312, 300) == ACCENT, "error modal border",
+               str(px(ppm, 312, 300)))
+        r.note(px(ppm, 400, 380) == WINDOW, "error modal body",
+               str(px(ppm, 400, 380)))
         # Modal retains focus: clicking Files nav does nothing.
         click(g, 216, 183)
         ppm = g.screendump("ui-13-modal-retained")
-        r.note(pixel(ppm, 312, 300) == ACCENT,
+        r.note(px(ppm, 312, 300) == ACCENT,
                "modal retained after outside click")
         key(g, "esc")
         ppm = wait_ppm(g, "ui-14-modal-closed",
-                       lambda p: pixel(p, 312, 300) != ACCENT)
-        r.note(pixel(ppm, 312, 300) != ACCENT, "Esc closes modal",
-               str(pixel(ppm, 312, 300)))
+                       lambda p: px(p, 312, 300) != ACCENT)
+        r.note(px(ppm, 312, 300) != ACCENT, "Esc closes modal",
+               str(px(ppm, 312, 300)))
         # Launcher -> Terminal, run real shell commands.
         click(g, 68, 748)
         click(g, 118, 654)
-        r.note(g.wait_for("desktop: terminal connected", 90),
+        r.note(g.wait_for("desktop: terminal connected", 180),
                "terminal shell connected")
         ppm = wait_ppm(g, "ui-15-terminal",
-                       lambda p: pixel(p, 200, 200) == NAVY)
-        r.note(pixel(ppm, 200, 200) == NAVY, "terminal output background",
-               str(pixel(ppm, 200, 200)))
+                       lambda p: px(p, 200, 200) == NAVY)
+        r.note(px(ppm, 200, 200) == NAVY, "terminal output background",
+               str(px(ppm, 200, 200)))
         click(g, 512, 626)
         type_text(g, "echo hello-feros")
         key(g, "ret")
@@ -319,18 +366,19 @@ def main():
         # Launcher -> Settings, real values + category switch.
         click(g, 68, 748)
         click(g, 118, 674)
-        r.note(g.wait_for("desktop: settings shown cat=0", 60),
+        r.note(g.wait_for("desktop: settings shown cat=0", 180),
                "settings display shown")
+        mouse(g, 512, 750)
         ppm = wait_ppm(g, "ui-18-settings",
-                       lambda p: pixel(p, 210, 181) == TITLE)
-        r.note(pixel(ppm, 210, 181) == TITLE,
+                       lambda p: px(p, 300, 181) == TITLE)
+        r.note(px(ppm, 300, 181) == TITLE,
                "settings Display category selected",
-               str(pixel(ppm, 210, 181)))
+               str(px(ppm, 300, 181)))
         content = region_count(ppm, 396, 180, 940, 520, (232, 238, 244))
         r.note(content > 100, "settings values rendered",
                f"{content}px")
         click(g, 284, 235)
-        r.note(g.wait_for("desktop: settings shown cat=3", 60),
+        r.note(wait_re(g, rb"settings shown cat=(anim: start kind=)?3", 120),
                "settings network shown")
         time.sleep(1)
         ppm = g.screendump("ui-19-settings-network")
@@ -339,14 +387,14 @@ def main():
         # Taskbar switch back to Files, then close the window.
         click(g, 226, 748)
         ppm = wait_ppm(g, "ui-20-back-to-files",
-                       lambda p: pixel(p, 700, 400) == LIST_BG)
-        r.note(pixel(ppm, 700, 400) == LIST_BG,
+                       lambda p: px(p, 700, 400) == LIST_BG)
+        r.note(px(ppm, 700, 400) == LIST_BG,
                "taskbar switches to Files")
         click(g, 889, 94)
         ppm = wait_ppm(g, "ui-21-closed",
-                       lambda p: pixel(p, 700, 94) != TITLE)
-        r.note(pixel(ppm, 700, 94) != TITLE, "Files window closed (others stay)",
-               str(pixel(ppm, 700, 94)))
+                       lambda p: px(p, 700, 94) != TITLE)
+        r.note(px(ppm, 700, 94) != TITLE, "Files window closed (others stay)",
+               str(px(ppm, 700, 94)))
     finally:
         g.close("ui")
     return r.summary("desktop-ui")

@@ -86,6 +86,14 @@ const F_TERM_INPUT_LEN: usize = 75;
 const F_MODAL_MSG: usize = 76; // 0 folder, 1 large file
 const F_UI_SCALE: usize = 77; // 100/125/150 percent
 const F_LAYOUT: usize = 78; // 0 secondary right, 1 left
+// Animation fields (arena words past the per-app geometry).
+const F_ANIM_OFF: usize = 104; // 1 = reduced motion (persisted)
+const F_ANIM_PENDING: usize = 105; // declared, awaiting commit
+const F_ANIM_X: usize = 106; // pending present rect (layout)
+const F_ANIM_Y: usize = 107;
+const F_ANIM_W: usize = 108;
+const F_ANIM_H: usize = 109;
+const F_ANIM_PRESENT: usize = 110; // 1 = region+launcher+taskbar
 // Per-app window geometry at 80 + (app-1)*6: x, y, w, h,
 // minimized, z-sequence. Apps: 1 Files 2 Terminal 3 Settings
 // 4 System Monitor.
@@ -199,6 +207,7 @@ const C_PROMPT_CANCEL: usize = 77;
 const C_PROMPT_INPUT: usize = 78;
 const C_SET_BTN4: usize = 79;
 const C_SET_BTN5: usize = 80;
+const C_SET_BTN6: usize = 81; // animations on/off (Display)
 
 fn fg(a: usize, idx: usize) -> usize {
     read_u64(a + idx * 8) as usize
@@ -308,6 +317,25 @@ fn clear_dirty(a: usize) {
 // Present the dirty rect if set, else the regions that can
 // change on a click (panel / app window / launcher / taskbar).
 fn present_regions(a: usize, fb: &Fb, win: usize) {
+    if fg(a, F_ANIM_PRESENT) == 1 {
+        // Animated window/launcher transition: present only
+        // the effect region plus the launcher and taskbar
+        // strips it can also change (damage-rect present;
+        // the compositor freezes/animates the region).
+        fs(a, F_FORCE, 0);
+        clear_dirty(a);
+        present_rect(
+            fb,
+            win,
+            (fg(a, F_ANIM_X) as i32 + shell_ox()) as usize,
+            (fg(a, F_ANIM_Y) as i32 + shell_oy()) as usize,
+            fg(a, F_ANIM_W),
+            fg(a, F_ANIM_H),
+        );
+        present_rect(fb, win, (8 + shell_ox()) as usize, (624 + shell_oy()) as usize, 220, 100);
+        present_rect(fb, win, shell_ox() as usize, (728 + shell_oy()) as usize, 1024, 40);
+        return;
+    }
     if fg(a, F_FORCE) == 1 {
         fs(a, F_FORCE, 0);
         clear_dirty(a);
@@ -335,6 +363,206 @@ fn present_regions(a: usize, fb: &Fb, win: usize) {
     // change anywhere; the dirty-rect path above covers the
     // per-keystroke case.
     present_rect(fb, win, 0, 0, 2048, 800);
+}
+
+// ---- animation declarations (docs/DESKTOP-UI.md section 8) ----
+// The compositor owns the one shared animation engine; the
+// shell only declares effects. A declaration snapshots the
+// before-state in the compositor, so it must be sent before
+// the state change is drawn/presented. The main loop commits
+// after presenting the after-state. With animations off
+// (Settings, persisted per user) nothing is declared and
+// every transition lands instantly on its final state.
+fn anim_declare(
+    a: usize,
+    kind: usize,
+    easing: usize,
+    dur: usize,
+    layer: usize,
+    rx: i32,
+    ry: i32,
+    rw: usize,
+    rh: usize,
+    fx: i32,
+    fy: i32,
+    fw: usize,
+    fh: usize,
+    tx: i32,
+    ty: i32,
+    tw: usize,
+    th: usize,
+    op0: usize,
+    op1: usize,
+    present_mode: usize,
+) {
+    if fg(a, F_ANIM_OFF) == 1 {
+        return;
+    }
+    let ox = shell_ox();
+    let oy = shell_oy();
+    let _r = disp_anim_declare(
+        kind, easing, dur, layer,
+        (rx + ox) as usize, (ry + oy) as usize, rw, rh,
+        fx + ox, fy + oy, fw, fh,
+        tx + ox, ty + oy, tw, th,
+        op0, op1,
+    );
+    fs(a, F_ANIM_PENDING, 1);
+    fs(a, F_ANIM_X, rx as usize);
+    fs(a, F_ANIM_Y, ry as usize);
+    fs(a, F_ANIM_W, rw);
+    fs(a, F_ANIM_H, rh);
+    fs(a, F_ANIM_PRESENT, present_mode);
+}
+
+fn taskbar_rect(app: usize) -> usize {
+    if app == 1 {
+        pack_rect(136, 734, 180, 28)
+    } else if app == 2 {
+        pack_rect(324, 734, 180, 28)
+    } else if app == 3 {
+        pack_rect(512, 734, 180, 28)
+    } else {
+        pack_rect(700, 734, 150, 28)
+    }
+}
+
+// Window open (scale/fade in from centre) or restore
+// (grow from the taskbar button).
+fn anim_window_open(a: usize, app: usize, restore: bool) {
+    let x = app_geo(a, app, 0) as i32;
+    let y = app_geo(a, app, 1) as i32;
+    let w = app_geo(a, app, 2);
+    let h = app_geo(a, app, 3);
+    if restore {
+        let t = taskbar_rect(app);
+        anim_declare(
+            a, 4, 1, 220, 0, x, y, w, h,
+            rect_x(t), rect_y(t), rect_w(t) as usize, rect_h(t) as usize,
+            x, y, w, h, 0, 255, 1,
+        );
+    } else {
+        let sw = w * 92 / 100;
+        let sh = h * 92 / 100;
+        anim_declare(
+            a, 1, 1, 200, 0, x, y, w, h,
+            x + ((w - sw) / 2) as i32, y + ((h - sh) / 2) as i32, sw, sh,
+            x, y, w, h, 0, 255, 1,
+        );
+    }
+}
+
+// Window close (scale/fade out) or minimize (shrink into
+// the taskbar button).
+fn anim_window_close(a: usize, app: usize, minimize: bool) {
+    let x = app_geo(a, app, 0) as i32;
+    let y = app_geo(a, app, 1) as i32;
+    let w = app_geo(a, app, 2);
+    let h = app_geo(a, app, 3);
+    if minimize {
+        let t = taskbar_rect(app);
+        anim_declare(
+            a, 3, 2, 220, 1, x, y, w, h,
+            x, y, w, h,
+            rect_x(t), rect_y(t), rect_w(t) as usize, rect_h(t) as usize,
+            255, 0, 1,
+        );
+    } else {
+        let sw = w * 92 / 100;
+        let sh = h * 92 / 100;
+        anim_declare(
+            a, 2, 1, 180, 1, x, y, w, h,
+            x, y, w, h,
+            x + ((w - sw) / 2) as i32, y + ((h - sh) / 2) as i32, sw, sh,
+            255, 0, 1,
+        );
+    }
+}
+
+// Launcher slide/fade up from the taskbar (and back down).
+fn anim_launcher(a: usize, open: bool) {
+    if open {
+        anim_declare(
+            a, 5, 1, 180, 0, 8, 624, 220, 100,
+            8, 648, 220, 100, 8, 624, 220, 100, 0, 255, 1,
+        );
+    } else {
+        anim_declare(
+            a, 6, 1, 150, 1, 8, 624, 220, 100,
+            8, 624, 220, 100, 8, 648, 220, 100, 255, 0, 1,
+        );
+    }
+}
+
+// Screen transition slide (sign-in/desktop/setup; FerOS has
+// no workspaces, so screens are the transition surface).
+fn anim_screen(a: usize) {
+    anim_declare(
+        a, 8, 2, 250, 0, 0, 0, 1024, 768,
+        -256, 0, 1024, 768, 0, 0, 1024, 768, 0, 255, 0,
+    );
+}
+
+fn anim_setup_step(a: usize) {
+    anim_declare(
+        a, 8, 2, 200, 0, 262, 84, 500, 600,
+        222, 84, 500, 600, 262, 84, 500, 600, 0, 255, 0,
+    );
+}
+
+// Hover colour fade: crossfade the union of the old/new
+// hovered control rects (capped; far-apart controls fade
+// only the newly hovered one).
+fn anim_hover(a: usize, old: usize, new: usize) {
+    if fg(a, F_ANIM_PENDING) == 1 {
+        return;
+    }
+    let ro = if old != 0 { ctrl_rect(a, old) } else { 0 };
+    let rn = if new != 0 { ctrl_rect(a, new) } else { 0 };
+    if ro == 0 && rn == 0 {
+        return;
+    }
+    let mut x = 0i32;
+    let mut y = 0i32;
+    let mut w = 0usize;
+    let mut h = 0usize;
+    if ro != 0 && rn != 0 {
+        let x0 = if rect_x(ro) < rect_x(rn) { rect_x(ro) } else { rect_x(rn) };
+        let y0 = if rect_y(ro) < rect_y(rn) { rect_y(ro) } else { rect_y(rn) };
+        let x1a = rect_x(ro) + rect_w(ro);
+        let x1b = rect_x(rn) + rect_w(rn);
+        let x1 = if x1a > x1b { x1a } else { x1b };
+        let y1a = rect_y(ro) + rect_h(ro);
+        let y1b = rect_y(rn) + rect_h(rn);
+        let y1 = if y1a > y1b { y1a } else { y1b };
+        x = x0;
+        y = y0;
+        w = (x1 - x0) as usize;
+        h = (y1 - y0) as usize;
+        if w * h > 120000 {
+            x = rect_x(rn);
+            y = rect_y(rn);
+            w = rect_w(rn) as usize;
+            h = rect_h(rn) as usize;
+        }
+    } else if rn != 0 {
+        x = rect_x(rn);
+        y = rect_y(rn);
+        w = rect_w(rn) as usize;
+        h = rect_h(rn) as usize;
+    } else {
+        x = rect_x(ro);
+        y = rect_y(ro);
+        w = rect_w(ro) as usize;
+        h = rect_h(ro) as usize;
+    }
+    if x < 0 || y < 0 || w == 0 || h == 0 {
+        return;
+    }
+    anim_declare(
+        a, 7, 1, 150, 0, x, y, w, h,
+        x, y, w, h, x, y, w, h, 0, 255, 0,
+    );
 }
 
 // ---- text helpers over arena buffers ----
@@ -657,7 +885,7 @@ fn ctrl_rect(a: usize, id: usize) -> usize {
     let mut app = fg(a, F_ACTIVE_APP);
     if id == C_TERM_OUT || id == C_TERM_IN {
         app = 2;
-    } else if id == C_SET_CATS || (id >= C_SET_BTN1 && id <= C_SET_BTN5) {
+    } else if id == C_SET_CATS || (id >= C_SET_BTN1 && id <= C_SET_BTN6) {
         app = 3;
     } else if id == C_MON_KILL || id == C_MON_LIST {
         app = 4;
@@ -758,6 +986,9 @@ fn ctrl_rect(a: usize, id: usize) -> usize {
         }
         if id == C_SET_BTN5 {
             return pack_rect(wx + 216, wy + 442, 360, 30);
+        }
+        if id == C_SET_BTN6 {
+            return pack_rect(wx + 216, wy + 480, 360, 30);
         }
     }
     if app == 4 {
@@ -916,6 +1147,7 @@ fn hit_test(a: usize, x: i32, y: i32) -> usize {
                 ids[3] = C_SET_BTN4;
                 ids[4] = C_SET_BTN5;
                 ids[5] = C_SET_CATS;
+                ids[6] = C_SET_BTN6;
             } else {
                 ids[0] = C_MON_KILL;
                 ids[1] = C_MON_LIST;
@@ -1036,7 +1268,8 @@ fn focus_at(a: usize, idx: usize) -> usize {
             ids[n + 3] = C_SET_BTN3;
             ids[n + 4] = C_SET_BTN4;
             ids[n + 5] = C_SET_BTN5;
-            n += 4;
+            ids[n + 6] = C_SET_BTN6;
+            n += 7;
         } else if app == 4 {
             ids[n] = C_MON_LIST;
             ids[n + 1] = C_MON_KILL;
@@ -1336,6 +1569,7 @@ fn setup_next(
         return;
     }
     if step < 2 {
+        anim_setup_step(a);
         fs(a, F_SETUP_STEP, step + 1);
         fs(a, F_FOCUS, setup_first_focus(a));
         fs(a, F_FORCE, 1);
@@ -1415,6 +1649,7 @@ fn setup_next(
 fn setup_back(a: usize) {
     let step = fg(a, F_SETUP_STEP);
     if step > 0 && fg(a, F_SETUP_BUSY) == 0 {
+        anim_setup_step(a);
         fs(a, F_SETUP_STEP, step - 1);
         fs(a, F_SETUP_ERR, 0);
         fs(a, F_FOCUS, setup_first_focus(a));
@@ -1450,6 +1685,10 @@ fn open_app(
     win: usize,
     app: usize,
 ) {
+    if !app_visible(a, app) {
+        let restore = fg(a, F_OPEN_MASK) & (1usize << (app - 1)) != 0;
+        anim_window_open(a, app, restore);
+    }
     fs(a, F_LAUNCHER, 0);
     fs(a, F_OPEN_MASK, fg(a, F_OPEN_MASK) | (1usize << (app - 1)));
     app_geo_set(a, app, 4, 0); // un-minimize
@@ -1485,6 +1724,9 @@ fn open_app(
 }
 
 fn close_app(a: usize, app: usize) {
+    if app_visible(a, app) {
+        anim_window_close(a, app, false);
+    }
     fs(a, F_OPEN_MASK, fg(a, F_OPEN_MASK) & (15usize - (1usize << (app - 1))));
     app_geo_set(a, app, 4, 0);
     if fg(a, F_ACTIVE_APP) == app {
@@ -1502,6 +1744,9 @@ fn close_app(a: usize, app: usize) {
 }
 
 fn minimize_app(a: usize, app: usize) {
+    if app_visible(a, app) {
+        anim_window_close(a, app, true);
+    }
     app_geo_set(a, app, 4, 1);
     if fg(a, F_ACTIVE_APP) == app {
         let next = top_app(a, app);
@@ -2601,9 +2846,11 @@ fn activate(
         sign_in_submit(a, &mut *fb, font, theme, win);
     } else if id == C_FERRA {
         if fg(a, F_LAUNCHER) == 1 {
+            anim_launcher(a, false);
             fs(a, F_LAUNCHER, 0);
             fs(a, F_FOCUS, C_FERRA);
         } else {
+            anim_launcher(a, true);
             fs(a, F_LAUNCHER, 1);
             fs(a, F_FOCUS, C_LAUNCH_FILES);
         }
@@ -2664,6 +2911,8 @@ fn activate(
         settings_button(a, 4);
     } else if id == C_SET_BTN5 {
         settings_button(a, 5);
+    } else if id == C_SET_BTN6 {
+        settings_button(a, 6);
     } else if id == C_MON_KILL {
         mon_kill_selected(a);
     } else if id == C_FILES_OPEN {
@@ -2701,6 +2950,7 @@ fn on_click(
         && hit != C_LAUNCH_SIGNOUT
         && hit != C_FERRA
     {
+        anim_launcher(a, false);
         fs(a, F_LAUNCHER, 0);
     }
     // Encoded window hits.
@@ -2996,6 +3246,7 @@ fn on_key(
             fs(a, F_FOCUS, C_FILES_LIST);
         }
         if fg(a, F_LAUNCHER) == 1 {
+            anim_launcher(a, false);
             fs(a, F_LAUNCHER, 0);
             fs(a, F_FOCUS, C_FERRA);
         }
@@ -3360,6 +3611,7 @@ fn main() {
                     let hit = hit_test(a, x, y);
                     let hover = if hit >= 100 { 0usize } else { hit };
                     if hover != fg(a, F_HOVER) {
+                        anim_hover(a, fg(a, F_HOVER), hover);
                         mark_dirty_ctrl(a, fg(a, F_HOVER));
                         fs(a, F_HOVER, hover);
                         mark_dirty_ctrl(a, hover);
@@ -3436,14 +3688,21 @@ fn main() {
         }
         if redraw {
             if fg(a, F_SCREEN) != fg(a, F_LAST_SCREEN) {
-                // Screen transition: full repaint.
+                // Screen transition: declare the slide before
+                // drawing the new screen, then full repaint.
                 fs(a, F_LAST_SCREEN, fg(a, F_SCREEN));
                 clear_dirty(a);
+                anim_screen(a);
                 draw_all(a, &mut fb, &font, &theme);
                 present(&fb, win);
             } else {
                 draw_all(a, &mut fb, &font, &theme);
                 present_regions(a, &fb, win);
+            }
+            if fg(a, F_ANIM_PENDING) == 1 {
+                fs(a, F_ANIM_PENDING, 0);
+                fs(a, F_ANIM_PRESENT, 0);
+                let _c = disp_anim_commit();
             }
         } else {
             sleep_ms(10);

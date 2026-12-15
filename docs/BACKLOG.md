@@ -63,6 +63,33 @@ Screenshots in build/screenshots/group1-*.png.
       both (tests/qemu/group1-multi.sh). Shell canvas is
       2048x800, so with two 1280-wide displays the far right
       of the second display is background only
+- [x] Animation engine (approved by Dat 2026-12-15, done
+      2026-12-15): one shared engine in the display
+      server/compositor; the shell declares effects
+      (AnimDeclare/AnimCommit, opcodes 19/20) over regions
+      of its surface and the engine animates between
+      before/after snapshots (rect + opacity, linear /
+      ease-out / ease-in-out, 150-250 ms, damage-rect only,
+      one frame per 2 ticks, input processed between
+      frames). Window open/close scale+fade, minimize/
+      restore to the taskbar button, launcher slide/fade,
+      hover colour crossfade, screen transition slide
+      (no workspaces exist). Settings Display "Animations:
+      On/Off" persisted per user (animations= in
+      ~/.feros-settings) and synced to the engine
+      (opcode 21); off = instant final state. Glass/blur/
+      refraction explicitly out of scope (needs GPU).
+      Snapshot cap 1024x768; larger windows transition
+      instantly. Measured fps is logged per effect
+      (anim: done ... fps_x10=); QEMU TCG frame composites
+      cost far more than the nominal durations, so TCG
+      effects render few frames and stretch in wall time —
+      no 60 fps claim, real-hardware rate unmeasured.
+      Gate tests/qemu/animation.sh (mid-animation
+      screendumps build/screenshots/anim-*-mid.png, exact
+      final states, input during animation, off/on
+      persistence across sign-out). See DESKTOP-UI.md
+      section 8
 - [ ] Real TrueType rasterizer to replace the pre-rendered Inter atlas
 - [x] Files app: viewer/editor, create/rename/delete
       (Group 1): toolbar New/Folder/Rename/Delete/Edit,
