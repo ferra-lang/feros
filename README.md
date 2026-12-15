@@ -1,19 +1,41 @@
+<div align="center">
+
 # FerOS
 
-A server-first x86-64 operating system written in [Ferra](https://github.com/ferra-lang/ferra).
+**An experimental, server-first x86-64 operating system written in Ferra.**
 
-FerOS boots on QEMU through GRUB (Multiboot2) or its own UEFI loader,
-runs ring-3 programs with per-process address spaces on one or more
-CPUs, and ships a network stack, web server, HTTPS with ACME, SSH/SFTP
-and a graphical Desktop edition, all in Ferra freestanding mode. The
-Ferra compiler itself runs on FerOS and can rebuild FerOS packages
-on-device.
+[Quick start](#quick-start) · [Features](#features) · [Editions](#editions) · [Testing](#tests) · [Documentation](#documentation)
 
-> **Status:** experimental. Phases F0–F8, A–E and backlog Groups 1–5
-> are done; compiler-on-FerOS Stages 1–4 are done. Every feature is
-> covered by a QEMU gate; nothing has run on physical hardware yet.
-> Open work: [docs/BACKLOG.md](docs/BACKLOG.md); limits per phase in
-> [docs/phases/](docs/phases/).
+</div>
+
+---
+
+FerOS is a ground-up operating system built with
+[Ferra](https://github.com/ferra-lang/ferra) in freestanding mode. It boots
+through GRUB/Multiboot2, QEMU PVH or its own UEFI loader; runs isolated
+ring-3 processes; and provides storage, networking, system services,
+remote administration and an optional graphical desktop.
+
+The system is developed as one integrated source tree, from the kernel and
+device drivers to TLS, SSH, desktop applications and build tooling. The
+Ferra compiler also runs on FerOS and can compile applications on-device.
+
+> **Project status:** experimental and intended for research and development,
+> not production deployment. The completed work is exercised by automated
+> QEMU gates, but FerOS has not yet been validated on physical hardware.
+> Current scope and remaining work are tracked in
+> [docs/BACKLOG.md](docs/BACKLOG.md).
+
+## Design principles
+
+- **One auditable stack.** Kernel, drivers, services and applications are
+  implemented in Ferra and versioned together.
+- **Server capabilities first.** Networking, service supervision, secure
+  remote access and recoverable A/B boot are first-class system features.
+- **User-space isolation.** Applications run in ring 3 with separate address
+  spaces and access hardware through a defined syscall ABI.
+- **Verification before claims.** Features are documented with executable
+  QEMU gates; unsupported and unverified areas remain explicit.
 
 ## Features
 
@@ -154,6 +176,14 @@ what is a real package vs a directory package today.
 - The compiler on FerOS cannot yet compile itself or the kernel (memory cap 56 MiB per program); no bootable ISO built on FerOS
 - UEFI image is unsigned; no real GPU acceleration, audio, Wi-Fi or Bluetooth
 
+## Contributing
+
+Issues and focused pull requests are welcome. Before submitting a change,
+run the QEMU gate for the affected subsystem and include the exact command
+and result in the pull request. Architecture, package and test conventions
+are documented under [`docs/`](docs/).
+
 ## License
 
-TBD.
+No open-source license has been published yet. Until one is added, the
+repository remains all rights reserved by default.
