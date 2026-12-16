@@ -51,6 +51,10 @@ const SYS_RENAME: usize = 47; // Group 1: rename(old_path, new_path)
 const SYS_PTY: usize = 48; // Group 1: pty(op, arg) line discipline / fg / winsize
 const SYS_SERVICE: usize = 49; // Group 2: service(op, a, b) list snapshot / control (deferred)
 const SYS_SEEK: usize = 50; // Group 2: seek(fd, offset) absolute file offset (SFTP)
+const SYS_AUDIO: usize = 51; // Track 4: audio(op, a, b) status/volume/mute/write/start/stop
+const SYS_POWER: usize = 52; // Track 4: power(op, a, b) status/suspend
+const SYS_WIFI: usize = 53; // Track 4: wifi(op, a, b) status/selftest/scan
+const SYS_BT: usize = 54; // Track 4: bt(op, a, b) status/selftest/scan
 // Key codes delivered through the keyboard ring / SYS_INPUT beyond
 // ASCII: Esc is 27, the rest are FerOS-private codes > 127.
 const KEY_UP: usize = 128;

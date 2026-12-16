@@ -11,12 +11,48 @@
 // Completion is polled, like blk/net: one synchronous request at a
 // time on the GPU control queue, descriptor slots 0..n-1 reused.
 //
-// GPU step 1 only (FEROS.md §12.2.1): one 2D resource
-// (1024x768, B8G8R8X8 — memory bytes B,G,R,X, i.e. a u32 pixel
-// 0x00RRGGBB, the ui package's XRGB8888), one scanout, CPU-drawn
-// backing store in ordinary RAM, transfer+flush of damaged rects.
-// No 3D, no virgl, no hardware cursor (the display server draws a
-// software cursor), no CUDA (§12.2.4).
+// GPU step 1 (FEROS.md §12.2.1): 2D resources (B8G8R8X8 —
+// memory bytes B,G,R,X, i.e. a u32 pixel 0x00RRGGBB, the ui
+// package's XRGB8888), scanouts, CPU-drawn backing store in
+// ordinary RAM, transfer+flush of damaged rects.
+//
+// Quality-desktop GPU track (Dat 2026-12-15, DESKTOP-ROADMAP
+// section 1) — honest protocol limits: the virtio-gpu 2D
+// command set has NO blit/fill/alpha-blend commands. The only
+// host-side (device) work in 2D is TRANSFER_TO_HOST_2D (host
+// copies backing -> resource), RESOURCE_FLUSH / SET_SCANOUT
+// (host presents), multiple scanouts, and the hardware cursor
+// plane (host composites the cursor). Real 2D compositing
+// offload therefore needs virgl (3D): when the device offers
+// VIRTIO_GPU_F_VIRGL the driver negotiates it and probes
+// capset + context + 3D resource creation at init (logged,
+// exposed via SYS_GPU op 6); SUBMIT_3D rendering is not built
+// yet, so compositing stays on the guest CPU with the host
+// transfer/flush/cursor path, and the display server keeps a
+// CPU fallback for every accelerated path. No CUDA (§12.2.4).
+//
+// Accel state words (PE page, free range 55..99; dev-2 queue
+// fields live at field+100 so these stay below 100).
+const PE_GPU_FEATURES: usize = 55; // offered feature bits 0..31
+const PE_GPU_ACCEPTED: usize = 56; // accepted feature bits 0..31
+const PE_CUR_DESC: usize = 57; // cursorq descriptor page
+const PE_CUR_AVAIL: usize = 58;
+const PE_CUR_USED: usize = 59;
+const PE_CUR_QSIZE: usize = 60;
+const PE_CUR_AVAIL_IDX: usize = 61;
+const PE_CUR_USED_SEEN: usize = 62;
+const PE_CUR_QNOTIFY_OFF: usize = 63;
+const PE_CUR_RES: usize = 64; // cursor resource id (10)
+const PE_CUR_BACKING: usize = 65; // cursor backing pages
+const PE_CUR_OK: usize = 66; // 1 = hardware cursor live
+const PE_CUR_X: usize = 67;
+const PE_CUR_Y: usize = 68;
+const PE_CUR_MOVES: usize = 69; // MOVE_CURSOR commands issued
+const PE_VIRGL_CAPSET: usize = 70; // capset id from probe (1=virgl)
+const PE_VIRGL_CAPSIZE: usize = 71; // capset max size bytes
+const PE_VIRGL_CTX_OK: usize = 72; // 1 = ctx+3d resource probe ok
+const PE_GPU_BATCHES: usize = 73; // present batches (op 8)
+const PE_GPU_ACCEL_OPS: usize = 74; // accel list ops executed (op 9)
 
 fn pe_state(drv: usize) -> usize {
     if drv == 0 {
@@ -134,11 +170,17 @@ fn virtio_caps(
     st_get(out, 0) != 0 && st_get(out, 1) != 0
 }
 
-// Modern virtio handshake up to FEATURES_OK. Accepts only
-// VIRTIO_F_VERSION_1 (feature bit 32); every device-specific
-// feature stays off (no virgl/blob for gpu, no config for input
-// beyond the static device-config reads).
-fn virtio_modern_handshake(common: usize) -> bool {
+// Modern virtio handshake up to FEATURES_OK. Always accepts
+// VIRTIO_F_VERSION_1 (feature bit 32); device-specific bits
+// 0..31 are accepted only where accept0 allows AND the device
+// offered them. The offered low word is written to
+// offered_out (a word address, 0 = discard) so the GPU driver
+// can report caps (VIRGL bit 0) honestly.
+fn virtio_modern_handshake_feat(
+    common: usize,
+    accept0: u32,
+    offered_out: usize,
+) -> bool {
     write_u8_at(common + 20, 0u8); // device_status = reset
     let mut n: usize = 0;
     while read_u8_at(common + 20) != 0u8 {
@@ -149,13 +191,22 @@ fn virtio_modern_handshake(common: usize) -> bool {
     }
     write_u8_at(common + 20, 1u8); // ACKNOWLEDGE
     write_u8_at(common + 20, 3u8); // + DRIVER
-    // Driver features: select 1, bit 0 = VERSION_1; select 0 = 0.
+    // Device features low word, then accept the allowed subset.
+    write_u32_at(common + 0, 0u32); // device_feature_select
+    let offered0 = read_u32_at(common + 4);
+    if offered_out != 0 {
+        write_u64_at(offered_out, offered0 as u64);
+    }
+    write_u32_at(common + 8, 0u32); // driver_feature_select
+    write_u32_at(common + 12, offered0 & accept0);
     write_u32_at(common + 8, 1u32);
-    write_u32_at(common + 12, 1u32);
-    write_u32_at(common + 8, 0u32);
-    write_u32_at(common + 12, 0u32);
+    write_u32_at(common + 12, 1u32); // VERSION_1
     write_u8_at(common + 20, 11u8); // + FEATURES_OK
     read_u8_at(common + 20) & 8u8 != 0u8
+}
+
+fn virtio_modern_handshake(common: usize) -> bool {
+    virtio_modern_handshake_feat(common, 0u32, 0)
 }
 
 // Set up one virtqueue (modern split ring): allocate desc/avail/
@@ -543,7 +594,7 @@ fn gpu_init_second(pe: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
     let common = st_get(scratch, 0);
     let notify = st_get(scratch, 1);
     let mult = st_get(scratch, 3);
-    if !virtio_modern_handshake(common) {
+    if !virtio_modern_handshake_feat(common, 1u32, 0) {
         return false;
     }
     if !virtio_queue_setup(common, 0, &mut *pmm, scratch + 64) {
@@ -552,6 +603,11 @@ fn gpu_init_second(pe: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
     if !virtio_queue_setup(common, 1, &mut *pmm, scratch + 128) {
         return false;
     }
+    st_set(pe, PE_CUR_DESC, st_get(scratch + 128, 0));
+    st_set(pe, PE_CUR_AVAIL, st_get(scratch + 128, 1));
+    st_set(pe, PE_CUR_USED, st_get(scratch + 128, 2));
+    st_set(pe, PE_CUR_QSIZE, st_get(scratch + 128, 3));
+    st_set(pe, PE_CUR_QNOTIFY_OFF, st_get(scratch + 128, 4));
     let cmd_buf = pmm.alloc_pages(1);
     let resp_buf = pmm.alloc_pages(1);
     let fb_pages = (FB_MAX_W * FB_MAX_H * 4 + 4095) / 4096;
@@ -617,12 +673,23 @@ fn gpu_init(pe: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
     let common = st_get(scratch, 0);
     let notify = st_get(scratch, 1);
     let mult = st_get(scratch, 3);
-    if !virtio_modern_handshake(common) {
+    // Accept VIRTIO_GPU_F_VIRGL (bit 0) when offered; record the
+    // offered word for SYS_GPU op 6 caps. Plain virtio-gpu-pci
+    // offers no virgl, so this is a no-op there.
+    if !virtio_modern_handshake_feat(
+        common,
+        1u32,
+        pe + PE_GPU_FEATURES * 8,
+    ) {
         return false;
     }
-    // Control queue (0) and cursor queue (1; set up so the device
-    // is fully configured, but no cursor image is ever submitted —
-    // software cursor in the compositor).
+    st_set(
+        pe,
+        PE_GPU_ACCEPTED,
+        st_get(pe, PE_GPU_FEATURES) & 1,
+    );
+    // Control queue (0) and cursor queue (1, hardware cursor
+    // plane; see gpu_cursor_init).
     if !virtio_queue_setup(common, 0, &mut *pmm, scratch + 64) {
         return false;
     }
@@ -634,6 +701,11 @@ fn gpu_init(pe: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
     if !virtio_queue_setup(common, 1, &mut *pmm, scratch + 128) {
         return false;
     }
+    st_set(pe, PE_CUR_DESC, st_get(scratch + 128, 0));
+    st_set(pe, PE_CUR_AVAIL, st_get(scratch + 128, 1));
+    st_set(pe, PE_CUR_USED, st_get(scratch + 128, 2));
+    st_set(pe, PE_CUR_QSIZE, st_get(scratch + 128, 3));
+    st_set(pe, PE_CUR_QNOTIFY_OFF, st_get(scratch + 128, 4));
     let cmd_buf = pmm.alloc_pages(1);
     let resp_buf = pmm.alloc_pages(1);
     let fb_pages = (FB_MAX_W * FB_MAX_H * 4 + 4095) / 4096; // max mode backing
@@ -724,6 +796,23 @@ fn gpu_init(pe: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
         }
     }
     st_set(pe, PE_GPU_OK, 1);
+    // Hardware cursor + virgl probe (both non-fatal; the
+    // compositor falls back to software cursor / CPU paths).
+    let cur_ok = gpu_cursor_init(pe, &mut *pmm);
+    gpu_virgl_probe(pe, &mut *pmm);
+    serial_write("gpu accel features=");
+    serial_write_dec(st_get(pe, PE_GPU_FEATURES) as u64);
+    serial_write(" virgl=");
+    serial_write_dec((st_get(pe, PE_GPU_ACCEPTED) & 1) as u64);
+    serial_write(" cursor=");
+    serial_write_dec(if cur_ok { 1u64 } else { 0u64 });
+    serial_write(" capset=");
+    serial_write_dec(st_get(pe, PE_VIRGL_CAPSET) as u64);
+    serial_write(" capsize=");
+    serial_write_dec(st_get(pe, PE_VIRGL_CAPSIZE) as u64);
+    serial_write(" virgl_ctx=");
+    serial_write_dec(st_get(pe, PE_VIRGL_CTX_OK) as u64);
+    serial_write("\r\n");
     gpu_draw_pattern(pe);
     let ok0 = gpu_flush_rect(pe, 0, 0, mw, mh);
     if st_get(pe, PE_GPU_COUNT) == 2 {
@@ -739,6 +828,407 @@ fn gpu_init(pe: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
     ok0
 }
 
+
+// ---- Hardware cursor plane (host-composited) ----
+// UPDATE_CURSOR / MOVE_CURSOR on the cursor queue: the device
+// composites the 64x64 cursor resource over the scanout, so a
+// mouse move costs no guest recomposite/flush at all. Cursor
+// commands carry no response descriptor.
+fn gpu_cursor_cmd(pe: usize, typ: u32, x: usize, y: usize) -> bool {
+    if st_get(pe, PE_CUR_OK) != 1 && typ != 768 {
+        return false;
+    }
+    st_set(pe, PE_GPU_CURDEV, 0);
+    let cmd = gpu_hdr(pe, typ); // 0x0300 update, 0x0301 move
+    write_u32_at(cmd + 24, 0u32); // scanout 0
+    write_u32_at(cmd + 28, x as u32);
+    write_u32_at(cmd + 32, y as u32);
+    write_u32_at(cmd + 36, st_get(pe, PE_CUR_RES) as u32);
+    write_u32_at(cmd + 40, 0u32); // hot_x
+    write_u32_at(cmd + 44, 0u32); // hot_y
+    let desc = st_get(pe, PE_CUR_DESC);
+    write_u64_at(desc, cmd as u64);
+    write_u32_at(desc + 8, 52u32);
+    write_u16_at(desc + 12, 0u16);
+    write_u16_at(desc + 14, 0u16);
+    let notify = st_get(pe, PE_GPU_NOTIFY)
+        + st_get(pe, PE_CUR_QNOTIFY_OFF) * st_get(pe, PE_GPU_NOTIFY_MULT);
+    virtio_publish(
+        pe,
+        st_get(pe, PE_CUR_AVAIL),
+        st_get(pe, PE_CUR_QSIZE),
+        PE_CUR_AVAIL_IDX,
+        0,
+        notify,
+        1,
+    );
+    let used = st_get(pe, PE_CUR_USED);
+    let seen = st_get(pe, PE_CUR_USED_SEEN);
+    let mut n: usize = 0;
+    while read_u16_at(used + 2) as usize == seen % 65536 {
+        n += 1;
+        if n > 50000000 {
+            return false;
+        }
+    }
+    st_set(pe, PE_CUR_USED_SEEN, seen + 1);
+    true
+}
+
+fn gpu_cursor_move(pe: usize, x: usize, y: usize) -> bool {
+    if st_get(pe, PE_CUR_OK) != 1 {
+        return false;
+    }
+    if gpu_cursor_cmd(pe, 769u32, x, y) {
+        st_set(pe, PE_CUR_X, x);
+        st_set(pe, PE_CUR_Y, y);
+        st_set(pe, PE_CUR_MOVES, st_get(pe, PE_CUR_MOVES) + 1);
+        return true;
+    }
+    false
+}
+
+// Create the cursor resource (same arrow mask the display
+// server drew in software, white fill + black edge, alpha in
+// the top byte), transfer it, and put it on scanout 0.
+// Failure is non-fatal: the compositor keeps its software
+// cursor (SYS_GPU op 7 then returns ERR_NODEV).
+fn gpu_cursor_init(pe: usize, pmm: &mut Pmm) -> bool {
+    if st_get(pe, PE_CUR_DESC) == 0 {
+        return false;
+    }
+    let backing = pmm.alloc_pages(4); // 64x64x4 = 16 KiB
+    if backing == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 4 {
+        zero_page(backing + i * 4096);
+        i += 1;
+    }
+    // Arrow mask rows (12 wide), identical to draw_cursor.
+    let mut rows: [u64; 18] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let rp: usize = unsafe { (&raw const rows[0]) as usize };
+    write_u64_at(rp, 2048u64);
+    write_u64_at(rp + 8, 3072u64);
+    write_u64_at(rp + 16, 3584u64);
+    write_u64_at(rp + 24, 3840u64);
+    write_u64_at(rp + 32, 3968u64);
+    write_u64_at(rp + 40, 4032u64);
+    write_u64_at(rp + 48, 4064u64);
+    write_u64_at(rp + 56, 4080u64);
+    write_u64_at(rp + 64, 4088u64);
+    write_u64_at(rp + 72, 4092u64);
+    write_u64_at(rp + 80, 4032u64);
+    write_u64_at(rp + 88, 3584u64);
+    write_u64_at(rp + 96, 3072u64);
+    write_u64_at(rp + 104, 2816u64);
+    write_u64_at(rp + 112, 2560u64);
+    write_u64_at(rp + 120, 2560u64);
+    st_set(pe, PE_GPU_CURDEV, 0);
+    st_set(pe, PE_CUR_RES, 10);
+    st_set(pe, PE_CUR_BACKING, backing);
+    let mut cy: usize = 0;
+    while cy < 18 {
+        let mask = read_u64_at(rp + cy * 8) as usize;
+        let mut cx: usize = 0;
+        while cx < 12 {
+            if (mask >> (11usize - cx)) & 1 == 1 {
+                let edge = cx == 0 || ((mask >> (12usize - cx)) & 1) == 0;
+                let c: u32 = if edge {
+                    4278190080u32 // 0xFF000000
+                } else {
+                    4294967295u32 // 0xFFFFFFFF
+                };
+                write_u32_at(backing + (cy * 64 + cx) * 4, c);
+            }
+            cx += 1;
+        }
+        cy += 1;
+    }
+    let cmd = gpu_hdr(pe, 257u32); // RESOURCE_CREATE_2D
+    write_u32_at(cmd + 24, 10u32);
+    write_u32_at(cmd + 28, 1u32); // B8G8R8A8
+    write_u32_at(cmd + 32, 64u32);
+    write_u32_at(cmd + 36, 64u32);
+    if gpu_cmd(pe, 40, 24) != 4352 {
+        return false;
+    }
+    let cmd = gpu_hdr(pe, 262u32); // RESOURCE_ATTACH_BACKING
+    write_u32_at(cmd + 24, 10u32);
+    write_u32_at(cmd + 28, 1u32);
+    write_u64_at(cmd + 32, backing as u64);
+    write_u32_at(cmd + 40, 16384u32);
+    if gpu_cmd(pe, 48, 24) != 4352 {
+        return false;
+    }
+    let cmd = gpu_hdr(pe, 261u32); // TRANSFER_TO_HOST_2D
+    write_u32_at(cmd + 24, 0u32);
+    write_u32_at(cmd + 28, 0u32);
+    write_u32_at(cmd + 32, 64u32);
+    write_u32_at(cmd + 36, 64u32);
+    write_u64_at(cmd + 40, 0u64);
+    write_u32_at(cmd + 48, 10u32);
+    if gpu_cmd(pe, 56, 24) != 4352 {
+        return false;
+    }
+    st_set(pe, PE_CUR_OK, 1);
+    let cx = st_get(pe, PE_GPU_W) / 2;
+    let cy2 = st_get(pe, PE_GPU_H) / 2;
+    if gpu_cursor_cmd(pe, 768u32, cx, cy2) {
+        st_set(pe, PE_CUR_X, cx);
+        st_set(pe, PE_CUR_Y, cy2);
+        return true;
+    }
+    st_set(pe, PE_CUR_OK, 0);
+    false
+}
+
+// ---- virgl (3D) probe ----
+// Only when VIRTIO_GPU_F_VIRGL was offered and accepted
+// (QEMU virtio-gpu-gl-pci + a GL display backend; plain
+// virtio-gpu-pci never offers it). Proves the first steps:
+// GET_CAPSET_INFO, GET_CAPSET, CTX_CREATE, RESOURCE_CREATE_3D
+// + attach backing + CTX_ATTACH_RESOURCE, then tears the
+// probe context down so 2D scanout is untouched. SUBMIT_3D
+// rendering (virgl command stream + TGSI shaders) is the
+// next step and is NOT claimed here. On this host QEMU's
+// virglrenderer has no /dev/dri, so even a working probe
+// renders on host CPU (llvmpipe/surfaceless), not a real GPU;
+// on real hardware the same protocol reaches the host GPU
+// through the hypervisor, never a guest GPU driver.
+fn gpu_virgl_probe(pe: usize, pmm: &mut Pmm) {
+    st_set(pe, PE_GPU_CURDEV, 0);
+    if st_get(pe, PE_GPU_ACCEPTED) & 1 == 0 {
+        return;
+    }
+    // GET_CAPSET_INFO (0x0108), index 0.
+    let cmd = gpu_hdr(pe, 264u32);
+    write_u32_at(cmd + 24, 0u32);
+    if gpu_cmd(pe, 32, 40) != 4354 {
+        // 0x1102 OK_CAPSET_INFO
+        return;
+    }
+    let resp = st_get(pe, PE_GPU_RESP);
+    let capset_id = read_u32_at(resp + 24) as usize;
+    let capset_ver = read_u32_at(resp + 28) as usize;
+    let capset_size = read_u32_at(resp + 32) as usize;
+    st_set(pe, PE_VIRGL_CAPSET, capset_id);
+    st_set(pe, PE_VIRGL_CAPSIZE, capset_size);
+    if capset_id != 1 || capset_size == 0 || capset_size > 4096 {
+        return;
+    }
+    // GET_CAPSET (0x0109): response is hdr + capset blob; the
+    // resp page holds it (size checked above).
+    let cmd = gpu_hdr(pe, 265u32);
+    write_u32_at(cmd + 24, capset_id as u32);
+    write_u32_at(cmd + 28, capset_ver as u32);
+    if gpu_cmd(pe, 32, 24usize + capset_size) != 4355 {
+        // 0x1103 OK_CAPSET
+        return;
+    }
+    // CTX_CREATE (0x0200), ctx 1, debug name "feros-probe".
+    let cmd = gpu_hdr(pe, 512u32);
+    write_u32_at(cmd + 4, 0u32); // flags
+    write_u64_at(cmd + 8, 0u64); // fence id
+    write_u32_at(cmd + 16, 1u32); // ctx_id
+    write_u32_at(cmd + 24, 11u32); // nlen
+    write_u32_at(cmd + 28, 0u32); // context_init
+    // "feros-probe" little-endian.
+    write_u32_at(cmd + 32, 1869768038u32);
+    write_u32_at(cmd + 36, 1919954291u32);
+    write_u32_at(cmd + 40, 6644335u32);
+    if gpu_cmd(pe, 96, 24) != 4352 {
+        return;
+    }
+    // RESOURCE_CREATE_3D (0x0204): 64x64 texture, renderable.
+    let cmd = gpu_hdr(pe, 516u32);
+    write_u32_at(cmd + 16, 1u32); // ctx_id
+    write_u32_at(cmd + 24, 20u32); // resource id
+    write_u32_at(cmd + 28, 2u32); // target PIPE_TEXTURE_2D
+    write_u32_at(cmd + 32, 1u32); // format B8G8R8A8_UNORM
+    write_u32_at(cmd + 36, 10u32); // bind: render target|sampler
+    write_u32_at(cmd + 40, 64u32); // width
+    write_u32_at(cmd + 44, 64u32); // height
+    write_u32_at(cmd + 48, 1u32); // depth
+    write_u32_at(cmd + 52, 1u32); // array_size
+    if gpu_cmd(pe, 72, 24) != 4352 {
+        let _d = gpu_hdr(pe, 513u32);
+        write_u32_at(st_get(pe, PE_GPU_CMD) + 16, 1u32);
+        let _r = gpu_cmd(pe, 24, 24);
+        return;
+    }
+    let backing = pmm.alloc_pages(4);
+    if backing != 0 {
+        let cmd = gpu_hdr(pe, 262u32); // ATTACH_BACKING
+        write_u32_at(cmd + 24, 20u32);
+        write_u32_at(cmd + 28, 1u32);
+        write_u64_at(cmd + 32, backing as u64);
+        write_u32_at(cmd + 40, 16384u32);
+        let _a = gpu_cmd(pe, 48, 24);
+    }
+    let cmd = gpu_hdr(pe, 514u32); // CTX_ATTACH_RESOURCE
+    write_u32_at(cmd + 16, 1u32);
+    write_u32_at(cmd + 24, 20u32);
+    let attach_ok = gpu_cmd(pe, 32, 24) == 4352;
+    // Tear down: detach, unref, destroy context.
+    let cmd = gpu_hdr(pe, 515u32); // CTX_DETACH_RESOURCE
+    write_u32_at(cmd + 16, 1u32);
+    write_u32_at(cmd + 24, 20u32);
+    let _d1 = gpu_cmd(pe, 32, 24);
+    let cmd = gpu_hdr(pe, 258u32); // RESOURCE_UNREF
+    write_u32_at(cmd + 24, 20u32);
+    let _d2 = gpu_cmd(pe, 32, 24);
+    let cmd = gpu_hdr(pe, 513u32); // CTX_DESTROY
+    write_u32_at(cmd + 16, 1u32);
+    let _d3 = gpu_cmd(pe, 24, 24);
+    if attach_ok {
+        st_set(pe, PE_VIRGL_CTX_OK, 1);
+    }
+}
+
+// ---- Accel command list (SYS_GPU op 9) ----
+// Batched fill / blit / alpha-fill / scaled-blit over a
+// display backing, executed by the kernel on the backing
+// pages and presented by the host transfer+flush path. This
+// is a command-submission API, not a claim that virtio-gpu
+// 2D executes these on a GPU (it has no such commands; see
+// header). It exists so the compositor submits one batch
+// instead of per-pixel guest loops + per-rect syscalls, and
+// so a future virgl SUBMIT_3D backend can take the same list.
+// Entry: 8 words op, x, y, w, h, arg0, arg1, arg2; x carries
+// disp in bit 32. Ops: 1 fill (arg0 colour), 2 blit within
+// the same backing (arg0/arg1 src x/y), 3 alpha fill (arg0
+// colour, arg1 alpha 0..255), 4 scaled blit (arg0/arg1 src
+// x/y, arg2 src w|h<<16). All rects clipped to the display.
+fn gpu_accel_entry(pe: usize, e: usize) -> bool {
+    let op = read_u64_at(e) as usize;
+    let xw = read_u64_at(e + 8) as usize;
+    let disp = (xw >> 32) & 1;
+    let x = xw & 4294967295;
+    let y = read_u64_at(e + 16) as usize;
+    let w = read_u64_at(e + 24) as usize;
+    let h = read_u64_at(e + 32) as usize;
+    let a0 = read_u64_at(e + 40) as usize;
+    let a1 = read_u64_at(e + 48) as usize;
+    let a2 = read_u64_at(e + 56) as usize;
+    let dw = gpu_disp_w(pe, disp);
+    let dh = gpu_disp_h(pe, disp);
+    if dw == 0 || x >= dw || y >= dh || w == 0 || h == 0 {
+        return false;
+    }
+    let cw = if x + w > dw { dw - x } else { w };
+    let ch = if y + h > dh { dh - y } else { h };
+    let fb = if disp == 1 {
+        st_get(pe, PE_FB2_PHYS)
+    } else {
+        st_get(pe, PE_FB_PHYS)
+    };
+    if fb == 0 {
+        return false;
+    }
+    if op == 1 {
+        let c = (a0 & 4294967295) as u32;
+        let pair = (c as u64) | ((c as u64) << 32);
+        let mut yy: usize = 0;
+        while yy < ch {
+            let row = fb + ((y + yy) * dw + x) * 4;
+            let mut xx: usize = 0;
+            if x % 2 == 0 {
+                while xx + 1 < cw {
+                    write_u64_at(row + xx * 4, pair);
+                    xx += 2;
+                }
+            }
+            while xx < cw {
+                write_u32_at(row + xx * 4, c);
+                xx += 1;
+            }
+            yy += 1;
+        }
+        return true;
+    }
+    if op == 3 {
+        let alpha = if a1 > 255 { 255usize } else { a1 };
+        let fg = a0 & 4294967295;
+        let mut yy: usize = 0;
+        while yy < ch {
+            let row = fb + ((y + yy) * dw + x) * 4;
+            let mut xx: usize = 0;
+            while xx < cw {
+                let bg = read_u32_at(row + xx * 4) as usize;
+                let rb = (((fg & 16711935) * alpha)
+                    + ((bg & 16711935) * (255usize - alpha))) / 255;
+                let g = (((fg & 65280) * alpha)
+                    + ((bg & 65280) * (255usize - alpha))) / 255;
+                write_u32_at(
+                    row + xx * 4,
+                    ((rb & 16711935) | (g & 65280)) as u32,
+                );
+                xx += 1;
+            }
+            yy += 1;
+        }
+        return true;
+    }
+    if op == 2 || op == 4 {
+        let sx0 = a0;
+        let sy0 = a1;
+        let sw = if op == 2 { cw } else { a2 & 65535 };
+        let sh = if op == 2 { ch } else { (a2 >> 16) & 65535 };
+        if sw == 0 || sh == 0 || sx0 >= dw || sy0 >= dh {
+            return false;
+        }
+        // Snapshot the source when it overlaps the dest so a
+        // move does not smear (only same-backing blits exist).
+        let overlap = sx0 < x + cw && x < sx0 + sw
+            && sy0 < y + ch && y < sy0 + sh;
+        let mut yy: usize = 0;
+        while yy < ch {
+            let sy = sy0 + yy * sh / ch;
+            if sy >= dh {
+                break;
+            }
+            // Bottom-up when moving down over itself.
+            let dy = if overlap && y > sy0 { ch - 1 - yy } else { yy };
+            let syy = sy0 + dy * sh / ch;
+            if syy >= dh {
+                yy += 1;
+                continue;
+            }
+            let srow = fb + (syy * dw) * 4;
+            let drow = fb + ((y + dy) * dw + x) * 4;
+            if op == 2 && sx0 % 2 == 0 && x % 2 == 0 {
+                let mut xx: usize = 0;
+                while xx + 1 < cw && sx0 + xx + 1 < dw {
+                    let pair = read_u64_at(srow + (sx0 + xx) * 4);
+                    write_u64_at(drow + xx * 4, pair);
+                    xx += 2;
+                }
+                while xx < cw && sx0 + xx < dw {
+                    let c = read_u32_at(srow + (sx0 + xx) * 4);
+                    write_u32_at(drow + xx * 4, c);
+                    xx += 1;
+                }
+            } else {
+                let mut xx: usize = 0;
+                while xx < cw {
+                    let sx = sx0 + xx * sw / cw;
+                    if sx >= dw {
+                        break;
+                    }
+                    let c = read_u32_at(srow + sx * 4);
+                    write_u32_at(drow + xx * 4, c);
+                    xx += 1;
+                }
+            }
+            yy += 1;
+        }
+        return true;
+    }
+    false
+}
+
 // SYS_GPU ops: 0 info (buf gets 10 words: w,h,pref_w,pref_h,
 // flushes,count,w2,h2,pref_w2,pref_h2), 1 map+claim framebuffers
 // at USER_FB_ADDR / USER_FB2_ADDR (root only; one owner — the
@@ -748,6 +1238,17 @@ fn gpu_init(pe: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
 // mode (a = w|h<<16|disp<<32; owner only, never above native),
 // 5 modes query (a = buf, b = disp; buf gets count then w,h
 // pairs of allowed modes, native first).
+// Quality-desktop GPU track: 6 caps (a = buf, 12 words:
+// features_offered, features_accepted, virgl, cursor_ok,
+// capset_id, capset_max_size, virgl_ctx_ok, flushes,
+// cursor_moves, present_batches, accel_ops, kind), 7 hardware
+// cursor move (a = x|y<<16, owner only; ERR_NODEV when the
+// cursor plane is unavailable, e.g. GOP — caller falls back
+// to a software cursor), 8 present batch (a = buf of b<=8
+// entries, 4 words each x|disp<<32,y,w,h; owner only: host
+// TRANSFER for every rect, then one host FLUSH of the union
+// per display), 9 accel command list (a = buf of b<=16
+// entries, 8 words each; see gpu_accel_entry; owner only).
 fn kern_gpu(sched: usize, op: usize, a: usize, b: usize) -> i64 {
     let drv = st_get(sched, ST_DRV);
     let pe = pe_state(drv);
@@ -897,6 +1398,170 @@ fn kern_gpu(sched: usize, op: usize, a: usize, b: usize) -> i64 {
         }
         write_u64_at(a, n as u64);
         return n as i64;
+    }
+    if op == 6 {
+        if !user_ptr_ok(sched, a, 96) {
+            return ERR_EFAULT;
+        }
+        write_u64_at(a, st_get(pe, PE_GPU_FEATURES) as u64);
+        write_u64_at(a + 8, st_get(pe, PE_GPU_ACCEPTED) as u64);
+        write_u64_at(a + 16, (st_get(pe, PE_GPU_ACCEPTED) & 1) as u64);
+        write_u64_at(a + 24, st_get(pe, PE_CUR_OK) as u64);
+        write_u64_at(a + 32, st_get(pe, PE_VIRGL_CAPSET) as u64);
+        write_u64_at(a + 40, st_get(pe, PE_VIRGL_CAPSIZE) as u64);
+        write_u64_at(a + 48, st_get(pe, PE_VIRGL_CTX_OK) as u64);
+        write_u64_at(a + 56, st_get(pe, PE_GPU_FLUSHES) as u64);
+        write_u64_at(a + 64, st_get(pe, PE_CUR_MOVES) as u64);
+        write_u64_at(a + 72, st_get(pe, PE_GPU_BATCHES) as u64);
+        write_u64_at(a + 80, st_get(pe, PE_GPU_ACCEL_OPS) as u64);
+        write_u64_at(a + 88, st_get(pe, PE_GPU_KIND) as u64);
+        return 0;
+    }
+    if op == 7 {
+        if st_get(pe, PE_FB_OWNER) != cur + 1 {
+            return ERR_PERM;
+        }
+        if st_get(pe, PE_GPU_KIND) == 1 || st_get(pe, PE_CUR_OK) != 1 {
+            return ERR_NODEV;
+        }
+        let x = a & 65535;
+        let y = (a >> 16) & 65535;
+        if x >= gpu_disp_w(pe, 0) || y >= gpu_disp_h(pe, 0) {
+            return ERR_EINVAL;
+        }
+        if gpu_cursor_move(pe, x, y) {
+            return 0;
+        }
+        return ERR_EIO;
+    }
+    if op == 8 {
+        if st_get(pe, PE_FB_OWNER) != cur + 1 {
+            return ERR_PERM;
+        }
+        if b == 0 || b > 8 || !user_ptr_ok(sched, a, b * 32) {
+            return ERR_EINVAL;
+        }
+        // Transfer every rect first, flush the union per
+        // display once (host presents once per display).
+        let mut ux: [usize; 2] = [0usize, 0usize];
+        let mut uy: [usize; 2] = [0usize, 0usize];
+        let mut ux1: [usize; 2] = [0usize, 0usize];
+        let mut uy1: [usize; 2] = [0usize, 0usize];
+        let mut seen: [usize; 2] = [0usize, 0usize];
+        let mut i: usize = 0;
+        while i < b {
+            let e = a + i * 32;
+            let xw = read_u64_at(e) as usize;
+            let disp = (xw >> 32) & 1;
+            let x = xw & 65535;
+            let y = read_u64_at(e + 8) as usize & 65535;
+            let w = read_u64_at(e + 16) as usize & 65535;
+            let h = read_u64_at(e + 24) as usize & 65535;
+            if w == 0 || h == 0 || x + w > gpu_disp_w(pe, disp)
+                || y + h > gpu_disp_h(pe, disp)
+            {
+                return ERR_EINVAL;
+            }
+            if seen[disp] == 0 {
+                ux[disp] = x;
+                uy[disp] = y;
+                ux1[disp] = x + w;
+                uy1[disp] = y + h;
+                seen[disp] = 1;
+            } else {
+                if x < ux[disp] { ux[disp] = x; }
+                if y < uy[disp] { uy[disp] = y; }
+                if x + w > ux1[disp] { ux1[disp] = x + w; }
+                if y + h > uy1[disp] { uy1[disp] = y + h; }
+            }
+            i += 1;
+        }
+        // gpu_flush_rect_disp does transfer+flush per rect;
+        // for a batch the flush of the union after all
+        // transfers is the present. Reuse it per rect only
+        // on GOP (CPU copy, no host resource); on virtio-gpu
+        // transfer each rect, then flush unions.
+        if st_get(pe, PE_GPU_KIND) == 1 {
+            i = 0;
+            while i < b {
+                let e = a + i * 32;
+                let xw = read_u64_at(e) as usize;
+                let _f = gpu_flush_rect_disp(
+                    pe,
+                    (xw >> 32) & 1,
+                    xw & 65535,
+                    read_u64_at(e + 8) as usize & 65535,
+                    read_u64_at(e + 16) as usize & 65535,
+                    read_u64_at(e + 24) as usize & 65535,
+                );
+                i += 1;
+            }
+            st_set(pe, PE_GPU_BATCHES, st_get(pe, PE_GPU_BATCHES) + 1);
+            return 0;
+        }
+        i = 0;
+        while i < b {
+            let e = a + i * 32;
+            let xw = read_u64_at(e) as usize;
+            let disp = (xw >> 32) & 1;
+            let x = xw & 65535;
+            let y = read_u64_at(e + 8) as usize & 65535;
+            let w = read_u64_at(e + 16) as usize & 65535;
+            let h = read_u64_at(e + 24) as usize & 65535;
+            st_set(pe, PE_GPU_CURDEV, if disp == 1 && st_get(pe, PE_GPU2_OK) == 1 { 1 } else { 0 });
+            let cmd = gpu_hdr(pe, 261u32); // TRANSFER_TO_HOST_2D
+            write_u32_at(cmd + 24, x as u32);
+            write_u32_at(cmd + 28, y as u32);
+            write_u32_at(cmd + 32, w as u32);
+            write_u32_at(cmd + 36, h as u32);
+            write_u64_at(cmd + 40, ((y * gpu_disp_w(pe, disp) + x) * 4) as u64);
+            write_u32_at(cmd + 48, gpu_disp_res(pe, disp) as u32);
+            if gpu_cmd(pe, 56, 24) != 4352 {
+                return ERR_EIO;
+            }
+            i += 1;
+        }
+        let mut disp: usize = 0;
+        while disp < 2 {
+            if seen[disp] == 1 {
+                st_set(pe, PE_GPU_CURDEV, if disp == 1 && st_get(pe, PE_GPU2_OK) == 1 { 1 } else { 0 });
+                let cmd = gpu_hdr(pe, 260u32); // RESOURCE_FLUSH
+                write_u32_at(cmd + 24, ux[disp] as u32);
+                write_u32_at(cmd + 28, uy[disp] as u32);
+                write_u32_at(cmd + 32, (ux1[disp] - ux[disp]) as u32);
+                write_u32_at(cmd + 36, (uy1[disp] - uy[disp]) as u32);
+                write_u32_at(cmd + 40, gpu_disp_res(pe, disp) as u32);
+                if gpu_cmd(pe, 48, 24) != 4352 {
+                    return ERR_EIO;
+                }
+                st_set(pe, PE_GPU_FLUSHES, st_get(pe, PE_GPU_FLUSHES) + 1);
+            }
+            disp += 1;
+        }
+        st_set(pe, PE_GPU_BATCHES, st_get(pe, PE_GPU_BATCHES) + 1);
+        return 0;
+    }
+    if op == 9 {
+        if st_get(pe, PE_FB_OWNER) != cur + 1 {
+            return ERR_PERM;
+        }
+        if b == 0 || b > 16 || !user_ptr_ok(sched, a, b * 64) {
+            return ERR_EINVAL;
+        }
+        let mut done: usize = 0;
+        let mut i: usize = 0;
+        while i < b {
+            if gpu_accel_entry(pe, a + i * 64) {
+                done += 1;
+            }
+            i += 1;
+        }
+        st_set(
+            pe,
+            PE_GPU_ACCEL_OPS,
+            st_get(pe, PE_GPU_ACCEL_OPS) + done,
+        );
+        return done as i64;
     }
     if op == 3 {
         if st_get(pe, PE_FB_OWNER) == cur + 1 {

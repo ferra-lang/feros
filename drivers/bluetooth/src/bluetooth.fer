@@ -1,0 +1,584 @@
+// ---- Track 4: Bluetooth groundwork (quality-desktop wave) ----
+// QEMU 8.2 offers no Bluetooth device at all (checked
+// 2026-12-15: no virtio-bluetooth, no usb-bt in
+// `qemu -device help`; the old BlueZ emulated HCI was removed
+// from QEMU years ago), so there is no controller to drive
+// yet. This fragment is therefore, plainly:
+//   * a probe for a virtio-bluetooth device (virtio type 40,
+//     PCI 1AF4:1068) and PCI class 0D:11 Bluetooth, which
+//     reports present=0 in QEMU (USB Bluetooth class E0:01
+//     cannot be probed yet: the xHCI driver enumerates HID
+//     only and has no bulk/isochronous transfers); and
+//   * an HCI H4 transport skeleton (command builder, event
+//     and Command Complete parsers, LE Advertising Report
+//     parser, ACL header build/parse and fragment reassembly)
+//     exercised by a synthetic-packet self-test at boot.
+// No controller driver, L2CAP, SMP, ATT/GATT or profiles
+// exist yet; `bt scan` returns ENODEV honestly. The full
+// stack design is docs/BLUETOOTH.md.
+//
+// State: words 140..159 of the shared hardware page (DRV_HW);
+// audio 72..119, wifi 120..139, power 160..199.
+const BT_PRESENT: usize = 140; // controller found
+const BT_KIND: usize = 141; // 0 none, 1 virtio-bluetooth, 2 pci
+const BT_DEV: usize = 142; // PCI slot (32 = none)
+const BT_TEST_PASS: usize = 143;
+const BT_TEST_TOTAL: usize = 144;
+const BT_SCRATCH: usize = 145; // self-test / reassembly page
+const BT_RX_PACKETS: usize = 146;
+const BT_RX_ERRORS: usize = 147;
+
+// HCI H4 packet types.
+const BT_H4_CMD: u8 = 1;
+const BT_H4_ACL: u8 = 2;
+const BT_H4_SCO: u8 = 3;
+const BT_H4_EVENT: u8 = 4;
+// Opcodes (OGF << 10 | OCF), decimal.
+const BT_OP_RESET: usize = 3075; // 0x0C03 HCI_Reset
+const BT_OP_LE_SET_SCAN_ENABLE: usize = 8204; // 0x200C
+
+fn bt_hw(drv: usize) -> usize {
+    if drv == 0 {
+        return 0;
+    }
+    st_get(drv, DRV_HW)
+}
+
+// ---- HCI H4 skeleton (pure, bounds-checked) ----
+
+// Build an HCI command packet: [0x01][opcode u16 LE]
+// [param_len u8][params]. Returns total length, 0 on bad
+// input (params > 255 or capacity < 4 + param_len).
+fn bt_hci_build_cmd(
+    buf: usize,
+    cap: usize,
+    opcode: usize,
+    params: usize,
+    param_len: usize,
+) -> usize {
+    if param_len > 255 || cap < param_len + 4 {
+        return 0;
+    }
+    write_u8_at(buf, BT_H4_CMD);
+    write_u8_at(buf + 1, (opcode & 255) as u8);
+    write_u8_at(buf + 2, ((opcode >> 8) & 255) as u8);
+    write_u8_at(buf + 3, param_len as u8);
+    let mut i: usize = 0;
+    while i < param_len {
+        write_u8_at(buf + 4 + i, read_u8_at(params + i));
+        i += 1;
+    }
+    param_len + 4
+}
+
+// Parse an HCI event packet header: [0x04][code][param_len]
+// [params]. On success out words: +0 code, +8 param_len,
+// +16 params offset (always 3). False when truncated or the
+// declared length overruns the buffer.
+fn bt_hci_parse_event(buf: usize, len: usize, out: usize) -> bool {
+    if len < 3 || read_u8_at(buf) != BT_H4_EVENT {
+        return false;
+    }
+    let plen = read_u8_at(buf + 2) as usize;
+    if plen + 3 > len {
+        return false;
+    }
+    write_u64_at(out, read_u8_at(buf + 1) as u64);
+    write_u64_at(out + 8, plen as u64);
+    write_u64_at(out + 16, 3u64);
+    true
+}
+
+// Parse a Command Complete event (code 0x0E): params are
+// [num_hci_cmd_packets u8][opcode u16 LE][return params].
+// Out words: +0 num packets, +8 opcode, +16 status (first
+// return byte, 255 when absent).
+fn bt_hci_parse_cmd_complete(
+    buf: usize,
+    len: usize,
+    out: usize,
+) -> bool {
+    let ev = out + 64;
+    if !bt_hci_parse_event(buf, len, ev) {
+        return false;
+    }
+    if read_u64_at(ev) != 14u64 {
+        return false; // not Command Complete
+    }
+    let plen = read_u64_at(ev + 8) as usize;
+    if plen < 3 {
+        return false;
+    }
+    write_u64_at(out, read_u8_at(buf + 3) as u64);
+    let opcode = (read_u8_at(buf + 4) as usize)
+        | ((read_u8_at(buf + 5) as usize) << 8);
+    write_u64_at(out + 8, opcode as u64);
+    if plen >= 4 {
+        write_u64_at(out + 16, read_u8_at(buf + 6) as u64);
+    } else {
+        write_u64_at(out + 16, 255u64);
+    }
+    true
+}
+
+// Parse the first report of an LE Advertising Report event
+// (LE Meta code 0x3E, subevent 0x02): params [subevent]
+// [num_reports][event_type][addr_type][addr 6][data_len]
+// [data][rssi]. Out: +0 event_type, +8 addr_type, +16 addr[6],
+// +24 data_len, +32 data offset in buf, +40 rssi (raw byte),
+// +48 num_reports. Bounds-checked throughout.
+fn bt_hci_parse_le_adv(buf: usize, len: usize, out: usize) -> bool {
+    let ev = out + 64;
+    if !bt_hci_parse_event(buf, len, ev) {
+        return false;
+    }
+    if read_u64_at(ev) != 62u64 {
+        return false; // not LE Meta
+    }
+    let plen = read_u64_at(ev + 8) as usize;
+    // params start at buf+3: subevent, num_reports, then the
+    // fixed 9-byte report header before data.
+    if plen < 11 {
+        return false;
+    }
+    if read_u8_at(buf + 3) != 2u8 {
+        return false; // not Advertising Report subevent
+    }
+    let num = read_u8_at(buf + 4) as usize;
+    if num == 0 {
+        return false;
+    }
+    let data_len = read_u8_at(buf + 13) as usize;
+    // data at buf+14, rssi right after; both inside params.
+    if data_len + 12 > plen {
+        return false;
+    }
+    write_u64_at(out, read_u8_at(buf + 5) as u64);
+    write_u64_at(out + 8, read_u8_at(buf + 6) as u64);
+    let mut i: usize = 0;
+    while i < 6 {
+        write_u8_at(out + 16 + i, read_u8_at(buf + 7 + i));
+        i += 1;
+    }
+    write_u64_at(out + 24, data_len as u64);
+    write_u64_at(out + 32, 14u64);
+    write_u64_at(out + 40, read_u8_at(buf + 14 + data_len) as u64);
+    write_u64_at(out + 48, num as u64);
+    true
+}
+
+// ACL data packet header: [0x02][handle | pb<<12 | bc<<14
+// u16 LE][data_len u16 LE][data]. PB: 0 first non-flushable,
+// 1 continuing, 2 first flushable. Build returns total length.
+fn bt_acl_build(
+    buf: usize,
+    cap: usize,
+    handle: usize,
+    pb: usize,
+    data: usize,
+    data_len: usize,
+) -> usize {
+    if handle > 4095 || pb > 3 || data_len > 65535 {
+        return 0;
+    }
+    if cap < data_len + 5 {
+        return 0;
+    }
+    let hf = handle | (pb << 12);
+    write_u8_at(buf, BT_H4_ACL);
+    write_u8_at(buf + 1, (hf & 255) as u8);
+    write_u8_at(buf + 2, ((hf >> 8) & 255) as u8);
+    write_u8_at(buf + 3, (data_len & 255) as u8);
+    write_u8_at(buf + 4, ((data_len >> 8) & 255) as u8);
+    let mut i: usize = 0;
+    while i < data_len {
+        write_u8_at(buf + 5 + i, read_u8_at(data + i));
+        i += 1;
+    }
+    data_len + 5
+}
+
+// Parse an ACL header. Out words: +0 handle, +8 pb, +16
+// data_len, +24 data offset (5). False when truncated.
+fn bt_acl_parse(buf: usize, len: usize, out: usize) -> bool {
+    if len < 5 || read_u8_at(buf) != BT_H4_ACL {
+        return false;
+    }
+    let hf = (read_u8_at(buf + 1) as usize)
+        | ((read_u8_at(buf + 2) as usize) << 8);
+    let dlen = (read_u8_at(buf + 3) as usize)
+        | ((read_u8_at(buf + 4) as usize) << 8);
+    if dlen + 5 > len {
+        return false;
+    }
+    write_u64_at(out, (hf & 4095) as u64);
+    write_u64_at(out + 8, ((hf >> 12) & 3) as u64);
+    write_u64_at(out + 16, dlen as u64);
+    write_u64_at(out + 24, 5u64);
+    true
+}
+
+// ACL reassembly for one handle: state page layout +0 handle,
+// +8 expected L2CAP length (payload incl. 4-byte L2CAP header,
+// 0 = idle), +16 have, +24 channel id, +64 payload buffer
+// (max 512). Feed one ACL packet; returns 1 when a complete
+// L2CAP payload is ready, 0 when more fragments are needed,
+// -1 on protocol error (state reset). L2CAP header in the
+// first fragment: [len u16 LE][cid u16 LE].
+fn bt_acl_reassemble(state: usize, buf: usize, len: usize) -> i64 {
+    let hdr = state + 768;
+    if !bt_acl_parse(buf, len, hdr) {
+        write_u64_at(state + 8, 0u64);
+        return -1;
+    }
+    let handle = read_u64_at(hdr) as usize;
+    let pb = read_u64_at(hdr + 8) as usize;
+    let dlen = read_u64_at(hdr + 16) as usize;
+    let data = buf + 5;
+    if pb == 0 || pb == 2 {
+        // First fragment: needs the 4-byte L2CAP header.
+        if dlen < 4 {
+            write_u64_at(state + 8, 0u64);
+            return -1;
+        }
+        let l2len = (read_u8_at(data) as usize)
+            | ((read_u8_at(data + 1) as usize) << 8);
+        let cid = (read_u8_at(data + 2) as usize)
+            | ((read_u8_at(data + 3) as usize) << 8);
+        if l2len + 4 > 512 {
+            write_u64_at(state + 8, 0u64);
+            return -1;
+        }
+        write_u64_at(state, handle as u64);
+        write_u64_at(state + 8, (l2len + 4) as u64);
+        write_u64_at(state + 24, cid as u64);
+        let mut i: usize = 0;
+        while i < dlen {
+            write_u8_at(state + 64 + i, read_u8_at(data + i));
+            i += 1;
+        }
+        write_u64_at(state + 16, dlen as u64);
+    } else {
+        // Continuing fragment for the tracked handle only.
+        if read_u64_at(state + 8) == 0u64
+            || read_u64_at(state) as usize != handle
+        {
+            return -1;
+        }
+        let have = read_u64_at(state + 16) as usize;
+        if have + dlen > 512 {
+            write_u64_at(state + 8, 0u64);
+            return -1;
+        }
+        let mut i: usize = 0;
+        while i < dlen {
+            write_u8_at(state + 64 + have + i, read_u8_at(data + i));
+            i += 1;
+        }
+        write_u64_at(state + 16, (have + dlen) as u64);
+    }
+    if read_u64_at(state + 16) >= read_u64_at(state + 8) {
+        1
+    } else {
+        0
+    }
+}
+
+// Synthetic-packet self-test. Returns (pass << 8) | total.
+fn bt_selftest(scratch: usize) -> usize {
+    let mut pass: usize = 0;
+    let mut total: usize = 0;
+    let pkt = scratch;
+    let out = scratch + 1024;
+    let params = scratch + 2048;
+    // 1. HCI_Reset command bytes: 01 03 0C 00.
+    total += 1;
+    let n = bt_hci_build_cmd(pkt, 64, BT_OP_RESET, params, 0);
+    if n == 4
+        && read_u8_at(pkt) == 1u8
+        && read_u8_at(pkt + 1) == 3u8
+        && read_u8_at(pkt + 2) == 12u8
+        && read_u8_at(pkt + 3) == 0u8
+    {
+        pass += 1;
+    }
+    // 2. Command with params + oversized param reject.
+    total += 1;
+    write_u8_at(params, 1u8); // scan enable
+    write_u8_at(params + 1, 0u8); // filter duplicates off
+    let n2 = bt_hci_build_cmd(
+        pkt,
+        64,
+        BT_OP_LE_SET_SCAN_ENABLE,
+        params,
+        2,
+    );
+    if n2 == 6
+        && read_u8_at(pkt + 1) == 12u8
+        && read_u8_at(pkt + 2) == 32u8
+        && read_u8_at(pkt + 4) == 1u8
+        && bt_hci_build_cmd(pkt, 64, BT_OP_RESET, params, 256) == 0
+        && bt_hci_build_cmd(pkt, 5, BT_OP_RESET, params, 2) == 0
+    {
+        pass += 1;
+    }
+    // 3. Command Complete for Reset, status 0:
+    //    04 0E 04 01 03 0C 00.
+    total += 1;
+    write_u8_at(pkt, 4u8);
+    write_u8_at(pkt + 1, 14u8);
+    write_u8_at(pkt + 2, 4u8);
+    write_u8_at(pkt + 3, 1u8);
+    write_u8_at(pkt + 4, 3u8);
+    write_u8_at(pkt + 5, 12u8);
+    write_u8_at(pkt + 6, 0u8);
+    if bt_hci_parse_cmd_complete(pkt, 7, out)
+        && read_u64_at(out) == 1u64
+        && read_u64_at(out + 8) == BT_OP_RESET as u64
+        && read_u64_at(out + 16) == 0u64
+    {
+        pass += 1;
+    }
+    // 4. Malformed events rejected: truncated, wrong type,
+    //    declared length overrun, wrong event code.
+    total += 1;
+    let bad1 = !bt_hci_parse_event(pkt, 2, out);
+    write_u8_at(pkt, 1u8);
+    let bad2 = !bt_hci_parse_event(pkt, 7, out);
+    write_u8_at(pkt, 4u8);
+    write_u8_at(pkt + 2, 200u8);
+    let bad3 = !bt_hci_parse_event(pkt, 7, out);
+    write_u8_at(pkt + 2, 4u8);
+    write_u8_at(pkt + 1, 15u8); // Command Status, not Complete
+    let bad4 = !bt_hci_parse_cmd_complete(pkt, 7, out);
+    if bad1 && bad2 && bad3 && bad4 {
+        pass += 1;
+    }
+    // 5. LE Advertising Report with a complete-local-name AD
+    //    structure "FerOS": 04 3E .. 02 01 00 00 addr[6]
+    //    data_len [05 09 F e r O S] rssi.
+    total += 1;
+    write_u8_at(pkt, 4u8);
+    write_u8_at(pkt + 1, 62u8); // LE Meta
+    write_u8_at(pkt + 3, 2u8); // Advertising Report
+    write_u8_at(pkt + 4, 1u8); // num reports
+    write_u8_at(pkt + 5, 0u8); // event type ADV_IND
+    write_u8_at(pkt + 6, 0u8); // public address
+    let mut i: usize = 0;
+    while i < 6 {
+        write_u8_at(pkt + 7 + i, (i + 161) as u8);
+        i += 1;
+    }
+    write_u8_at(pkt + 13, 7u8); // data length
+    write_u8_at(pkt + 14, 6u8); // AD len
+    write_u8_at(pkt + 15, 9u8); // AD type complete name
+    write_u8_at(pkt + 16, 70u8);
+    write_u8_at(pkt + 17, 101u8);
+    write_u8_at(pkt + 18, 114u8);
+    write_u8_at(pkt + 19, 79u8);
+    write_u8_at(pkt + 20, 83u8);
+    write_u8_at(pkt + 21, 196u8); // RSSI -60 raw
+    write_u8_at(pkt + 2, 19u8); // param len = 19
+    if bt_hci_parse_le_adv(pkt, 22, out)
+        && read_u64_at(out + 24) == 7u64
+        && read_u8_at(pkt + 16) == 70u8
+        && read_u64_at(out + 40) == 196u64
+        && read_u8_at(out + 16) == 161u8
+        && read_u64_at(out + 48) == 1u64
+    {
+        pass += 1;
+    }
+    // 6. LE adv malformed: data length overrun, wrong subevent.
+    total += 1;
+    write_u8_at(pkt + 13, 250u8);
+    let bad5 = !bt_hci_parse_le_adv(pkt, 22, out);
+    write_u8_at(pkt + 13, 7u8);
+    write_u8_at(pkt + 3, 1u8); // Connection Complete subevent
+    let bad6 = !bt_hci_parse_le_adv(pkt, 22, out);
+    write_u8_at(pkt + 3, 2u8);
+    if bad5 && bad6 {
+        pass += 1;
+    }
+    // 7. ACL build/parse roundtrip.
+    total += 1;
+    i = 0;
+    while i < 8 {
+        write_u8_at(params + i, (i + 65) as u8);
+        i += 1;
+    }
+    let an = bt_acl_build(pkt, 64, 65, 2, params, 8);
+    if an == 13
+        && bt_acl_parse(pkt, an, out)
+        && read_u64_at(out) == 65u64
+        && read_u64_at(out + 8) == 2u64
+        && read_u64_at(out + 16) == 8u64
+        && read_u8_at(pkt + 5) == 65u8
+    {
+        pass += 1;
+    }
+    // 8. ACL reassembly: L2CAP payload 10 bytes on CID 4,
+    //    split 8 + 6 across two fragments.
+    total += 1;
+    let state = scratch + 3072;
+    i = 0;
+    while i < 1024 {
+        write_u8_at(state + i, 0u8);
+        i += 1;
+    }
+    // First fragment data: L2CAP hdr len=10 cid=4 + 4 payload.
+    write_u8_at(params, 10u8);
+    write_u8_at(params + 1, 0u8);
+    write_u8_at(params + 2, 4u8);
+    write_u8_at(params + 3, 0u8);
+    i = 0;
+    while i < 4 {
+        write_u8_at(params + 4 + i, (i + 97) as u8);
+        i += 1;
+    }
+    let f1 = bt_acl_build(pkt, 64, 65, 2, params, 8);
+    let r1 = bt_acl_reassemble(state, pkt, f1);
+    i = 0;
+    while i < 6 {
+        write_u8_at(params + i, (i + 101) as u8);
+        i += 1;
+    }
+    let f2 = bt_acl_build(pkt, 64, 65, 1, params, 6);
+    let r2 = bt_acl_reassemble(state, pkt, f2);
+    if r1 == 0
+        && r2 == 1
+        && read_u64_at(state + 24) == 4u64
+        && read_u64_at(state + 16) == 14u64
+        && read_u8_at(state + 64 + 4) == 97u8
+        && read_u8_at(state + 64 + 13) == 106u8
+    {
+        pass += 1;
+    }
+    // 9. Reassembly errors: continuing fragment with no first,
+    //    wrong handle, truncated ACL.
+    total += 1;
+    write_u64_at(state + 8, 0u64);
+    let e1 = bt_acl_reassemble(state, pkt, f2) == -1;
+    let f3 = bt_acl_build(pkt, 64, 66, 1, params, 6);
+    write_u64_at(state, 65u64);
+    write_u64_at(state + 8, 14u64);
+    write_u64_at(state + 16, 8u64);
+    let e2 = bt_acl_reassemble(state, pkt, f3) == -1;
+    let e3 = !bt_acl_parse(pkt, 4, out);
+    if e1 && e2 && e3 {
+        pass += 1;
+    }
+    let r = (pass << 8) | total;
+    r
+}
+
+// Probe: virtio-bluetooth (1AF4:1068, virtio type 40) or PCI
+// class 0D:11. Bus 0 / function 0. Returns the slot or 32 and
+// records the kind in hw.
+fn bt_pci_probe(hw: usize) -> usize {
+    let mut dev: usize = 0;
+    while dev < 32 {
+        let id = pci_read(0, dev, 0, 0);
+        if id != 4294967295u32 {
+            let vendor = (id & 65535u32) as usize;
+            let device = (id >> 16) as usize;
+            let c = pci_read(0, dev, 0, 8) >> 8;
+            let class = ((c >> 16) & 255u32) as usize;
+            let subclass = ((c >> 8) & 255u32) as usize;
+            if vendor == 6900 && device == 4200 {
+                // 0x1AF4:0x1068 virtio-bluetooth
+                st_set(hw, BT_KIND, 1);
+                return dev;
+            }
+            if class == 13 && subclass == 17 {
+                st_set(hw, BT_KIND, 2);
+                return dev;
+            }
+        }
+        dev += 1;
+    }
+    32
+}
+
+fn bt_init(drv: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    let _pt = pt;
+    let hw = hw_ensure(drv, &mut *pmm);
+    if hw == 0 {
+        return false;
+    }
+    if st_get(hw, BT_SCRATCH) == 0 {
+        let scratch = pmm.alloc_pages(1);
+        if scratch == 0 {
+            return false;
+        }
+        zero_page(scratch);
+        st_set(hw, BT_SCRATCH, scratch);
+    }
+    let dev = bt_pci_probe(hw);
+    st_set(hw, BT_DEV, dev);
+    st_set(hw, BT_PRESENT, if dev < 32 { 1usize } else { 0usize });
+    let r = bt_selftest(st_get(hw, BT_SCRATCH));
+    st_set(hw, BT_TEST_PASS, r >> 8);
+    st_set(hw, BT_TEST_TOTAL, r & 255);
+    serial_write("bluetooth: ");
+    if dev < 32 {
+        serial_write("controller present dev=");
+        serial_write_dec(dev as u64);
+        serial_write(" (no HCI transport driver yet)");
+    } else {
+        serial_write("no device (QEMU offers no Bluetooth device)");
+    }
+    serial_write(" hci-selftest=");
+    serial_write_dec((r >> 8) as u64);
+    serial_write("/");
+    serial_write_dec((r & 255) as u64);
+    serial_write("\r\n");
+    dev < 32
+}
+
+// SYS_BT (54): bt(op, a, b)
+//   op 0: status snapshot into user buf a, len b (>= 96):
+//         12 u64 words present, kind, dev, test_pass,
+//         test_total, rx_packets, rx_errors, 0, 0, 0, 0, 0
+//   op 1: rerun HCI self-test, returns pass count
+//   op 2: LE scan (ENODEV when no controller, honestly)
+fn kern_bt(sched: usize, op: usize, a: usize, b: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let hw = bt_hw(drv);
+    if op == 0 {
+        if b < 96 || !user_ptr_ok(sched, a, 96) {
+            return ERR_EFAULT;
+        }
+        let mut i: usize = 0;
+        while i < 12 {
+            write_u64_at(a + i * 8, 0u64);
+            i += 1;
+        }
+        if hw == 0 {
+            return 0;
+        }
+        write_u64_at(a, st_get(hw, BT_PRESENT) as u64);
+        write_u64_at(a + 8, st_get(hw, BT_KIND) as u64);
+        write_u64_at(a + 16, st_get(hw, BT_DEV) as u64);
+        write_u64_at(a + 24, st_get(hw, BT_TEST_PASS) as u64);
+        write_u64_at(a + 32, st_get(hw, BT_TEST_TOTAL) as u64);
+        write_u64_at(a + 40, st_get(hw, BT_RX_PACKETS) as u64);
+        write_u64_at(a + 48, st_get(hw, BT_RX_ERRORS) as u64);
+        return 0;
+    }
+    if op == 1 {
+        if hw == 0 || st_get(hw, BT_SCRATCH) == 0 {
+            return ERR_NODEV;
+        }
+        let r = bt_selftest(st_get(hw, BT_SCRATCH));
+        st_set(hw, BT_TEST_PASS, r >> 8);
+        st_set(hw, BT_TEST_TOTAL, r & 255);
+        return (r >> 8) as i64;
+    }
+    if op == 2 {
+        if hw == 0 || st_get(hw, BT_PRESENT) == 0 {
+            return ERR_NODEV;
+        }
+        return ERR_ENOSYS; // HCI transport not built yet
+    }
+    ERR_EINVAL
+}

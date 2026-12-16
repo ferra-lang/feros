@@ -1,0 +1,103 @@
+// ---- /bin/wifi: Wi-Fi status (Track 4 groundwork) ----
+//   wifi status    controller presence + MAC self-test result
+//   wifi scan      scan for networks (ENODEV: QEMU has no
+//                  802.11 device and no chipset driver exists)
+//   wifi selftest  rerun the 802.11 MAC skeleton self-test
+// Kernel side: SYS_WIFI (53), drivers/wifi. See docs/WIFI.md.
+
+const SYS_WIFI: usize = 53;
+
+fn wf_word(buf: usize, i: usize) -> usize {
+    read_u64(buf + i * 8) as usize
+}
+
+fn wf_status(buf: usize) -> i64 {
+    sys_call(SYS_WIFI, 0, buf, 96)
+}
+
+fn wf_print(buf: usize) {
+    if wf_word(buf, 0) == 1 {
+        print_str("wifi: controller present dev=");
+        print_num(wf_word(buf, 1));
+        print_str(" vendor=");
+        print_num(wf_word(buf, 2));
+        print_str(" device=");
+        print_num(wf_word(buf, 3));
+        print_str(" (no chipset driver yet)\r\n");
+    } else {
+        print_str("wifi: no device (QEMU offers no 802.11 device; no chipset driver yet)\r\n");
+    }
+    print_str("wifi: state=");
+    print_num(wf_word(buf, 5));
+    print_str(" mac-selftest=");
+    print_num(wf_word(buf, 6));
+    print_str("/");
+    print_num(wf_word(buf, 7));
+    print_str(" scan-results=");
+    print_num(wf_word(buf, 8));
+    print_str("\r\n");
+}
+
+fn run() {
+    let buf = scratch();
+    if argc() < 2 {
+        if wf_status(buf) < 0 {
+            print_str("wifi: SYS_WIFI unavailable\r\n");
+            exit(1);
+        }
+        wf_print(buf);
+        exit(0);
+    }
+    let cmd = argv_ptr(1);
+    let clen = buf_len(cmd);
+    if buf_eq_str(cmd, clen, "status") {
+        if wf_status(buf) < 0 {
+            print_str("wifi: SYS_WIFI unavailable\r\n");
+            exit(1);
+        }
+        wf_print(buf);
+        exit(0);
+    }
+    if buf_eq_str(cmd, clen, "selftest") {
+        let r = sys_call(SYS_WIFI, 1, 0, 0);
+        if r < 0 {
+            print_str("wifi: selftest unavailable (");
+            print_i64(r);
+            print_str(")\r\n");
+            exit(1);
+        }
+        if wf_status(buf) >= 0 {
+            print_str("wifi: mac-selftest=");
+            print_num(wf_word(buf, 6));
+            print_str("/");
+            print_num(wf_word(buf, 7));
+            print_str("\r\n");
+        }
+        exit(0);
+    }
+    if buf_eq_str(cmd, clen, "scan") {
+        let r = sys_call(SYS_WIFI, 2, 0, 0);
+        if r < 0 {
+            print_str("wifi: scan unavailable: no Wi-Fi device (");
+            print_i64(r);
+            print_str(")\r\n");
+            exit(1);
+        }
+        print_str("wifi: scan started\r\n");
+        exit(0);
+    }
+    print_str("usage: wifi [status|scan|selftest]\r\n");
+    exit(1);
+}
+
+fn main() {
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut si: usize = 0;
+    while si < 1024 {
+        scratch_vec.push(0u64);
+        si += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    run();
+}

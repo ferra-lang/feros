@@ -1,0 +1,456 @@
+// ---- /bin/audio: sound control + playback (Track 4) ----
+//   audio status            device, stream, volume, counters
+//   audio volume <0-100>    master volume (kernel gain)
+//   audio mute|unmute
+//   audio tone [hz] [ms]    sine tone (default 440 Hz, 1000 ms)
+//   audio play <file.wav>   PCM S16 wav, mono/stereo, resampled
+//                           to the device rate (nearest sample);
+//                           same-format files stream in chunks,
+//                           converted files are capped at 256 KiB
+// Kernel side: SYS_AUDIO (51), drivers/audio. Playback format
+// is S16LE stereo at the device rate (48000, else 44100).
+
+const SYS_AUDIO: usize = 51;
+
+// PCM work buffer (64 KiB) address stashed in a scratch slot
+// the print helpers do not use (they use +6144 and up).
+fn pcm_buf() -> usize {
+    read_u64(scratch() + 5504) as usize
+}
+
+fn au_status(buf: usize) -> i64 {
+    sys_call(SYS_AUDIO, 0, buf, 128)
+}
+
+fn au_word(buf: usize, i: usize) -> usize {
+    read_u64(buf + i * 8) as usize
+}
+
+fn au_print_status(buf: usize) {
+    if au_word(buf, 0) == 1 {
+        print_str("audio: virtio-sound ready streams=");
+        print_num(au_word(buf, 2));
+        print_str(" out=");
+        print_num(au_word(buf, 3));
+        print_str(" rate=");
+        print_num(au_word(buf, 4));
+        print_str(" channels=");
+        print_num(au_word(buf, 5));
+        print_str(" jacks=");
+        print_num(au_word(buf, 14));
+        print_str("\r\n");
+    } else {
+        print_str("audio: no playback device (virtio-sound absent)\r\n");
+    }
+    if au_word(buf, 12) == 1 {
+        print_str("audio: intel-hda present codecs=0x");
+        // Codec mask is a small nibble; print as decimal bits.
+        print_num(au_word(buf, 13));
+        print_str(" (probe only, HDA playback not built yet)\r\n");
+    }
+    print_str("audio: volume=");
+    print_num(au_word(buf, 6));
+    print_str(" muted=");
+    print_num(au_word(buf, 7));
+    print_str(" started=");
+    print_num(au_word(buf, 8));
+    print_str(" frames=");
+    print_num(au_word(buf, 9));
+    print_str(" bytes=");
+    print_num(au_word(buf, 10));
+    print_str(" errors=");
+    print_num(au_word(buf, 11));
+    print_str("\r\n");
+}
+
+// Sine of a phase in [0, 65536) per cycle, result in
+// [-32767, 32767]. Quarter-wave Taylor in Q16 fixed point.
+fn sine_sample(phase: usize) -> i64 {
+    let quad = (phase >> 14) & 3;
+    let mut t = phase & 16383;
+    if quad == 1 || quad == 3 {
+        t = 16384usize - t;
+    }
+    // a = t/16384 * pi/2 in Q16 (pi/2 * 65536 = 102944).
+    let a: i64 = (t as i64) * 102944 / 16384;
+    let a2: i64 = a * a / 65536;
+    let a3: i64 = a2 * a / 65536;
+    let a5: i64 = a3 * a2 / 65536;
+    let s: i64 = (a - a3 / 6 + a5 / 120) * 32767 / 65536;
+    if quad >= 2 { 0i64 - s } else { s }
+}
+
+fn put_sample(buf: usize, off: usize, v: i64) {
+    let out = if v < 0 { (v + 65536) as usize } else { v as usize };
+    poke(buf, off, (out & 255) as u8);
+    poke(buf, off + 1, ((out >> 8) & 255) as u8);
+}
+
+fn au_write_all(buf: usize, len: usize) -> bool {
+    let mut done: usize = 0;
+    while done < len {
+        let mut chunk = len - done;
+        if chunk > 16384 {
+            chunk = 16384;
+        }
+        let r = sys_call(SYS_AUDIO, 3, buf + done, chunk);
+        if r < 0 {
+            print_str("audio: write failed (");
+            print_i64(r);
+            print_str(")\r\n");
+            return false;
+        }
+        done += r as usize;
+    }
+    true
+}
+
+fn au_tone(hz: usize, ms: usize, rate: usize) -> bool {
+    let buf = pcm_buf();
+    let total_frames = rate * ms / 1000;
+    let mut frame: usize = 0;
+    let mut phase: usize = 0;
+    let step = hz * 65536 / rate;
+    while frame < total_frames {
+        let mut n: usize = 0;
+        while n < 4096 && frame + n < total_frames {
+            // Short fade in/out (5 ms) to avoid clicks.
+            let pos = frame + n;
+            let fade = rate / 200;
+            let mut amp: i64 = 20000;
+            if pos < fade {
+                amp = amp * pos as i64 / fade as i64;
+            }
+            if total_frames - pos < fade {
+                amp = amp * (total_frames - pos) as i64 / fade as i64;
+            }
+            let s = sine_sample(phase) * amp / 32767;
+            put_sample(buf, n * 4, s);
+            put_sample(buf, n * 4 + 2, s);
+            phase = (phase + step) & 65535;
+            n += 1;
+        }
+        if !au_write_all(buf, n * 4) {
+            return false;
+        }
+        frame += n;
+    }
+    true
+}
+
+fn wav_u16(buf: usize, off: usize) -> usize {
+    peek(buf, off) as usize | ((peek(buf, off + 1) as usize) << 8)
+}
+
+fn wav_u32(buf: usize, off: usize) -> usize {
+    wav_u16(buf, off) | (wav_u16(buf, off + 2) << 16)
+}
+
+fn wav_tag(buf: usize, off: usize, tag: &str) -> bool {
+    let mut i: usize = 0;
+    while i < 4 {
+        if peek(buf, off + i) != tag[i] as u8 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Play a wav file. Returns process exit code.
+fn au_play(path: usize, rate: usize) -> usize {
+    let buf = pcm_buf();
+    let fd = open_path(path, OPEN_READ);
+    if fd < 0 {
+        print_str("audio: cannot open file\r\n");
+        return 1;
+    }
+    // Header probe: read up to 64 KiB, find fmt + data chunks.
+    let mut head: usize = 0;
+    while head < 65536 {
+        let n = sys_call(SYS_READ, fd as usize, buf + head, 65536usize - head);
+        if n == -11 {
+            sleep_ms(10);
+            continue;
+        }
+        if n <= 0 {
+            break;
+        }
+        head += n as usize;
+        if head >= 4096 {
+            break;
+        }
+    }
+    if head < 44 || !wav_tag(buf, 0, "RIFF") || !wav_tag(buf, 8, "WAVE") {
+        print_str("audio: not a RIFF/WAVE file\r\n");
+        let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+        return 1;
+    }
+    let mut channels: usize = 0;
+    let mut file_rate: usize = 0;
+    let mut bits: usize = 0;
+    let mut audio_fmt: usize = 0;
+    let mut data_off: usize = 0;
+    let mut data_len: usize = 0;
+    let mut off: usize = 12;
+    while off + 8 <= head {
+        let size = wav_u32(buf, off + 4);
+        if wav_tag(buf, off, "fmt ") && size >= 16 {
+            audio_fmt = wav_u16(buf, off + 8);
+            channels = wav_u16(buf, off + 10);
+            file_rate = wav_u32(buf, off + 12);
+            bits = wav_u16(buf, off + 22);
+        } else if wav_tag(buf, off, "data") {
+            data_off = off + 8;
+            data_len = size;
+            break;
+        }
+        off += size + 8 + (size & 1);
+    }
+    if channels == 0 || data_off == 0 || audio_fmt != 1 || bits != 16
+        || channels > 2 || file_rate < 4000 || file_rate > 192000
+    {
+        print_str("audio: unsupported wav (need PCM S16 mono/stereo)\r\n");
+        let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+        return 1;
+    }
+    print_str("audio: playing wav rate=");
+    print_num(file_rate);
+    print_str(" channels=");
+    print_num(channels);
+    print_str(" bytes=");
+    print_num(data_len);
+    print_str("\r\n");
+    let frame_bytes = channels * 2;
+    if channels == 2 && file_rate == rate {
+        // Same format as the device: stream the data chunk.
+        let mut left = data_len;
+        let mut avail = head - data_off;
+        if avail > left {
+            avail = left;
+        }
+        avail = avail - (avail % 4);
+        if avail > 0 && !au_write_all(buf + data_off, avail) {
+            let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+            return 1;
+        }
+        left -= avail;
+        while left >= 4 {
+            let mut want = left;
+            if want > 65536 {
+                want = 65536;
+            }
+            let mut got: usize = 0;
+            while got < want {
+                let n = sys_call(
+                    SYS_READ,
+                    fd as usize,
+                    buf + got,
+                    want - got,
+                );
+                if n == -11 {
+                    sleep_ms(10);
+                    continue;
+                }
+                if n <= 0 {
+                    break;
+                }
+                got += n as usize;
+            }
+            if got < 4 {
+                break;
+            }
+            let use_bytes = got - (got % 4);
+            if !au_write_all(buf, use_bytes) {
+                let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+                return 1;
+            }
+            left -= got;
+            if got < want {
+                break;
+            }
+        }
+        let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+        return 0;
+    }
+    // Convert path: whole data chunk in memory (<= 256 KiB
+    // file), nearest-sample resample + mono duplication.
+    if data_len > 262144usize - data_off {
+        print_str("audio: converted wav too large (256 KiB cap)\r\n");
+        let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+        return 1;
+    }
+    let total = data_off + data_len;
+    let mut have = head;
+    while have < total {
+        let n = sys_call(SYS_READ, fd as usize, buf + have, total - have);
+        if n == -11 {
+            sleep_ms(10);
+            continue;
+        }
+        if n <= 0 {
+            break;
+        }
+        have += n as usize;
+    }
+    let _c = sys_call(SYS_CLOSE, fd as usize, 0, 0);
+    let in_frames = (have - data_off) / frame_bytes;
+    let out_frames = in_frames * rate / file_rate;
+    // Convert into the second half of the buffer is unsafe when
+    // upsampling; convert in 4096-frame blocks from the source
+    // (source stays put, block output reuses the tail region
+    // past the file image when it fits, else a fresh pass with
+    // in-place compaction for downsampling). v1: output block
+    // buffer is the last 16 KiB of the 64 KiB work buffer and
+    // the file image is capped so they never overlap.
+    if total > 49152 {
+        print_str("audio: converted wav too large (48 KiB cap)\r\n");
+        return 1;
+    }
+    let out_buf = buf + 49152;
+    let mut done: usize = 0;
+    while done < out_frames {
+        let mut n: usize = 0;
+        while n < 4096 && done + n < out_frames {
+            let src = (done + n) * file_rate / rate;
+            let s_off = data_off + src * frame_bytes;
+            let l = get_i16(buf, s_off);
+            let r = if channels == 2 {
+                get_i16(buf, s_off + 2)
+            } else {
+                l
+            };
+            put_sample(out_buf, n * 4, l);
+            put_sample(out_buf, n * 4 + 2, r);
+            n += 1;
+        }
+        if !au_write_all(out_buf, n * 4) {
+            return 1;
+        }
+        done += n;
+    }
+    0
+}
+
+fn run() {
+    let buf = scratch();
+    if argc() < 2 {
+        if au_status(buf) < 0 {
+            print_str("audio: SYS_AUDIO unavailable\r\n");
+            exit(1);
+        }
+        au_print_status(buf);
+        exit(0);
+    }
+    let cmd = argv_ptr(1);
+    let clen = buf_len(cmd);
+    if buf_eq_str(cmd, clen, "status") {
+        if au_status(buf) < 0 {
+            print_str("audio: SYS_AUDIO unavailable\r\n");
+            exit(1);
+        }
+        au_print_status(buf);
+        exit(0);
+    }
+    if buf_eq_str(cmd, clen, "volume") {
+        if argc() < 3 {
+            print_str("usage: audio volume <0-100>\r\n");
+            exit(1);
+        }
+        let v = parse_num(argv_ptr(2), buf_len(argv_ptr(2)));
+        let r = sys_call(SYS_AUDIO, 1, v, 0);
+        if r < 0 {
+            print_str("audio: volume must be 0-100\r\n");
+            exit(1);
+        }
+        print_str("audio: volume=");
+        print_num(v);
+        print_str("\r\n");
+        exit(0);
+    }
+    if buf_eq_str(cmd, clen, "mute") || buf_eq_str(cmd, clen, "unmute") {
+        let m = if buf_eq_str(cmd, clen, "mute") { 1usize } else { 0usize };
+        let r = sys_call(SYS_AUDIO, 2, m, 0);
+        if r < 0 {
+            print_str("audio: mute failed\r\n");
+            exit(1);
+        }
+        print_str(if m == 1 {
+            "audio: muted\r\n"
+        } else {
+            "audio: unmuted\r\n"
+        });
+        exit(0);
+    }
+    if buf_eq_str(cmd, clen, "tone") {
+        let mut hz: usize = 440;
+        let mut ms: usize = 1000;
+        if argc() >= 3 {
+            hz = parse_num(argv_ptr(2), buf_len(argv_ptr(2)));
+        }
+        if argc() >= 4 {
+            ms = parse_num(argv_ptr(3), buf_len(argv_ptr(3)));
+        }
+        if hz < 20 || hz > 12000 || ms == 0 || ms > 60000 {
+            print_str("usage: audio tone [20-12000 hz] [1-60000 ms]\r\n");
+            exit(1);
+        }
+        if au_status(buf) < 0 || au_word(buf, 0) != 1 {
+            print_str("audio: no playback device\r\n");
+            exit(1);
+        }
+        let rate = au_word(buf, 4);
+        print_str("audio: tone hz=");
+        print_num(hz);
+        print_str(" ms=");
+        print_num(ms);
+        print_str("\r\n");
+        if au_tone(hz, ms, rate) {
+            print_str("audio: tone done\r\n");
+            exit(0);
+        }
+        exit(1);
+    }
+    if buf_eq_str(cmd, clen, "play") {
+        if argc() < 3 {
+            print_str("usage: audio play <file.wav>\r\n");
+            exit(1);
+        }
+        if au_status(buf) < 0 || au_word(buf, 0) != 1 {
+            print_str("audio: no playback device\r\n");
+            exit(1);
+        }
+        exit(au_play(argv_ptr(2), au_word(buf, 4)));
+    }
+    if buf_eq_str(cmd, clen, "stop") {
+        let r = sys_call(SYS_AUDIO, 5, 0, 0);
+        print_str(if r < 0 {
+            "audio: stop failed\r\n"
+        } else {
+            "audio: stopped\r\n"
+        });
+        exit(if r < 0 { 1 } else { 0 });
+    }
+    print_str("usage: audio status|volume <0-100>|mute|unmute|tone [hz] [ms]|play <file.wav>|stop\r\n");
+    exit(1);
+}
+
+fn main() {
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut si: usize = 0;
+    while si < 1024 {
+        scratch_vec.push(0u64);
+        si += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    let mut pcm_vec: Vec<u64> = Vec::new();
+    let mut pi: usize = 0;
+    while pi < 8192 {
+        pcm_vec.push(0u64);
+        pi += 1;
+    }
+    let pp: usize = unsafe { (&raw const pcm_vec[0]) as usize };
+    write_u64(bp + 5504, pp as u64);
+    run();
+}

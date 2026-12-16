@@ -243,6 +243,13 @@ fn draw_settings(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
             if fg(a, F_ANIM_OFF) == 1 { "Off" } else { "On" },
         );
         draw_button_buf(a, &mut *fb, font, theme, C_SET_BTN6, line);
+        let mut off7 = buf_put_str(line, 0, "Glass / blur: ");
+        off7 = buf_put_str(
+            line,
+            off7,
+            if fg(a, F_GLASS) == 1 { "On" } else { "Off" },
+        );
+        draw_button_buf(a, &mut *fb, font, theme, C_SET_BTN7, line);
     } else if cat == 2 {
         let line = a + B_LINE;
         let mut off = buf_put_str(line, 0, "Vietnamese input: ");
@@ -254,7 +261,7 @@ fn draw_settings(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
             &mut *fb,
             font,
             wx + 216,
-            wy + wh - 36,
+            wy + 264,
             if fg(a, F_SET_MSG) == 1 {
                 "Saved to ~/.feros-settings"
             } else {
@@ -349,12 +356,14 @@ fn settings_config_load(a: usize) {
     // Default on; a previous user's choice must not leak
     // into this sign-in when the file/key is absent.
     fs(a, F_ANIM_OFF, 0);
+    fs(a, F_GLASS, 0);
     let path = a + B_LINE + 256;
     settings_config_path(a, path);
     let n = read_file_buf(path, a + B_TEMP, 1024);
     if n <= 0 {
         print_str("desktop: no user settings file\r\n");
         anim_apply_setting(a);
+        print_str("desktop: glass off\r\n");
         return;
     }
     poke(a + B_TEMP, n as usize, 0u8);
@@ -439,6 +448,15 @@ fn settings_config_load(a: usize) {
             if v == 48u8 || v == 49u8 {
                 fs(a, F_ANIM_OFF, if v == 48u8 { 1 } else { 0 });
             }
+        } else if line_len > 6
+            && peek(a + B_TEMP, start + 5) == 61u8
+            && peek(a + B_TEMP, start) == 103u8
+        {
+            // glass=0|1
+            let v = peek(a + B_TEMP, start + 6);
+            if v == 48u8 || v == 49u8 {
+                fs(a, F_GLASS, (v - 48u8) as usize);
+            }
         } else if line_len > 7
             && peek(a + B_TEMP, start + 6) == 61u8
             && peek(a + B_TEMP, start) == 108u8
@@ -463,6 +481,9 @@ fn settings_config_load(a: usize) {
         let _m = disp_set_mode(rw, rh);
     }
     anim_apply_setting(a);
+    print_str("desktop: glass ");
+    print_str(if fg(a, F_GLASS) == 1 { "on" } else { "off" });
+    print_str("\r\n");
     print_str("desktop: user settings loaded ime=");
     print_num(fg(a, F_IME));
     print_str(" res=");
@@ -491,6 +512,9 @@ fn settings_config_save(a: usize) {
     off += 1;
     off = buf_put_str(buf, off, "\nanimations=");
     poke(buf, off, if fg(a, F_ANIM_OFF) == 1 { 48u8 } else { 49u8 });
+    off += 1;
+    off = buf_put_str(buf, off, "\nglass=");
+    poke(buf, off, if fg(a, F_GLASS) == 1 { 49u8 } else { 48u8 });
     off += 1;
     poke(buf, off, 10u8);
     off += 1;
@@ -537,10 +561,19 @@ fn settings_button(a: usize, btn: usize) {
     } else if cat == 0 && btn == 6 {
         fs(a, F_ANIM_OFF, if fg(a, F_ANIM_OFF) == 1 { 0 } else { 1 });
         anim_apply_setting(a);
+    } else if cat == 0 && btn == 7 {
+        fs(a, F_GLASS, if fg(a, F_GLASS) == 1 { 0 } else { 1 });
+        print_str("desktop: glass ");
+        print_str(if fg(a, F_GLASS) == 1 { "on" } else { "off" });
+        print_str("\r\n");
     } else {
         return;
     }
     settings_config_save(a);
     settings_load(a);
-    fs(a, F_FORCE, 1);
+    // Glass changes titlebar/taskbar/launcher everywhere:
+    // F_FORCE=2 forces a full-canvas present even when an
+    // animation present is pending (otherwise the taskbar
+    // can keep the stale glass/flat pixels).
+    fs(a, F_FORCE, if cat == 0 && btn == 7 { 2 } else { 1 });
 }

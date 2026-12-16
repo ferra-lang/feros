@@ -1,0 +1,602 @@
+// ---- Track 4: Wi-Fi groundwork (quality-desktop wave) ----
+// QEMU 8.2 offers no 802.11 device at all (checked 2026-12-15:
+// no wifi/wlan/802.11/ath9k/iwl device in `qemu -device help`),
+// so there is no emulated radio to drive yet. This fragment is
+// therefore, plainly:
+//   * a PCI probe for real Wi-Fi controllers (class 02:80 other
+//     network, class 0D wireless incl. 0D:20/21 802.11, and the
+//     known vendor ids), which reports present=0 in QEMU; and
+//   * a bounds-checked 802.11 MAC-layer skeleton (management
+//     frame validation, probe-request builder, beacon /
+//     probe-response parser with information-element walking,
+//     scan-result cache, station state machine, CRC-32/FCS)
+//     exercised by a synthetic-frame self-test at boot.
+// No chipset driver, no RF, no WPA supplicant and no data path
+// exist yet; `wifi scan` returns ENODEV honestly. The full
+// stack design is docs/WIFI.md.
+//
+// State: words 120..139 of the shared hardware page (DRV_HW);
+// audio 72..119, bluetooth 140..159, power 160..199.
+const WF_PRESENT: usize = 120; // PCI Wi-Fi controller found
+const WF_DEV: usize = 121; // PCI slot (32 = none)
+const WF_VENDOR: usize = 122;
+const WF_DEVICE: usize = 123;
+const WF_CLASS: usize = 124; // class<<8 | subclass
+const WF_STATE: usize = 125; // station state machine state
+const WF_TEST_PASS: usize = 126;
+const WF_TEST_TOTAL: usize = 127;
+const WF_CACHE: usize = 128; // scan-cache + self-test scratch page
+const WF_SCAN_COUNT: usize = 129; // cached scan results
+const WF_SCRATCH: usize = 130; // second scratch page (frames)
+
+// Station states.
+const WF_ST_IDLE: usize = 0;
+const WF_ST_SCANNING: usize = 1;
+const WF_ST_AUTH: usize = 2;
+const WF_ST_ASSOC: usize = 3;
+const WF_ST_CONNECTED: usize = 4;
+// Station events.
+const WF_EV_SCAN_START: usize = 0;
+const WF_EV_SCAN_DONE: usize = 1;
+const WF_EV_AUTH_OK: usize = 2;
+const WF_EV_ASSOC_OK: usize = 3;
+const WF_EV_DEAUTH: usize = 4;
+const WF_EV_TIMEOUT: usize = 5;
+const WF_EV_DISCONNECT: usize = 6;
+
+fn wifi_hw(drv: usize) -> usize {
+    if drv == 0 {
+        return 0;
+    }
+    st_get(drv, DRV_HW)
+}
+
+// ---- 802.11 MAC skeleton (pure, bounds-checked) ----
+// All frame functions take (buf, len) with buf a byte address;
+// every read is length-checked first. Malformed input returns
+// false/0, never reads past len.
+
+// CRC-32 (IEEE, reflected) as used for the 802.11 FCS.
+fn wf_crc32(buf: usize, len: usize) -> u32 {
+    let mut crc: u32 = 4294967295u32;
+    let mut i: usize = 0;
+    while i < len {
+        crc = crc ^ (read_u8_at(buf + i) as u32);
+        let mut bit: usize = 0;
+        while bit < 8 {
+            if crc & 1u32 != 0u32 {
+                crc = (crc >> 1) ^ 3988292384u32; // 0xEDB88320
+            } else {
+                crc = crc >> 1;
+            }
+            bit += 1;
+        }
+        i += 1;
+    }
+    crc ^ 4294967295u32
+}
+
+// Frame-control helpers. FC is little-endian u16 at buf[0..2):
+// bits 0-1 protocol version, 2-3 type, 4-7 subtype.
+fn wf_fc_type(buf: usize) -> usize {
+    ((read_u8_at(buf) >> 2u8) & 3u8) as usize
+}
+
+fn wf_fc_subtype(buf: usize) -> usize {
+    ((read_u8_at(buf) >> 4u8) & 15u8) as usize
+}
+
+// A management frame needs at least the 24-byte MAC header,
+// protocol version 0 and type 0.
+fn wf_validate_mgmt(buf: usize, len: usize) -> bool {
+    if len < 24 {
+        return false;
+    }
+    let fc0 = read_u8_at(buf);
+    if fc0 & 3u8 != 0u8 {
+        return false; // protocol version must be 0
+    }
+    wf_fc_type(buf) == 0
+}
+
+// Build a probe request (subtype 4) into buf (capacity >= 64).
+// ssid_len 0 builds a wildcard probe. Station address is the
+// locally administered 02:46:65:72:4f:53 ("FerOS"). Returns the
+// frame length, 0 on bad input.
+fn wf_build_probe_req(
+    buf: usize,
+    ssid: usize,
+    ssid_len: usize,
+    seq: usize,
+) -> usize {
+    if ssid_len > 32 {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < 64 {
+        write_u8_at(buf + i, 0u8);
+        i += 1;
+    }
+    write_u8_at(buf, 64u8); // FC: type 0, subtype 4 (probe req)
+    write_u8_at(buf + 1, 0u8);
+    // addr1 + addr3: broadcast; addr2: station.
+    i = 0;
+    while i < 6 {
+        write_u8_at(buf + 4 + i, 255u8);
+        write_u8_at(buf + 16 + i, 255u8);
+        i += 1;
+    }
+    write_u8_at(buf + 10, 2u8);
+    write_u8_at(buf + 11, 70u8); // 'F'
+    write_u8_at(buf + 12, 101u8); // 'e'
+    write_u8_at(buf + 13, 114u8); // 'r'
+    write_u8_at(buf + 14, 79u8); // 'O'
+    write_u8_at(buf + 15, 83u8); // 'S'
+    // Sequence control: sequence number << 4.
+    let sc = (seq & 4095) << 4;
+    write_u8_at(buf + 22, (sc & 255) as u8);
+    write_u8_at(buf + 23, ((sc >> 8) & 255) as u8);
+    // SSID information element (id 0).
+    let mut p: usize = 24;
+    write_u8_at(buf + p, 0u8);
+    write_u8_at(buf + p + 1, ssid_len as u8);
+    i = 0;
+    while i < ssid_len {
+        write_u8_at(buf + p + 2 + i, read_u8_at(ssid + i));
+        i += 1;
+    }
+    p = p + 2 + ssid_len;
+    // Supported rates IE (id 1): 1, 2, 5.5, 11 Mbit/s basic.
+    write_u8_at(buf + p, 1u8);
+    write_u8_at(buf + p + 1, 4u8);
+    write_u8_at(buf + p + 2, 130u8);
+    write_u8_at(buf + p + 3, 132u8);
+    write_u8_at(buf + p + 4, 139u8);
+    write_u8_at(buf + p + 5, 150u8);
+    p + 6
+}
+
+// Parse a beacon (subtype 8) or probe response (subtype 5).
+// Fixed parameters after the 24-byte header: timestamp 8,
+// beacon interval 2, capability 2, then tagged IEs. Results go
+// to `out` (96 bytes): +0 bssid[6], +8 ssid_len, +16 ssid[32],
+// +48 channel (0 unknown), +56 capability, +64 rsn present,
+// +72 beacon interval. Returns false on any malformed field,
+// including an IE that overruns the frame.
+fn wf_parse_beacon(buf: usize, len: usize, out: usize) -> bool {
+    if !wf_validate_mgmt(buf, len) {
+        return false;
+    }
+    let subtype = wf_fc_subtype(buf);
+    if subtype != 8 && subtype != 5 {
+        return false;
+    }
+    if len < 36 {
+        return false; // header + fixed parameters
+    }
+    let mut i: usize = 0;
+    while i < 96 {
+        write_u8_at(out + i, 0u8);
+        i += 1;
+    }
+    // BSSID is addr3.
+    i = 0;
+    while i < 6 {
+        write_u8_at(out + i, read_u8_at(buf + 16 + i));
+        i += 1;
+    }
+    let interval = (read_u8_at(buf + 32) as usize)
+        | ((read_u8_at(buf + 33) as usize) << 8);
+    let capab = (read_u8_at(buf + 34) as usize)
+        | ((read_u8_at(buf + 35) as usize) << 8);
+    write_u64_at(out + 56, capab as u64);
+    write_u64_at(out + 72, interval as u64);
+    // Walk information elements.
+    let mut p: usize = 36;
+    while p + 2 <= len {
+        let id = read_u8_at(buf + p) as usize;
+        let elen = read_u8_at(buf + p + 1) as usize;
+        if p + 2 + elen > len {
+            return false; // IE overruns the frame
+        }
+        if id == 0 && elen <= 32 {
+            write_u64_at(out + 8, elen as u64);
+            i = 0;
+            while i < elen {
+                write_u8_at(out + 16 + i, read_u8_at(buf + p + 2 + i));
+                i += 1;
+            }
+        }
+        if id == 3 && elen >= 1 {
+            // DS parameter set: current channel.
+            write_u64_at(out + 48, read_u8_at(buf + p + 2) as u64);
+        }
+        if id == 48 {
+            write_u64_at(out + 64, 1u64); // RSN (WPA2/WPA3)
+        }
+        p = p + 2 + elen;
+    }
+    if p != len {
+        return false; // trailing partial IE
+    }
+    true
+}
+
+// Scan cache: 8 entries of 64 bytes in the cache page:
+// +0 bssid[6], +8 ssid_len, +16 ssid[32], +48 channel,
+// +56 rssi (signed byte stored raw), +57 used flag.
+// Insert dedupes by BSSID (refreshing channel/rssi). Returns
+// the entry count after insert.
+fn wf_scan_insert(
+    cache: usize,
+    parsed: usize,
+    rssi: usize,
+) -> usize {
+    let mut slot: usize = 8;
+    let mut count: usize = 0;
+    let mut e: usize = 0;
+    while e < 8 {
+        let base = cache + e * 64;
+        if read_u8_at(base + 57) == 1u8 {
+            count += 1;
+            let mut same = true;
+            let mut i: usize = 0;
+            while i < 6 {
+                if read_u8_at(base + i) != read_u8_at(parsed + i) {
+                    same = false;
+                }
+                i += 1;
+            }
+            if same {
+                slot = e;
+            }
+        } else if slot == 8 {
+            slot = e;
+        }
+        e += 1;
+    }
+    if slot == 8 {
+        return count; // cache full, new BSSID dropped
+    }
+    let base = cache + slot * 64;
+    let was_used = read_u8_at(base + 57) == 1u8;
+    let mut i: usize = 0;
+    while i < 6 {
+        write_u8_at(base + i, read_u8_at(parsed + i));
+        i += 1;
+    }
+    let ssid_len = read_u64_at(parsed + 8) as usize;
+    write_u64_at(base + 8, ssid_len as u64);
+    i = 0;
+    while i < 32 {
+        write_u8_at(base + 16 + i, read_u8_at(parsed + 16 + i));
+        i += 1;
+    }
+    write_u64_at(base + 48, read_u64_at(parsed + 48));
+    write_u8_at(base + 56, (rssi & 255) as u8);
+    write_u8_at(base + 57, 1u8);
+    if was_used {
+        count
+    } else {
+        count + 1
+    }
+}
+
+// Station state machine. Invalid transitions keep the state.
+fn wf_state_next(state: usize, event: usize) -> usize {
+    if event == WF_EV_DEAUTH || event == WF_EV_DISCONNECT {
+        return WF_ST_IDLE;
+    }
+    if state == WF_ST_IDLE && event == WF_EV_SCAN_START {
+        return WF_ST_SCANNING;
+    }
+    if state == WF_ST_SCANNING && event == WF_EV_SCAN_DONE {
+        return WF_ST_AUTH;
+    }
+    if state == WF_ST_SCANNING && event == WF_EV_TIMEOUT {
+        return WF_ST_IDLE;
+    }
+    if state == WF_ST_AUTH && event == WF_EV_AUTH_OK {
+        return WF_ST_ASSOC;
+    }
+    if state == WF_ST_AUTH && event == WF_EV_TIMEOUT {
+        return WF_ST_IDLE;
+    }
+    if state == WF_ST_ASSOC && event == WF_EV_ASSOC_OK {
+        return WF_ST_CONNECTED;
+    }
+    if state == WF_ST_ASSOC && event == WF_EV_TIMEOUT {
+        return WF_ST_IDLE;
+    }
+    state
+}
+
+// Synthetic-frame self-test. scratch/cache are zeroed pages.
+// Returns (pass << 8) | total.
+fn wf_selftest(scratch: usize, cache: usize) -> usize {
+    let mut pass: usize = 0;
+    let mut total: usize = 0;
+    let frame = scratch;
+    let parsed = scratch + 1024;
+    let ssid = scratch + 2048;
+    // 1. CRC-32 known vector: "123456789" -> 0xCBF43926.
+    total += 1;
+    let digits = "123456789";
+    let mut i: usize = 0;
+    while i < 9 {
+        write_u8_at(ssid + i, 49u8 + (i as u8));
+        i += 1;
+    }
+    if wf_crc32(ssid, 9) == 3421780262u32 {
+        pass += 1;
+    }
+    let _d = digits;
+    // 2. Probe request build: FC, broadcast, SSID IE, length.
+    total += 1;
+    write_u8_at(ssid, 70u8); // F
+    write_u8_at(ssid + 1, 101u8); // e
+    write_u8_at(ssid + 2, 114u8); // r
+    write_u8_at(ssid + 3, 79u8); // O
+    write_u8_at(ssid + 4, 83u8); // S
+    let plen = wf_build_probe_req(frame, ssid, 5, 7);
+    if plen == 37
+        && wf_validate_mgmt(frame, plen)
+        && wf_fc_subtype(frame) == 4
+        && read_u8_at(frame + 4) == 255u8
+        && read_u8_at(frame + 24) == 0u8
+        && read_u8_at(frame + 25) == 5u8
+        && read_u8_at(frame + 26) == 70u8
+    {
+        pass += 1;
+    }
+    // 3. Wildcard probe (ssid_len 0) and oversized SSID reject.
+    total += 1;
+    if wf_build_probe_req(frame, ssid, 0, 0) == 32
+        && wf_build_probe_req(frame, ssid, 33, 0) == 0
+    {
+        pass += 1;
+    }
+    // 4. Synthetic beacon parse: SSID, channel, RSN, BSSID.
+    total += 1;
+    i = 0;
+    while i < 256 {
+        write_u8_at(frame + i, 0u8);
+        i += 1;
+    }
+    write_u8_at(frame, 128u8); // subtype 8 beacon
+    i = 0;
+    while i < 6 {
+        write_u8_at(frame + 4 + i, 255u8);
+        write_u8_at(frame + 10 + i, 0u8);
+        write_u8_at(frame + 16 + i, (i + 16) as u8); // BSSID
+        i += 1;
+    }
+    write_u8_at(frame + 32, 100u8); // interval 100 TU
+    write_u8_at(frame + 34, 17u8); // capability ESS + privacy
+    let mut p: usize = 36;
+    write_u8_at(frame + p, 0u8); // SSID IE
+    write_u8_at(frame + p + 1, 5u8);
+    write_u8_at(frame + p + 2, 70u8);
+    write_u8_at(frame + p + 3, 101u8);
+    write_u8_at(frame + p + 4, 114u8);
+    write_u8_at(frame + p + 5, 79u8);
+    write_u8_at(frame + p + 6, 83u8);
+    p = p + 7;
+    write_u8_at(frame + p, 3u8); // DS channel IE
+    write_u8_at(frame + p + 1, 1u8);
+    write_u8_at(frame + p + 2, 6u8); // channel 6
+    p = p + 3;
+    write_u8_at(frame + p, 48u8); // RSN IE
+    write_u8_at(frame + p + 1, 2u8);
+    write_u8_at(frame + p + 2, 1u8);
+    write_u8_at(frame + p + 3, 0u8);
+    p = p + 4;
+    if wf_parse_beacon(frame, p, parsed)
+        && read_u64_at(parsed + 8) == 5u64
+        && read_u8_at(parsed + 16) == 70u8
+        && read_u64_at(parsed + 48) == 6u64
+        && read_u64_at(parsed + 64) == 1u64
+        && read_u64_at(parsed + 72) == 100u64
+        && read_u8_at(parsed) == 16u8
+    {
+        pass += 1;
+    }
+    // 5. Malformed frames rejected: truncated IE, short frame,
+    //    wrong subtype, nonzero protocol version.
+    total += 1;
+    write_u8_at(frame + 37, 200u8); // SSID IE length overrun
+    let bad1 = !wf_parse_beacon(frame, p, parsed);
+    write_u8_at(frame + 37, 5u8);
+    let bad2 = !wf_parse_beacon(frame, 30, parsed);
+    write_u8_at(frame, 64u8); // probe request, not beacon
+    let bad3 = !wf_parse_beacon(frame, p, parsed);
+    write_u8_at(frame, 129u8); // beacon + version 1
+    let bad4 = !wf_validate_mgmt(frame, p);
+    write_u8_at(frame, 128u8);
+    if bad1 && bad2 && bad3 && bad4 {
+        pass += 1;
+    }
+    // 6. FCS: append CRC-32 little-endian, verify, corrupt.
+    total += 1;
+    let fcs = wf_crc32(frame, p);
+    write_u8_at(frame + p, (fcs & 255u32) as u8);
+    write_u8_at(frame + p + 1, ((fcs >> 8) & 255u32) as u8);
+    write_u8_at(frame + p + 2, ((fcs >> 16) & 255u32) as u8);
+    write_u8_at(frame + p + 3, ((fcs >> 24) & 255u32) as u8);
+    let stored = (read_u8_at(frame + p) as u32)
+        | ((read_u8_at(frame + p + 1) as u32) << 8)
+        | ((read_u8_at(frame + p + 2) as u32) << 16)
+        | ((read_u8_at(frame + p + 3) as u32) << 24);
+    write_u8_at(frame + 40, read_u8_at(frame + 40) ^ 255u8);
+    if stored == fcs && wf_crc32(frame, p) != fcs {
+        pass += 1;
+    }
+    // 7. Scan cache dedupe by BSSID.
+    total += 1;
+    i = 0;
+    while i < 512 {
+        write_u8_at(cache + i, 0u8);
+        i += 1;
+    }
+    let _ok = wf_parse_beacon(frame, p, parsed);
+    let c1 = wf_scan_insert(cache, parsed, 200);
+    let c2 = wf_scan_insert(cache, parsed, 180);
+    write_u8_at(parsed, 99u8); // different BSSID
+    let c3 = wf_scan_insert(cache, parsed, 150);
+    if c1 == 1 && c2 == 1 && c3 == 2 {
+        pass += 1;
+    }
+    // 8. State machine: ok_happy path + ok_invalid + ok_deauth.
+    total += 1;
+    let mut st = WF_ST_IDLE;
+    st = wf_state_next(st, WF_EV_SCAN_START);
+    st = wf_state_next(st, WF_EV_SCAN_DONE);
+    st = wf_state_next(st, WF_EV_AUTH_OK);
+    st = wf_state_next(st, WF_EV_ASSOC_OK);
+    let ok_happy = st == WF_ST_CONNECTED;
+    let ok_invalid = wf_state_next(WF_ST_IDLE, WF_EV_ASSOC_OK)
+        == WF_ST_IDLE;
+    let ok_deauth = wf_state_next(st, WF_EV_DEAUTH) == WF_ST_IDLE;
+    let ok_tmo = wf_state_next(WF_ST_SCANNING, WF_EV_TIMEOUT)
+        == WF_ST_IDLE;
+    if ok_happy && ok_invalid && ok_deauth && ok_tmo {
+        pass += 1;
+    }
+    let r = (pass << 8) | total;
+    r
+}
+
+// PCI probe: class 02:80 (other network, where most Wi-Fi
+// chips report), class 0D wireless (0D:20 802.11a, 0D:21
+// 802.11b/g, 0D:80 other wireless), or a known Wi-Fi vendor
+// on a network-class device. Bus 0 / function 0 like the
+// other drivers. Returns the slot or 32.
+fn wf_pci_probe(hw: usize) -> usize {
+    let mut dev: usize = 0;
+    while dev < 32 {
+        let id = pci_read(0, dev, 0, 0);
+        if id != 4294967295u32 {
+            let vendor = (id & 65535u32) as usize;
+            let device = (id >> 16) as usize;
+            let c = pci_read(0, dev, 0, 8) >> 8;
+            let class = ((c >> 16) & 255u32) as usize;
+            let subclass = ((c >> 8) & 255u32) as usize;
+            let known_vendor = vendor == 32902 // Intel 0x8086
+                || vendor == 5772 // Atheros 0x168C
+                || vendor == 6081 // Qualcomm 0x17CB
+                || vendor == 4332 // Realtek 0x10EC
+                || vendor == 5348 // Broadcom 0x14E4
+                || vendor == 5315 // MediaTek 0x14C3
+                || vendor == 6164; // Ralink 0x1814
+            let is_wifi = (class == 2 && subclass == 128)
+                || (class == 13
+                    && (subclass == 32
+                        || subclass == 33
+                        || subclass == 128))
+                || (known_vendor && class == 2 && subclass == 128);
+            if is_wifi {
+                st_set(hw, WF_VENDOR, vendor);
+                st_set(hw, WF_DEVICE, device);
+                st_set(hw, WF_CLASS, (class << 8) | subclass);
+                return dev;
+            }
+        }
+        dev += 1;
+    }
+    32
+}
+
+fn wifi_init(drv: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
+    let _pt = pt;
+    let hw = hw_ensure(drv, &mut *pmm);
+    if hw == 0 {
+        return false;
+    }
+    if st_get(hw, WF_CACHE) == 0 {
+        let cache = pmm.alloc_pages(1);
+        let scratch = pmm.alloc_pages(1);
+        if cache == 0 || scratch == 0 {
+            return false;
+        }
+        zero_page(cache);
+        zero_page(scratch);
+        st_set(hw, WF_CACHE, cache);
+        st_set(hw, WF_SCRATCH, scratch);
+    }
+    let dev = wf_pci_probe(hw);
+    st_set(hw, WF_DEV, dev);
+    st_set(hw, WF_PRESENT, if dev < 32 { 1usize } else { 0usize });
+    st_set(hw, WF_STATE, WF_ST_IDLE);
+    let r = wf_selftest(st_get(hw, WF_SCRATCH), st_get(hw, WF_CACHE));
+    st_set(hw, WF_TEST_PASS, r >> 8);
+    st_set(hw, WF_TEST_TOTAL, r & 255);
+    serial_write("wifi: ");
+    if dev < 32 {
+        serial_write("controller present dev=");
+        serial_write_dec(dev as u64);
+        serial_write(" vendor=0x");
+        serial_write_hex(st_get(hw, WF_VENDOR) as u64);
+        serial_write(" (no chipset driver yet)");
+    } else {
+        serial_write("no device (QEMU offers no 802.11 device)");
+    }
+    serial_write(" mac-selftest=");
+    serial_write_dec((r >> 8) as u64);
+    serial_write("/");
+    serial_write_dec((r & 255) as u64);
+    serial_write("\r\n");
+    dev < 32
+}
+
+// SYS_WIFI (53): wifi(op, a, b)
+//   op 0: status snapshot into user buf a, len b (>= 96):
+//         12 u64 words present, dev, vendor, device, class,
+//         state, test_pass, test_total, scan_count, 0, 0, 0
+//   op 1: rerun MAC self-test, returns pass count
+//   op 2: scan (ENODEV when no controller, honestly)
+fn kern_wifi(sched: usize, op: usize, a: usize, b: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let hw = wifi_hw(drv);
+    if op == 0 {
+        if b < 96 || !user_ptr_ok(sched, a, 96) {
+            return ERR_EFAULT;
+        }
+        let mut i: usize = 0;
+        while i < 12 {
+            write_u64_at(a + i * 8, 0u64);
+            i += 1;
+        }
+        if hw == 0 {
+            return 0;
+        }
+        write_u64_at(a, st_get(hw, WF_PRESENT) as u64);
+        write_u64_at(a + 8, st_get(hw, WF_DEV) as u64);
+        write_u64_at(a + 16, st_get(hw, WF_VENDOR) as u64);
+        write_u64_at(a + 24, st_get(hw, WF_DEVICE) as u64);
+        write_u64_at(a + 32, st_get(hw, WF_CLASS) as u64);
+        write_u64_at(a + 40, st_get(hw, WF_STATE) as u64);
+        write_u64_at(a + 48, st_get(hw, WF_TEST_PASS) as u64);
+        write_u64_at(a + 56, st_get(hw, WF_TEST_TOTAL) as u64);
+        write_u64_at(a + 64, st_get(hw, WF_SCAN_COUNT) as u64);
+        return 0;
+    }
+    if op == 1 {
+        if hw == 0 || st_get(hw, WF_SCRATCH) == 0 {
+            return ERR_NODEV;
+        }
+        let r = wf_selftest(
+            st_get(hw, WF_SCRATCH),
+            st_get(hw, WF_CACHE),
+        );
+        st_set(hw, WF_TEST_PASS, r >> 8);
+        st_set(hw, WF_TEST_TOTAL, r & 255);
+        return (r >> 8) as i64;
+    }
+    if op == 2 {
+        if hw == 0 || st_get(hw, WF_PRESENT) == 0 {
+            return ERR_NODEV;
+        }
+        return ERR_ENOSYS; // chipset scan not built yet
+    }
+    ERR_EINVAL
+}

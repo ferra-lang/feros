@@ -47,8 +47,24 @@ must be done from the start, not after the OS is finished — RAM is
 expensive (VPS, CI, weak machines all charge for it), so this is a
 cost issue, not polish.
 
-Non-goals for the design: the OS is not a desktop, not a game
-console, not a Windows replacement. See §14.
+Non-goals for the design: the OS is not a game console. See §14.
+
+### Desktop direction (Dat, 2026-12-15)
+
+FerOS Desktop puts **user experience first, and performance is part
+of user experience**. The target is an experience comparable to
+Windows/macOS: GPU-accelerated compositing and animation, a serious
+browser, complete desktop applications, and real-hardware drivers
+(Wi-Fi, audio, Bluetooth).
+
+"Lightweight/compact" is **not** an excuse for missing features.
+Compactness is internal implementation discipline — small auditable
+packages, memory safety, measured performance — never a user-facing
+limitation. Where a feature is missing, the honest statement is
+"not built yet, on the roadmap" (docs/DESKTOP-ROADMAP.md), not
+"deliberately omitted to stay light". Server edition keeps its
+small-footprint targets; Desktop edition is judged by experience
+quality and responsiveness.
 
 ## 1. Module map
 

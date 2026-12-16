@@ -6452,6 +6452,13 @@ fn draw_settings(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
             if fg(a, F_ANIM_OFF) == 1 { "Off" } else { "On" },
         );
         draw_button_buf(a, &mut *fb, font, theme, C_SET_BTN6, line);
+        let mut off7 = buf_put_str(line, 0, "Glass / blur: ");
+        off7 = buf_put_str(
+            line,
+            off7,
+            if fg(a, F_GLASS) == 1 { "On" } else { "Off" },
+        );
+        draw_button_buf(a, &mut *fb, font, theme, C_SET_BTN7, line);
     } else if cat == 2 {
         let line = a + B_LINE;
         let mut off = buf_put_str(line, 0, "Vietnamese input: ");
@@ -6463,7 +6470,7 @@ fn draw_settings(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
             &mut *fb,
             font,
             wx + 216,
-            wy + wh - 36,
+            wy + 264,
             if fg(a, F_SET_MSG) == 1 {
                 "Saved to ~/.feros-settings"
             } else {
@@ -6558,12 +6565,14 @@ fn settings_config_load(a: usize) {
     // Default on; a previous user's choice must not leak
     // into this sign-in when the file/key is absent.
     fs(a, F_ANIM_OFF, 0);
+    fs(a, F_GLASS, 0);
     let path = a + B_LINE + 256;
     settings_config_path(a, path);
     let n = read_file_buf(path, a + B_TEMP, 1024);
     if n <= 0 {
         print_str("desktop: no user settings file\r\n");
         anim_apply_setting(a);
+        print_str("desktop: glass off\r\n");
         return;
     }
     poke(a + B_TEMP, n as usize, 0u8);
@@ -6648,6 +6657,15 @@ fn settings_config_load(a: usize) {
             if v == 48u8 || v == 49u8 {
                 fs(a, F_ANIM_OFF, if v == 48u8 { 1 } else { 0 });
             }
+        } else if line_len > 6
+            && peek(a + B_TEMP, start + 5) == 61u8
+            && peek(a + B_TEMP, start) == 103u8
+        {
+            // glass=0|1
+            let v = peek(a + B_TEMP, start + 6);
+            if v == 48u8 || v == 49u8 {
+                fs(a, F_GLASS, (v - 48u8) as usize);
+            }
         } else if line_len > 7
             && peek(a + B_TEMP, start + 6) == 61u8
             && peek(a + B_TEMP, start) == 108u8
@@ -6672,6 +6690,9 @@ fn settings_config_load(a: usize) {
         let _m = disp_set_mode(rw, rh);
     }
     anim_apply_setting(a);
+    print_str("desktop: glass ");
+    print_str(if fg(a, F_GLASS) == 1 { "on" } else { "off" });
+    print_str("\r\n");
     print_str("desktop: user settings loaded ime=");
     print_num(fg(a, F_IME));
     print_str(" res=");
@@ -6700,6 +6721,9 @@ fn settings_config_save(a: usize) {
     off += 1;
     off = buf_put_str(buf, off, "\nanimations=");
     poke(buf, off, if fg(a, F_ANIM_OFF) == 1 { 48u8 } else { 49u8 });
+    off += 1;
+    off = buf_put_str(buf, off, "\nglass=");
+    poke(buf, off, if fg(a, F_GLASS) == 1 { 49u8 } else { 48u8 });
     off += 1;
     poke(buf, off, 10u8);
     off += 1;
@@ -6746,12 +6770,21 @@ fn settings_button(a: usize, btn: usize) {
     } else if cat == 0 && btn == 6 {
         fs(a, F_ANIM_OFF, if fg(a, F_ANIM_OFF) == 1 { 0 } else { 1 });
         anim_apply_setting(a);
+    } else if cat == 0 && btn == 7 {
+        fs(a, F_GLASS, if fg(a, F_GLASS) == 1 { 0 } else { 1 });
+        print_str("desktop: glass ");
+        print_str(if fg(a, F_GLASS) == 1 { "on" } else { "off" });
+        print_str("\r\n");
     } else {
         return;
     }
     settings_config_save(a);
     settings_load(a);
-    fs(a, F_FORCE, 1);
+    // Glass changes titlebar/taskbar/launcher everywhere:
+    // F_FORCE=2 forces a full-canvas present even when an
+    // animation present is pending (otherwise the taskbar
+    // can keep the stale glass/flat pixels).
+    fs(a, F_FORCE, if cat == 0 && btn == 7 { 2 } else { 1 });
 }
 // ime.fer — Vietnamese Telex + VNI input method (Group 1).
 // Included into the desktop shell. Characters commit
@@ -7496,6 +7529,7 @@ const F_ANIM_Y: usize = 107;
 const F_ANIM_W: usize = 108;
 const F_ANIM_H: usize = 109;
 const F_ANIM_PRESENT: usize = 110; // 1 = region+launcher+taskbar
+const F_GLASS: usize = 111; // 1 = glass/blur titlebar+taskbar+launcher
 // Per-app window geometry at 80 + (app-1)*6: x, y, w, h,
 // minimized, z-sequence. Apps: 1 Files 2 Terminal 3 Settings
 // 4 System Monitor.
@@ -7610,6 +7644,7 @@ const C_PROMPT_INPUT: usize = 78;
 const C_SET_BTN4: usize = 79;
 const C_SET_BTN5: usize = 80;
 const C_SET_BTN6: usize = 81; // animations on/off (Display)
+const C_SET_BTN7: usize = 82; // glass/blur on/off (Display)
 
 fn fg(a: usize, idx: usize) -> usize {
     read_u64(a + idx * 8) as usize
@@ -7719,6 +7754,16 @@ fn clear_dirty(a: usize) {
 // Present the dirty rect if set, else the regions that can
 // change on a click (panel / app window / launcher / taskbar).
 fn present_regions(a: usize, fb: &Fb, win: usize) {
+    if fg(a, F_FORCE) == 2 {
+        // Full-canvas present (glass toggle): overrides the
+        // animation-region present so no region keeps stale
+        // glass/flat pixels. The pending effect still commits
+        // and overlays its region in the compositor.
+        fs(a, F_FORCE, 0);
+        clear_dirty(a);
+        present_rect(fb, win, 0, 0, 2048, 800);
+        return;
+    }
     if fg(a, F_ANIM_PRESENT) == 1 {
         // Animated window/launcher transition: present only
         // the effect region plus the launcher and taskbar
@@ -8287,7 +8332,7 @@ fn ctrl_rect(a: usize, id: usize) -> usize {
     let mut app = fg(a, F_ACTIVE_APP);
     if id == C_TERM_OUT || id == C_TERM_IN {
         app = 2;
-    } else if id == C_SET_CATS || (id >= C_SET_BTN1 && id <= C_SET_BTN6) {
+    } else if id == C_SET_CATS || (id >= C_SET_BTN1 && id <= C_SET_BTN7) {
         app = 3;
     } else if id == C_MON_KILL || id == C_MON_LIST {
         app = 4;
@@ -8391,6 +8436,9 @@ fn ctrl_rect(a: usize, id: usize) -> usize {
         }
         if id == C_SET_BTN6 {
             return pack_rect(wx + 216, wy + 480, 360, 30);
+        }
+        if id == C_SET_BTN7 {
+            return pack_rect(wx + 216, wy + 518, 360, 30);
         }
     }
     if app == 4 {
@@ -8550,6 +8598,7 @@ fn hit_test(a: usize, x: i32, y: i32) -> usize {
                 ids[4] = C_SET_BTN5;
                 ids[5] = C_SET_CATS;
                 ids[6] = C_SET_BTN6;
+                ids[7] = C_SET_BTN7;
             } else {
                 ids[0] = C_MON_KILL;
                 ids[1] = C_MON_LIST;
@@ -8671,7 +8720,8 @@ fn focus_at(a: usize, idx: usize) -> usize {
             ids[n + 4] = C_SET_BTN4;
             ids[n + 5] = C_SET_BTN5;
             ids[n + 6] = C_SET_BTN6;
-            n += 7;
+            ids[n + 7] = C_SET_BTN7;
+            n += 8;
         } else if app == 4 {
             ids[n] = C_MON_LIST;
             ids[n + 1] = C_MON_KILL;
@@ -9778,6 +9828,125 @@ fn draw_setup(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
     }
 }
 
+
+// Glass/blur (quality-desktop wave): backdrop blur + tint
+// over whatever is already drawn in fb (wallpaper, icons,
+// windows below). Best feasible today: virtio-gpu 2D has no
+// blur/blit command and virgl SUBMIT_3D is not built yet, so
+// the blur is a 4x4-block downsample average in the shell,
+// computed only for the titlebar/taskbar/launcher rects on
+// redraw (never per animation frame), respecting the fb
+// clip so hover/dirty redraws stay cheap. The flat theme is
+// the fallback when glass is off (Settings Display toggle,
+// persisted glass=0|1; default off so TCG redraw cost and
+// exact-colour gates are unchanged until the user opts in).
+fn glass_rect(
+    fb: &mut Fb,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    tint: u32,
+    alpha256: i32,
+) {
+    let x0 = x + fb.ox;
+    let y0 = y + fb.oy;
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+    // Intersect with clip and framebuffer.
+    let cx0 = if x0 > fb.cx { x0 } else { fb.cx };
+    let cy0 = if y0 > fb.cy { y0 } else { fb.cy };
+    let mut cx1 = x1;
+    if cx1 > fb.cx + fb.cw {
+        cx1 = fb.cx + fb.cw;
+    }
+    if cx1 > fb.w {
+        cx1 = fb.w;
+    }
+    let mut cy1 = y1;
+    if cy1 > fb.cy + fb.ch {
+        cy1 = fb.cy + fb.ch;
+    }
+    if cy1 > fb.h {
+        cy1 = fb.h;
+    }
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return;
+    }
+    let tr = ((tint >> 16) & 255u32) as i32;
+    let tg = ((tint >> 8) & 255u32) as i32;
+    let tb = (tint & 255u32) as i32;
+    let mut by = cy0 - (cy0 % 4);
+    if by < y0 {
+        by = y0;
+    }
+    while by < cy1 {
+        let mut bx = cx0 - (cx0 % 4);
+        if bx < x0 {
+            bx = x0;
+        }
+        while bx < cx1 {
+            // Average 4 backdrop samples in this 4x4 block
+            // (offsets 0/2, clamped into the rect).
+            let mut sr: i32 = 0;
+            let mut sg: i32 = 0;
+            let mut sb: i32 = 0;
+            let mut oy2: i32 = 0;
+            while oy2 < 4 {
+                let mut sy = by + oy2;
+                if sy >= y1 {
+                    sy = y1 - 1;
+                }
+                if sy < 0 {
+                    sy = 0;
+                }
+                let mut ox2: i32 = 0;
+                while ox2 < 4 {
+                    let mut sx = bx + ox2;
+                    if sx >= x1 {
+                        sx = x1 - 1;
+                    }
+                    if sx < 0 {
+                        sx = 0;
+                    }
+                    let c = fb.px[sy * fb.w + sx];
+                    sr += ((c >> 16) & 255u32) as i32;
+                    sg += ((c >> 8) & 255u32) as i32;
+                    sb += (c & 255u32) as i32;
+                    ox2 += 2;
+                }
+                oy2 += 2;
+            }
+            let r = (tr * alpha256 + (sr / 4) * (256 - alpha256)) / 256;
+            let g = (tg * alpha256 + (sg / 4) * (256 - alpha256)) / 256;
+            let b = (tb * alpha256 + (sb / 4) * (256 - alpha256)) / 256;
+            let col = rgb(r, g, b);
+            // Fill the block's intersection with the clip.
+            let fx0 = if bx > cx0 { bx } else { cx0 };
+            let fy0 = if by > cy0 { by } else { cy0 };
+            let mut fx1 = bx + 4;
+            if fx1 > cx1 {
+                fx1 = cx1;
+            }
+            let mut fy1 = by + 4;
+            if fy1 > cy1 {
+                fy1 = cy1;
+            }
+            let mut yy = fy0;
+            while yy < fy1 {
+                let mut xx = fx0;
+                while xx < fx1 {
+                    fb.px[yy * fb.w + xx] = col;
+                    xx += 1;
+                }
+                yy += 1;
+            }
+            bx += 4;
+        }
+        by += 4;
+    }
+}
+
 fn draw_window_frame(
     a: usize,
     fb: &mut Fb,
@@ -9792,15 +9961,20 @@ fn draw_window_frame(
     let w = app_geo(a, app, 2) as i32;
     let h = app_geo(a, app, 3) as i32;
     let active = fg(a, F_ACTIVE_APP) == app;
-    fb_fill_rect(&mut *fb, x, y, w, h, theme.window_bg);
-    fb_fill_rect(
-        &mut *fb,
-        x,
-        y,
-        w,
-        28,
-        if active { theme.title_bg } else { theme.title_bg_unfocused },
-    );
+    let title_c = if active {
+        theme.title_bg
+    } else {
+        theme.title_bg_unfocused
+    };
+    if fg(a, F_GLASS) == 1 {
+        // Body below the titlebar only; the titlebar is
+        // glass over the backdrop already in fb.
+        fb_fill_rect(&mut *fb, x, y + 28, w, h - 28, theme.window_bg);
+        glass_rect(&mut *fb, x, y, w, 28, title_c, 170);
+    } else {
+        fb_fill_rect(&mut *fb, x, y, w, h, theme.window_bg);
+        fb_fill_rect(&mut *fb, x, y, w, 28, title_c);
+    }
     fb_rect(&mut *fb, x, y, w, h, theme.accent);
     fb_rect(&mut *fb, x + 1, y + 1, w - 2, h - 2, theme.accent);
     if app == 1 {
@@ -9997,7 +10171,11 @@ fn draw_desktop(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
     }
     // Launcher menu above the taskbar.
     if fg(a, F_LAUNCHER) == 1 {
-        fb_fill_rect(&mut *fb, 8, 624, 220, 100, theme.menu_bg);
+        if fg(a, F_GLASS) == 1 {
+            glass_rect(&mut *fb, 8, 624, 220, 100, theme.menu_bg, 185);
+        } else {
+            fb_fill_rect(&mut *fb, 8, 624, 220, 100, theme.menu_bg);
+        }
         fb_rect(&mut *fb, 8, 624, 220, 100, theme.input_border);
         let ids: [usize; 5] = [
             C_LAUNCH_FILES, C_LAUNCH_TERM, C_LAUNCH_SET,
@@ -10032,7 +10210,11 @@ fn draw_desktop(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
         }
     }
     // Taskbar.
-    fb_fill_rect(&mut *fb, 0, 728, 1024, 40, theme.taskbar_bg);
+    if fg(a, F_GLASS) == 1 {
+        glass_rect(&mut *fb, 0, 728, 1024, 40, theme.taskbar_bg, 205);
+    } else {
+        fb_fill_rect(&mut *fb, 0, 728, 1024, 40, theme.taskbar_bg);
+    }
     fb_fill_rect(&mut *fb, 0, 728, 1024, 1, theme.input_border);
     draw_button(a, &mut *fb, font, theme, C_FERRA, "Ferra", 2);
     if fg(a, F_OPEN_MASK) & 1 != 0 {
@@ -10315,6 +10497,8 @@ fn activate(
         settings_button(a, 5);
     } else if id == C_SET_BTN6 {
         settings_button(a, 6);
+    } else if id == C_SET_BTN7 {
+        settings_button(a, 7);
     } else if id == C_MON_KILL {
         mon_kill_selected(a);
     } else if id == C_FILES_OPEN {

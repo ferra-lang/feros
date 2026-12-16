@@ -854,6 +854,18 @@ fn do_syscall(saved_sp: usize, sched: usize) -> usize {
     } else if nr == SYS_GPU {
         let r = kern_gpu(sched, a0, a1, a2);
         write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_AUDIO {
+        let r = kern_audio(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_POWER {
+        let r = kern_power(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_WIFI {
+        let r = kern_wifi(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
+    } else if nr == SYS_BT {
+        let r = kern_bt(sched, a0, a1, a2);
+        write_u64_at(saved_sp + 112, r as u64);
     } else {
         write_u64_at(saved_sp + 112, ERR_ENOSYS as u64);
     }

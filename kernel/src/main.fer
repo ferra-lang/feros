@@ -1709,6 +1709,14 @@ fn main() {
     if drv_ok {
         let _usb = usb_init(drv, &mut pmm, &pt);
     }
+    // Track 4: real-hardware drivers (any edition; each probes
+    // for its device and reports honestly when absent).
+    if drv_ok {
+        let _audio = audio_init(drv, &mut pmm, &pt);
+        let _power = power_init(sched, drv, &mut pmm, &pt);
+        let _wifi = wifi_init(drv, &mut pmm, &pt);
+        let _bt = bt_init(drv, &mut pmm, &pt);
+    }
     let httpd_id = svc_init(sched, vfs, &mut pmm, &pt);
     if httpd_id == 0 {
         t8.skip("httpd_running");
@@ -1832,6 +1840,8 @@ fn main() {
         // no socket syscall is in flight.
         usb_poll(drv);
         net_poll(drv, sched);
+        // Track 4: serve a pending S3 suspend request.
+        power_poll(sched, drv, &mut pmm, &pt);
         halt_once();
     }
     if st_get(sched, ST_HALT_REQ) != 0 {

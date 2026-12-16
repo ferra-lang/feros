@@ -1,0 +1,773 @@
+// ---- Track 4: power management (quality-desktop wave) ----
+// ACPI power status + S3 suspend/resume on top of the Group 4
+// ACPI parse (kernel/src/acpi.fer: RSDP/XSDT/MADT/FADT, \_S5,
+// poweroff/reboot). This driver re-walks the FADT for the
+// fields acpi.fer does not keep (PM1 event blocks, FACS, DSDT)
+// and scans the DSDT AML for sleep-state packages (\_S3/\_S4)
+// and device presence (battery PNP0C0A, AC adapter ACPI0003,
+// thermal zone, lid/power/sleep buttons, EC). There is no AML
+// interpreter, so presence is reported honestly and battery
+// charge / AC online state are NOT evaluated — QEMU exposes
+// none of these devices anyway (verified by the gate).
+//
+// Suspend is ACPI S3 (suspend to RAM): the FACS firmware
+// waking vector points at the SMP AP trampoline copied to
+// 0x8000 (kernel/boot.s), patched to enter power_resume_entry
+// on a dedicated stack with the kernel page tables. The
+// suspending context (main loop) saves callee-saved registers
+// + rsp + a resume RIP; resume re-initialises PIC/PIT/serial/
+// keyboard/LAPIC/TSS and the polled device drivers (blk, net,
+// audio, usb, gpu when it was up), then returns into the main
+// loop as if the suspend call had just returned. AP CPUs do
+// not come back (marked offline; user tasks run on the BSP).
+// Wake source in the gate is the QEMU monitor system_wakeup;
+// lid/power-button wake needs SCI/GPE handling (not built).
+// See docs/POWER.md.
+//
+// State: words 160..199 of the shared hardware page (DRV_HW).
+const PW_OK: usize = 160; // FADT power fields parsed
+const PW_PM1A_EVT: usize = 161;
+const PW_PM1B_EVT: usize = 162;
+const PW_PM1A_CNT: usize = 163;
+const PW_PM1B_CNT: usize = 164;
+const PW_SLP3A: usize = 165; // \_S3 SLP_TYPa (99 = not found)
+const PW_SLP3B: usize = 166;
+const PW_SLP4A: usize = 167; // \_S4 SLP_TYPa (99 = not found)
+const PW_FACS: usize = 168;
+const PW_DSDT: usize = 169;
+const PW_BATTERY: usize = 171; // PNP0C0A present in DSDT
+const PW_AC: usize = 172; // ACPI0003 present
+const PW_THERMAL: usize = 173; // thermal zone present
+const PW_LID: usize = 174; // PNP0C0D
+const PW_PWRBTN: usize = 175; // PNP0C0C
+const PW_SLEEPBTN: usize = 176; // PNP0C0E
+const PW_EC: usize = 177; // PNP0C09 embedded controller
+const PW_SUSPENDS: usize = 178;
+const PW_RESUMES: usize = 179;
+const PW_SUSPEND_REQ: usize = 180; // SYS_POWER asked main to suspend
+const PW_SAVED_RSP: usize = 181; // caller rsp at resume
+const PW_SAVED_RIP: usize = 182; // pw_resumed entry
+// Saved context registers live in words 192..199 (rbx, rbp,
+// r12, r13, r14, r15, return address, caller rbp): the stack
+// copy cannot be used, the suspending pass reuses that stack
+// region for its own calls before entering S3.
+const PW_RESUME_STACK: usize = 183; // top of resume stack
+const PW_PCI_SAVE: usize = 184; // saved PCI config page
+const PW_GPE0: usize = 185;
+const PW_PM_TMR: usize = 186;
+const PW_FADT_FLAGS: usize = 187;
+const PW_SCI_INT: usize = 188;
+const PW_DESC_PAGE: usize = 189; // IDT/GDT descriptor copies
+const PW_LAST_WAKE_STS: usize = 190; // PM1 status at resume
+const PW_RESUME_CLAIMED: usize = 191; // atomic resume-entry claim
+
+fn power_hw(drv: usize) -> usize {
+    if drv == 0 {
+        return 0;
+    }
+    st_get(drv, DRV_HW)
+}
+
+// Scan DSDT AML for a byte string (device HID / name).
+fn dsdt_has(dsdt: usize, len: usize, needle: &str) -> bool {
+    let nlen = needle.len() as usize;
+    if len < nlen {
+        return false;
+    }
+    let mut pos: usize = 36;
+    while pos + nlen <= len {
+        let mut i: usize = 0;
+        let mut same = true;
+        while i < nlen {
+            if read_u8_at(dsdt + pos + i) != needle[i] as u8 {
+                same = false;
+                break;
+            }
+            i += 1;
+        }
+        if same {
+            return true;
+        }
+        pos += 1;
+    }
+    false
+}
+
+// Find a \_Sx sleep package in the DSDT; returns SLP_TYPa in
+// out[0], SLP_TYPb in out[1], false when absent/computed.
+// Same static-package scan acpi_parse_s5 uses for \_S5.
+fn dsdt_sleep_type(
+    dsdt: usize,
+    len: usize,
+    digit: u8,
+    out: usize,
+) -> bool {
+    let mut pos: usize = 36;
+    while pos + 8 < len {
+        if read_u8_at(dsdt + pos) == 95u8 // '_'
+            && read_u8_at(dsdt + pos + 1) == 83u8 // 'S'
+            && read_u8_at(dsdt + pos + 2) == digit
+            && read_u8_at(dsdt + pos + 3) == 95u8
+            && read_u8_at(dsdt + pos + 4) == 18u8
+        // PackageOp
+        {
+            let mut p = pos + 5;
+            let lead = read_u8_at(dsdt + p) as usize;
+            p = p + 1 + (lead >> 6);
+            if p >= len {
+                return false;
+            }
+            let elems = read_u8_at(dsdt + p) as usize;
+            p += 1;
+            if elems < 1 {
+                return false;
+            }
+            let mut scratch: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+            // SAFETY: descending-array base idiom (acpi.fer).
+            let sp: usize = unsafe { (&raw const scratch[3]) as usize };
+            if !acpi_aml_int(dsdt, p, len, sp) {
+                return false;
+            }
+            st_set(out, 0, st_get(sp, 0) & 7);
+            st_set(out, 1, st_get(sp, 0) & 7);
+            if elems >= 2
+                && acpi_aml_int(dsdt, st_get(sp, 1), len, sp)
+            {
+                st_set(out, 1, st_get(sp, 0) & 7);
+            }
+            return true;
+        }
+        pos += 1;
+    }
+    false
+}
+
+fn power_parse_fadt(
+    hw: usize,
+    fadt: usize,
+    len: usize,
+    pt: &PageTables,
+    pmm: &mut Pmm,
+) {
+    if len < 90 {
+        return;
+    }
+    st_set(hw, PW_SCI_INT, read_u16_at(fadt + 46) as usize);
+    st_set(hw, PW_PM1A_EVT, read_u32_at(fadt + 56) as usize);
+    st_set(hw, PW_PM1B_EVT, read_u32_at(fadt + 60) as usize);
+    st_set(hw, PW_PM1A_CNT, read_u32_at(fadt + 64) as usize);
+    st_set(hw, PW_PM1B_CNT, read_u32_at(fadt + 68) as usize);
+    st_set(hw, PW_PM_TMR, read_u32_at(fadt + 76) as usize);
+    st_set(hw, PW_GPE0, read_u32_at(fadt + 80) as usize);
+    if len >= 116 {
+        st_set(hw, PW_FADT_FLAGS, read_u32_at(fadt + 112) as usize);
+    }
+    let mut facs = read_u32_at(fadt + 36) as usize;
+    let mut dsdt = read_u32_at(fadt + 40) as usize;
+    if len >= 148 {
+        let x = read_u64_at(fadt + 132) as usize; // X_FIRMWARE_CTRL
+        if x != 0 {
+            facs = x;
+        }
+        let y = read_u64_at(fadt + 140) as usize; // X_DSDT
+        if y != 0 {
+            dsdt = y;
+        }
+    }
+    if len >= 196 {
+        // X_PM1a/b_EVT + X_PM1a/b_CNT GAS overrides (I/O space).
+        let a = acpi_gas(fadt, 148, 1u8);
+        if a != 0 {
+            st_set(hw, PW_PM1A_EVT, a);
+        }
+        let b = acpi_gas(fadt, 160, 1u8);
+        if b != 0 {
+            st_set(hw, PW_PM1B_EVT, b);
+        }
+        let c = acpi_gas(fadt, 172, 1u8);
+        if c != 0 {
+            st_set(hw, PW_PM1A_CNT, c);
+        }
+        let d = acpi_gas(fadt, 184, 1u8);
+        if d != 0 {
+            st_set(hw, PW_PM1B_CNT, d);
+        }
+    }
+    if facs != 0 && acpi_map(pt, &mut *pmm, facs, 4096)
+        && acpi_sig(facs, "FACS")
+    {
+        st_set(hw, PW_FACS, facs);
+    }
+    st_set(hw, PW_SLP3A, 99);
+    st_set(hw, PW_SLP3B, 99);
+    st_set(hw, PW_SLP4A, 99);
+    if dsdt != 0 && acpi_map(pt, &mut *pmm, dsdt, 4096)
+        && acpi_sig(dsdt, "DSDT")
+    {
+        let dlen = read_u32_at(dsdt + 4) as usize;
+        if dlen >= 36 && dlen <= 4194304
+            && acpi_map(pt, &mut *pmm, dsdt, dlen)
+        {
+            st_set(hw, PW_DSDT, dsdt);
+            let mut out: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+            // SAFETY: descending-array base idiom (acpi.fer).
+            let op: usize = unsafe { (&raw const out[3]) as usize };
+            if dsdt_sleep_type(dsdt, dlen, 51u8, op) {
+                // '3'
+                st_set(hw, PW_SLP3A, st_get(op, 0));
+                st_set(hw, PW_SLP3B, st_get(op, 1));
+            }
+            if dsdt_sleep_type(dsdt, dlen, 52u8, op) {
+                // '4'
+                st_set(hw, PW_SLP4A, st_get(op, 0));
+            }
+            if dsdt_has(dsdt, dlen, "PNP0C0A") {
+                st_set(hw, PW_BATTERY, 1);
+            }
+            if dsdt_has(dsdt, dlen, "ACPI0003") {
+                st_set(hw, PW_AC, 1);
+            }
+            if dsdt_has(dsdt, dlen, "_TZ_")
+                || dsdt_has(dsdt, dlen, "PNP0C0B")
+            {
+                st_set(hw, PW_THERMAL, 1);
+            }
+            if dsdt_has(dsdt, dlen, "PNP0C0D") {
+                st_set(hw, PW_LID, 1);
+            }
+            if dsdt_has(dsdt, dlen, "PNP0C0C") {
+                st_set(hw, PW_PWRBTN, 1);
+            }
+            if dsdt_has(dsdt, dlen, "PNP0C0E") {
+                st_set(hw, PW_SLEEPBTN, 1);
+            }
+            if dsdt_has(dsdt, dlen, "PNP0C09") {
+                st_set(hw, PW_EC, 1);
+            }
+        }
+    }
+    st_set(hw, PW_OK, 1);
+}
+
+// Power init: re-walk the ACPI tables acpi_init already found
+// (XSDT/RSDT address kept in the ACPI state) for the FADT.
+fn power_init(
+    sched: usize,
+    drv: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+) -> bool {
+    let hw = hw_ensure(drv, &mut *pmm);
+    if hw == 0 {
+        return false;
+    }
+    let acpi = st_get(sched, ST_ACPI);
+    if acpi == 0 || st_get(acpi, ACPI_OK) != 1 {
+        serial_write("power: no ACPI, power status unavailable\r\n");
+        return false;
+    }
+    let sdt = st_get(acpi, ACPI_XSDT);
+    let rsdp = st_get(acpi, ACPI_RSDP);
+    let rev = read_u8_at(rsdp + 15);
+    let entry_size = if rev >= 2u8 { 8usize } else { 4usize };
+    let sdt_len = read_u32_at(sdt + 4) as usize;
+    if sdt_len < 36 || sdt_len > 1048576 {
+        return false;
+    }
+    let entries = (sdt_len - 36) / entry_size;
+    let mut i: usize = 0;
+    while i < entries {
+        let mut table: usize = 0;
+        if entry_size == 8 {
+            table = read_u64_at(sdt + 36 + i * 8) as usize;
+        } else {
+            table = read_u32_at(sdt + 36 + i * 4) as usize;
+        }
+        if table != 0 && acpi_map(pt, &mut *pmm, table, 4096)
+            && acpi_sig(table, "FACP")
+        {
+            let tlen = read_u32_at(table + 4) as usize;
+            if tlen >= 36 && tlen <= 4194304
+                && acpi_map(pt, &mut *pmm, table, tlen)
+            {
+                power_parse_fadt(hw, table, tlen, pt, &mut *pmm);
+            }
+        }
+        i += 1;
+    }
+    if st_get(hw, PW_OK) != 1 {
+        serial_write("power: no FADT found\r\n");
+        return false;
+    }
+    serial_write("power: pm1a_evt=0x");
+    serial_write_hex(st_get(hw, PW_PM1A_EVT) as u64);
+    serial_write(" pm1a_cnt=0x");
+    serial_write_hex(st_get(hw, PW_PM1A_CNT) as u64);
+    serial_write(" slp3=");
+    serial_write_dec(st_get(hw, PW_SLP3A) as u64);
+    serial_write("/");
+    serial_write_dec(st_get(hw, PW_SLP3B) as u64);
+    serial_write(" slp4=");
+    serial_write_dec(st_get(hw, PW_SLP4A) as u64);
+    serial_write(" facs=0x");
+    serial_write_hex(st_get(hw, PW_FACS) as u64);
+    serial_write(" battery=");
+    serial_write_dec(st_get(hw, PW_BATTERY) as u64);
+    serial_write(" ac=");
+    serial_write_dec(st_get(hw, PW_AC) as u64);
+    serial_write(" thermal=");
+    serial_write_dec(st_get(hw, PW_THERMAL) as u64);
+    serial_write(" lid=");
+    serial_write_dec(st_get(hw, PW_LID) as u64);
+    serial_write(" pwrbtn=");
+    serial_write_dec(st_get(hw, PW_PWRBTN) as u64);
+    serial_write("\r\n");
+    true
+}
+
+fn power_s3_supported(hw: usize) -> bool {
+    hw != 0 && st_get(hw, PW_OK) == 1
+        && st_get(hw, PW_SLP3A) < 8
+        && st_get(hw, PW_FACS) != 0
+        && st_get(hw, PW_PM1A_CNT) != 0
+}
+
+// Save the caller context into slot words (see PW_SAVED_*):
+// caller rsp/rbp, return address and callee-saved registers.
+// Returns 0 on the suspending pass. After a wake,
+// power_resume_entry jumps to the saved RIP with rdi = slot;
+// pw_resumed restores the registers from the slot (not the
+// stack, which the suspending pass reuses) and jumps to the
+// saved return address with rax = 1, so the caller sees a
+// second return from this call.
+fn power_save_point(slot: usize) -> usize {
+    let mut ret: usize = 0;
+    // SAFETY: slot is the power state context area; resume
+    // restores exactly the saved register set before jumping
+    // to the saved return address with rax = 1.
+    unsafe {
+        asm!("mov rax, rbp\nadd rax, 16\nmov [{0}], rax\nlea rax, [pw_resumed + rip]\nmov [{0} + 8], rax\nmov [{0} + 88], rbx\nmov [{0} + 96], rbp\nmov [{0} + 104], r12\nmov [{0} + 112], r13\nmov [{0} + 120], r14\nmov [{0} + 128], r15\nmov rax, [rbp + 8]\nmov [{0} + 136], rax\nmov rax, [rbp]\nmov [{0} + 144], rax\nmov rax, 0\njmp pw_enter\npw_resumed:\nmov rbx, [rdi + 88]\nmov r12, [rdi + 104]\nmov r13, [rdi + 112]\nmov r14, [rdi + 120]\nmov r15, [rdi + 128]\nmov rbp, [rdi + 144]\nmov rsp, [rdi]\nmov rax, 1\njmp [rdi + 136]\npw_enter:", in("rdi") slot, out("rax") ret);
+    }
+    ret
+}
+
+fn power_resume_entry_addr() -> usize {
+    let mut v: usize = 0;
+    // SAFETY: loads the address of a Ferra function; no deref.
+    unsafe {
+        asm!("lea {0}, power_resume_entry", out("rax") v);
+    }
+    v
+}
+
+// First code after an S3 wake: the AP trampoline has switched
+// to long mode with the kernel page tables, loaded IDT/GDT and
+// called us on the resume stack, interrupts off. Restore the
+// saved main-loop context; everything else is re-initialised
+// in power_suspend's resumed branch. Never returns.
+fn power_resume_entry() {
+    let hw = read_u64_at(33552) as usize; // 0x8310 fixed slot
+    // Firmware may also SIPI the APs into this trampoline on
+    // S3 resume; only the first CPU may restore the saved
+    // context, the rest park. Atomic claim via lock xchg.
+    let mut claimed: usize = 1;
+    // SAFETY: hw is the power state page; the claim word is
+    // cleared before suspend and xchg is atomic across CPUs.
+    unsafe {
+        asm!("lock xchg [{0}], {1}", in("rdi") hw + PW_RESUME_CLAIMED * 8usize, inout("rcx") claimed);
+    }
+    if claimed != 0 {
+        loop {
+            halt_once();
+        }
+    }
+    serial_write("power: resume entry (waking vector)\r\n");
+    let slot = hw + PW_SAVED_RSP * 8;
+    let rip = st_get(hw, PW_SAVED_RIP);
+    // SAFETY: slot/rip were saved by power_save_point on the
+    // suspending pass; pw_resumed restores the context.
+    unsafe {
+        asm!("mov rdi, {0}\njmp {1}", in("rax") slot, in("rcx") rip);
+    }
+    halt_forever();
+}
+
+// Prepare the 0x8000 trampoline + FACS waking vector. Returns
+// false when S3 cannot be entered from here.
+fn power_prepare_resume(
+    sched: usize,
+    drv: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+) -> bool {
+    let hw = power_hw(drv);
+    if !power_s3_supported(hw) {
+        return false;
+    }
+    if st_get(hw, PW_RESUME_STACK) == 0 {
+        let stack = pmm.alloc_pages(4);
+        let desc = pmm.alloc_pages(1);
+        let pci_save = pmm.alloc_pages(1);
+        if stack == 0 || desc == 0 || pci_save == 0 {
+            return false;
+        }
+        zero_page(pci_save);
+        st_set(hw, PW_PCI_SAVE, pci_save);
+        let mut zp: usize = 0;
+        while zp < 4 {
+            zero_page(stack + zp * 4096);
+            zp += 1;
+        }
+        zero_page(desc);
+        st_set(hw, PW_RESUME_STACK, stack + 16384);
+        st_set(hw, PW_DESC_PAGE, desc);
+    }
+    let desc = st_get(hw, PW_DESC_PAGE);
+    // Current IDT/GDT descriptors (sidt/sgdt into desc/desc+16).
+    // SAFETY: desc is a kernel-owned page; sidt/sgdt write the
+    // 10-byte pseudo-descriptors the trampoline reloads.
+    unsafe {
+        asm!("sidt [{0}]", in("rax") desc);
+        asm!("sgdt [{0}]", in("rax") desc + 16);
+    }
+    // Copy the AP trampoline to 0x8000 and patch its slots
+    // (same layout smp_init uses; APs are already started and
+    // do not come back from S3, so reusing it is safe).
+    let src = sym_addr_smp(0);
+    let len = sym_addr_smp(1) - src;
+    let mut i: usize = 0;
+    while i < len {
+        write_u8_at(32768usize + i, read_u8_at(src + i));
+        i += 1;
+    }
+    write_u32_at(sym_addr_smp(2) - src + 32768usize, pt.pml4 as u32);
+    write_u64_at(
+        sym_addr_smp(3) - src + 32768usize,
+        st_get(hw, PW_RESUME_STACK) as u64,
+    );
+    write_u64_at(
+        sym_addr_smp(4) - src + 32768usize,
+        power_resume_entry_addr() as u64,
+    );
+    write_u64_at(sym_addr_smp(5) - src + 32768usize, desc as u64);
+    write_u64_at(
+        sym_addr_smp(10) - src + 32768usize,
+        (desc + 16) as u64,
+    );
+    // Fixed slots in the trampoline page, past the blob:
+    // 0x8300 sched, 0x8308 drv, 0x8310 hw.
+    write_u64_at(33536, sched as u64);
+    write_u64_at(33544, drv as u64);
+    write_u64_at(33552, hw as u64);
+    // A20: firmware S3 resume may enter with A20 disabled,
+    // which would wrap every kernel address above 1 MiB. The
+    // trampoline blob is position-dependent on 0x8000, so
+    // patch its first 3 bytes (cli/cld/xor) into a jump to a
+    // stub at 0x8200 that enables A20 via the fast gate
+    // (port 0x92), replays cli/cld/xor, and jumps back to
+    // offset 4. Hand-assembled; verified by the power gate.
+    write_u8_at(32768, 233u8); // jmp rel16
+    write_u8_at(32769, 253u8); // rel = 0x01FD -> 0x8200
+    write_u8_at(32770, 1u8);
+    // Stub at 0x8200: cli; cld; in al,0x92; or al,2;
+    // and al,0xFE; out 0x92,al; xor ax,ax; jmp 0x8004.
+    // (The xor must be in the stub: the patch above overwrote
+    // the trampoline's own xor opcode byte at offset 2, and
+    // AX holds the port-0x92 value the segment loads must
+    // not see.)
+    write_u8_at(33280, 250u8); // cli
+    write_u8_at(33281, 252u8); // cld
+    write_u8_at(33282, 228u8); // in al,0x92
+    write_u8_at(33283, 146u8);
+    write_u8_at(33284, 12u8); // or al,2
+    write_u8_at(33285, 2u8);
+    write_u8_at(33286, 36u8); // and al,0xFE
+    write_u8_at(33287, 254u8);
+    write_u8_at(33288, 230u8); // out 0x92,al
+    write_u8_at(33289, 146u8);
+    write_u8_at(33290, 49u8); // xor ax,ax
+    write_u8_at(33291, 192u8);
+    write_u8_at(33292, 233u8); // jmp rel16 0xFDF5 -> 0x8004
+    write_u8_at(33293, 245u8);
+    write_u8_at(33294, 253u8);
+    // FACS firmware waking vector = 0x8000 (real-mode entry);
+    // clear the x_waking_vector so firmware uses the legacy one.
+    let facs = st_get(hw, PW_FACS);
+    write_u32_at(facs + 12, 32768u32);
+    let facs_len = read_u32_at(facs + 4) as usize;
+    if facs_len >= 32 {
+        write_u64_at(facs + 24, 0u64);
+    }
+    true
+}
+
+// Firmware/QEMU reset PCI config space across S3 (BARs and
+// the command register come back cleared, so every polled
+// driver re-probe fails). Save the first 64 config bytes of
+// each bus-0 device before suspend; restore BARs, command
+// and interrupt line on resume, before driver re-init.
+fn power_pci_save(hw: usize) {
+    let page = st_get(hw, PW_PCI_SAVE);
+    if page == 0 {
+        return;
+    }
+    let mut dev: usize = 0;
+    while dev < 32 {
+        let id = pci_read(0, dev, 0, 0);
+        let base = page + dev * 64;
+        if id == 4294967295u32 {
+            write_u32_at(base, 4294967295u32);
+        } else {
+            let mut d: usize = 0;
+            while d < 16 {
+                write_u32_at(
+                    base + d * 4,
+                    pci_read(0, dev, 0, (d * 4) as u16),
+                );
+                d += 1;
+            }
+        }
+        dev += 1;
+    }
+}
+
+fn power_pci_restore(hw: usize) {
+    let page = st_get(hw, PW_PCI_SAVE);
+    if page == 0 {
+        return;
+    }
+    let mut dev: usize = 0;
+    while dev < 32 {
+        let base = page + dev * 64;
+        if read_u32_at(base) != 4294967295u32
+            && pci_read(0, dev, 0, 0) != 4294967295u32
+        {
+            // BARs first (dwords 4..9), then interrupt line
+            // (dword 15 low byte), then command (dword 1).
+            let mut d: usize = 4;
+            while d < 10 {
+                pci_write(
+                    0,
+                    dev,
+                    0,
+                    (d * 4) as u16,
+                    read_u32_at(base + d * 4),
+                );
+                d += 1;
+            }
+            let irq = read_u32_at(base + 60) & 255u32;
+            let cur15 = pci_read(0, dev, 0, 60);
+            pci_write(0, dev, 0, 60, (cur15 & 4294967040u32) | irq);
+            pci_write(0, dev, 0, 4, read_u32_at(base + 4));
+        }
+        dev += 1;
+    }
+}
+
+// Re-initialise everything QEMU/firmware reset across S3.
+// Runs in the restored main-loop context, interrupts off.
+fn power_reinit_after_resume(
+    sched: usize,
+    drv: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+) {
+    let hw = power_hw(drv);
+    // PM1 wake status (for the status report), then clear it.
+    let evt = st_get(hw, PW_PM1A_EVT);
+    if evt != 0 {
+        st_set(hw, PW_LAST_WAKE_STS, inw(evt as u16) as usize);
+        outw(evt as u16, 32768u16); // clear WAK_STS (bit 15)
+    }
+    // Firmware resume can leave the interrupt mode in APIC
+    // mode (IMCR), where the 8259 PIC never sees IRQ0/1/4;
+    // FerOS routes those through the PIC, so select PIC mode.
+    outb(34u16, 112u8); // IMCR select (0x22 <- 0x70)
+    outb(35u16, 0u8); // IMCR data (0x23): 0 = PIC mode
+    pic_remap();
+    outb(PIC1_DATA, 236u8); // unmask IRQ0 timer, IRQ1 kbd, IRQ4 serial
+    timer_init();
+    let _ser = serial_init(drv);
+    let _kbd = kbd_init(drv);
+    lapic_write(240, 383u32); // LAPIC spurious vector enable
+    // TSS: clear the busy bit in the GDT descriptor, reload TR.
+    let gdt = gdt_addr();
+    let access = read_u8_at(gdt + 40 + 5);
+    write_u8_at(gdt + 40 + 5, access & 253u8);
+    // SAFETY: reloads the task register with the kernel TSS
+    // selector after firmware reset it across S3.
+    unsafe {
+        asm!("mov ax, 40\nltr ax");
+    }
+    // AP CPUs do not resume; mark SMP offline (BSP only).
+    let smp = st_get(sched, ST_SMP);
+    if smp != 0 {
+        st_set(smp, SMP_ONLINE, 1);
+    }
+    // PCI config first: BARs/command were reset across S3.
+    power_pci_restore(hw);
+    // Polled device drivers: QEMU resets devices across S3, so
+    // re-probe/re-initialise each backend that was in use.
+    let blk_ok = blk_init(drv, &mut *pmm, pt);
+    serial_write("power: resume blk=");
+    serial_write_dec(if blk_ok { 1u64 } else { 0u64 });
+    if EDITION_NET {
+        let net_ok = net_init(drv, &mut *pmm, pt);
+        serial_write(" net=");
+        serial_write_dec(if net_ok { 1u64 } else { 0u64 });
+    }
+    let audio_ok = audio_init(drv, &mut *pmm, pt);
+    serial_write(" audio=");
+    serial_write_dec(if audio_ok { 1u64 } else { 0u64 });
+    let usb_ok = usb_init(drv, &mut *pmm, pt);
+    serial_write(" usb=");
+    serial_write_dec(if usb_ok { 1u64 } else { 0u64 });
+    // GPU: only when it was up before suspend (Desktop).
+    let pe = st_get(drv, DRV_PE);
+    if pe != 0 && st_get(pe, PE_GPU_OK) == 1 && EDITION_GPU {
+        let gpu_ok = gpu_init(pe, &mut *pmm, pt);
+        serial_write(" gpu=");
+        serial_write_dec(if gpu_ok { 1u64 } else { 0u64 });
+    }
+    serial_write("\r\n");
+}
+
+// Enter S3. Called from the main loop (power_poll). Returns
+// true after a successful suspend+resume cycle.
+fn power_suspend(
+    sched: usize,
+    drv: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+) -> bool {
+    let hw = power_hw(drv);
+    if !power_prepare_resume(sched, drv, &mut *pmm, pt) {
+        serial_write("power: S3 suspend not supported here\r\n");
+        return false;
+    }
+    // Clear WAK_STS and enable wake in PM1 event blocks.
+    let evt = st_get(hw, PW_PM1A_EVT);
+    if evt != 0 {
+        outw(evt as u16, 32768u16);
+        let en = inw((evt + 2) as u16);
+        outw((evt + 2) as u16, en | 32768u16);
+    }
+    power_pci_save(hw);
+    st_set(hw, PW_RESUME_CLAIMED, 0);
+    st_set(hw, PW_SUSPENDS, st_get(hw, PW_SUSPENDS) + 1);
+    serial_write("power: entering S3 suspend (wake to resume)\r\n");
+    disable_interrupts();
+    let slot = hw + PW_SAVED_RSP * 8;
+    let resumed = power_save_point(slot);
+    if resumed == 0 {
+        // First pass: write SLP_TYPa/b + SLP_EN to PM1 control.
+        let pm1a = st_get(hw, PW_PM1A_CNT);
+        let sci_en = inw(pm1a as u16) & 1u16;
+        let va = ((st_get(hw, PW_SLP3A) as u16) << 10)
+            | 8192u16 | sci_en;
+        outw(pm1a as u16, va);
+        let pm1b = st_get(hw, PW_PM1B_CNT);
+        if pm1b != 0 {
+            let vb = ((st_get(hw, PW_SLP3B) as u16) << 10)
+                | 8192u16 | sci_en;
+            outw(pm1b as u16, vb);
+        }
+        // If S3 was not taken we are still running: bounded
+        // spin, then report failure instead of hanging.
+        let mut n: usize = 0;
+        while n < 50000000 {
+            n += 1;
+        }
+        enable_interrupts();
+serial_write("power: S3 entry did not take effect\r\n");
+        return false;
+    }
+    // Resumed: interrupts still off, main context restored.
+    power_reinit_after_resume(sched, drv, &mut *pmm, pt);
+    st_set(hw, PW_RESUMES, st_get(hw, PW_RESUMES) + 1);
+    enable_interrupts();
+    serial_write("power: resumed from S3, resumes=");
+    serial_write_dec(st_get(hw, PW_RESUMES) as u64);
+    serial_write("\r\n");
+    true
+}
+
+// Main-loop hook: serve a pending suspend request.
+fn power_poll(
+    sched: usize,
+    drv: usize,
+    pmm: &mut Pmm,
+    pt: &PageTables,
+) {
+    let hw = power_hw(drv);
+    if hw != 0 && st_get(hw, PW_SUSPEND_REQ) == 1 {
+        st_set(hw, PW_SUSPEND_REQ, 0);
+        let _done = power_suspend(sched, drv, &mut *pmm, pt);
+    }
+}
+
+// SYS_POWER (52): power(op, a, b)
+//   op 0: status snapshot into user buf a, len b (>= 160):
+//         20 u64 words ok, s3_supported, slp3a, slp3b, slp4a,
+//         battery, ac, thermal, lid, pwrbtn, sleepbtn, ec,
+//         suspends, resumes, pm1a_evt, pm1a_cnt, facs_present,
+//         sci_int, last_wake_sts, suspend_pending
+//   op 1: request S3 suspend (root; served by the main loop)
+fn kern_power(sched: usize, op: usize, a: usize, b: usize) -> i64 {
+    let drv = st_get(sched, ST_DRV);
+    let hw = power_hw(drv);
+    if op == 0 {
+        if b < 160 || !user_ptr_ok(sched, a, 160) {
+            return ERR_EFAULT;
+        }
+        let mut i: usize = 0;
+        while i < 20 {
+            write_u64_at(a + i * 8, 0u64);
+            i += 1;
+        }
+        if hw == 0 {
+            return 0;
+        }
+        write_u64_at(a, st_get(hw, PW_OK) as u64);
+        write_u64_at(
+            a + 8,
+            if power_s3_supported(hw) { 1u64 } else { 0u64 },
+        );
+        write_u64_at(a + 16, st_get(hw, PW_SLP3A) as u64);
+        write_u64_at(a + 24, st_get(hw, PW_SLP3B) as u64);
+        write_u64_at(a + 32, st_get(hw, PW_SLP4A) as u64);
+        write_u64_at(a + 40, st_get(hw, PW_BATTERY) as u64);
+        write_u64_at(a + 48, st_get(hw, PW_AC) as u64);
+        write_u64_at(a + 56, st_get(hw, PW_THERMAL) as u64);
+        write_u64_at(a + 64, st_get(hw, PW_LID) as u64);
+        write_u64_at(a + 72, st_get(hw, PW_PWRBTN) as u64);
+        write_u64_at(a + 80, st_get(hw, PW_SLEEPBTN) as u64);
+        write_u64_at(a + 88, st_get(hw, PW_EC) as u64);
+        write_u64_at(a + 96, st_get(hw, PW_SUSPENDS) as u64);
+        write_u64_at(a + 104, st_get(hw, PW_RESUMES) as u64);
+        write_u64_at(a + 112, st_get(hw, PW_PM1A_EVT) as u64);
+        write_u64_at(a + 120, st_get(hw, PW_PM1A_CNT) as u64);
+        write_u64_at(
+            a + 128,
+            if st_get(hw, PW_FACS) != 0 { 1u64 } else { 0u64 },
+        );
+        write_u64_at(a + 136, st_get(hw, PW_SCI_INT) as u64);
+        write_u64_at(a + 144, st_get(hw, PW_LAST_WAKE_STS) as u64);
+        write_u64_at(a + 152, st_get(hw, PW_SUSPEND_REQ) as u64);
+        return 0;
+    }
+    if op == 1 {
+        if cur_uid(sched) != 0 {
+            return ERR_PERM;
+        }
+        if !power_s3_supported(hw) {
+            return ERR_NODEV;
+        }
+        if st_get(hw, PW_SUSPEND_REQ) == 1 {
+            return ERR_EAGAIN;
+        }
+        st_set(hw, PW_SUSPEND_REQ, 1);
+        return 0;
+    }
+    ERR_EINVAL
+}

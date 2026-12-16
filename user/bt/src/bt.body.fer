@@ -1,0 +1,102 @@
+// ---- /bin/bt: Bluetooth status (Track 4 groundwork) ----
+//   bt status    controller presence + HCI self-test result
+//   bt scan      LE scan (ENODEV: QEMU has no Bluetooth
+//                device and no HCI transport driver exists)
+//   bt selftest  rerun the HCI H4 skeleton self-test
+// Kernel side: SYS_BT (54), drivers/bluetooth.
+// See docs/BLUETOOTH.md.
+
+const SYS_BT: usize = 54;
+
+fn bt_word(buf: usize, i: usize) -> usize {
+    read_u64(buf + i * 8) as usize
+}
+
+fn bt_status(buf: usize) -> i64 {
+    sys_call(SYS_BT, 0, buf, 96)
+}
+
+fn bt_print(buf: usize) {
+    if bt_word(buf, 0) == 1 {
+        print_str("bluetooth: controller present kind=");
+        print_num(bt_word(buf, 1));
+        print_str(" dev=");
+        print_num(bt_word(buf, 2));
+        print_str(" (no HCI transport driver yet)\r\n");
+    } else {
+        print_str("bluetooth: no device (QEMU offers no Bluetooth device; no HCI transport driver yet)\r\n");
+    }
+    print_str("bluetooth: hci-selftest=");
+    print_num(bt_word(buf, 3));
+    print_str("/");
+    print_num(bt_word(buf, 4));
+    print_str(" rx=");
+    print_num(bt_word(buf, 5));
+    print_str(" errors=");
+    print_num(bt_word(buf, 6));
+    print_str("\r\n");
+}
+
+fn run() {
+    let buf = scratch();
+    if argc() < 2 {
+        if bt_status(buf) < 0 {
+            print_str("bluetooth: SYS_BT unavailable\r\n");
+            exit(1);
+        }
+        bt_print(buf);
+        exit(0);
+    }
+    let cmd = argv_ptr(1);
+    let clen = buf_len(cmd);
+    if buf_eq_str(cmd, clen, "status") {
+        if bt_status(buf) < 0 {
+            print_str("bluetooth: SYS_BT unavailable\r\n");
+            exit(1);
+        }
+        bt_print(buf);
+        exit(0);
+    }
+    if buf_eq_str(cmd, clen, "selftest") {
+        let r = sys_call(SYS_BT, 1, 0, 0);
+        if r < 0 {
+            print_str("bluetooth: selftest unavailable (");
+            print_i64(r);
+            print_str(")\r\n");
+            exit(1);
+        }
+        if bt_status(buf) >= 0 {
+            print_str("bluetooth: hci-selftest=");
+            print_num(bt_word(buf, 3));
+            print_str("/");
+            print_num(bt_word(buf, 4));
+            print_str("\r\n");
+        }
+        exit(0);
+    }
+    if buf_eq_str(cmd, clen, "scan") {
+        let r = sys_call(SYS_BT, 2, 0, 0);
+        if r < 0 {
+            print_str("bluetooth: scan unavailable: no Bluetooth device (");
+            print_i64(r);
+            print_str(")\r\n");
+            exit(1);
+        }
+        print_str("bluetooth: scan started\r\n");
+        exit(0);
+    }
+    print_str("usage: bt [status|scan|selftest]\r\n");
+    exit(1);
+}
+
+fn main() {
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut si: usize = 0;
+    while si < 1024 {
+        scratch_vec.push(0u64);
+        si += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    run();
+}

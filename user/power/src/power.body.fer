@@ -1,0 +1,172 @@
+// ---- /bin/power: power status + suspend (Track 4) ----
+//   power status     ACPI sleep states, battery/AC/thermal
+//                    presence, suspend/resume counters
+//   power suspend    ACPI S3 suspend to RAM (root); the main
+//                    loop serves it, wake resumes the session
+//   power poweroff   ACPI poweroff (SYS_HALT 1, root)
+//   power reboot     ACPI reboot (SYS_HALT 2, root)
+// Kernel side: SYS_POWER (52), drivers/power. Battery charge
+// and AC online state need an AML interpreter and are not
+// reported; presence only, honestly.
+
+const SYS_POWER: usize = 52;
+
+fn pw_word(buf: usize, i: usize) -> usize {
+    read_u64(buf + i * 8) as usize
+}
+
+fn pw_yes(v: usize) -> &str {
+    if v == 1 { "yes" } else { "no" }
+}
+
+fn pw_status(buf: usize) -> i64 {
+    sys_call(SYS_POWER, 0, buf, 160)
+}
+
+fn pw_print(buf: usize) {
+    if pw_word(buf, 0) != 1 {
+        print_str("power: ACPI power info unavailable\r\n");
+        return;
+    }
+    print_str("power: s3=");
+    print_str(pw_yes(pw_word(buf, 1)));
+    print_str(" slp3_typ=");
+    print_num(pw_word(buf, 2));
+    print_str("/");
+    print_num(pw_word(buf, 3));
+    print_str(" slp4_typ=");
+    print_num(pw_word(buf, 4));
+    print_str(" facs=");
+    print_str(pw_yes(pw_word(buf, 16)));
+    print_str(" sci_irq=");
+    print_num(pw_word(buf, 17));
+    print_str("\r\n");
+    print_str("power: battery=");
+    print_str(pw_yes(pw_word(buf, 5)));
+    print_str(" ac_adapter=");
+    print_str(pw_yes(pw_word(buf, 6)));
+    print_str(" thermal=");
+    print_str(pw_yes(pw_word(buf, 7)));
+    print_str(" lid=");
+    print_str(pw_yes(pw_word(buf, 8)));
+    print_str(" power_button=");
+    print_str(pw_yes(pw_word(buf, 9)));
+    print_str(" sleep_button=");
+    print_str(pw_yes(pw_word(buf, 10)));
+    print_str(" ec=");
+    print_str(pw_yes(pw_word(buf, 11)));
+    print_str("\r\n");
+    if pw_word(buf, 5) == 0 && pw_word(buf, 6) == 0 {
+        print_str("power: no battery/AC device (desktop/VM); charge state not available\r\n");
+    }
+    print_str("power: suspends=");
+    print_num(pw_word(buf, 12));
+    print_str(" resumes=");
+    print_num(pw_word(buf, 13));
+    print_str(" pm1a_evt=");
+    print_num(pw_word(buf, 14));
+    print_str(" pm1a_cnt=");
+    print_num(pw_word(buf, 15));
+    print_str("\r\n");
+}
+
+fn run() {
+    let buf = scratch();
+    if argc() < 2 {
+        if pw_status(buf) < 0 {
+            print_str("power: SYS_POWER unavailable\r\n");
+            exit(1);
+        }
+        pw_print(buf);
+        exit(0);
+    }
+    let cmd = argv_ptr(1);
+    let clen = buf_len(cmd);
+    if buf_eq_str(cmd, clen, "status") {
+        if pw_status(buf) < 0 {
+            print_str("power: SYS_POWER unavailable\r\n");
+            exit(1);
+        }
+        pw_print(buf);
+        exit(0);
+    }
+    if buf_eq_str(cmd, clen, "suspend") {
+        if my_uid() != 0 {
+            print_str("power: suspend is root only\r\n");
+            exit(1);
+        }
+        let before = if pw_status(buf) >= 0 {
+            pw_word(buf, 13)
+        } else {
+            0usize
+        };
+        let r = sys_call(SYS_POWER, 1, 0, 0);
+        if r < 0 {
+            print_str("power: suspend unavailable (");
+            print_i64(r);
+            print_str(")\r\n");
+            exit(1);
+        }
+        print_str("power: suspending (S3); wake the machine to resume\r\n");
+        // The main loop performs the suspend; this process is
+        // frozen in RAM across S3 and continues after resume.
+        // Poll the resume counter so the message after wake is
+        // ordered after the kernel resume line.
+        let mut waited: usize = 0;
+        loop {
+            sleep_ms(200);
+            waited += 200;
+            if pw_status(buf) >= 0 && pw_word(buf, 13) > before {
+                break;
+            }
+            if waited > 3600000 {
+                break;
+            }
+        }
+        print_str("power: resumed\r\n");
+        if pw_status(buf) >= 0 {
+            pw_print(buf);
+        }
+        exit(0);
+    }
+    if buf_eq_str(cmd, clen, "poweroff")
+        || buf_eq_str(cmd, clen, "reboot")
+    {
+        if my_uid() != 0 {
+            print_str("power: root only\r\n");
+            exit(1);
+        }
+        let mode = if buf_eq_str(cmd, clen, "poweroff") {
+            1usize
+        } else {
+            2usize
+        };
+        print_str(if mode == 1 {
+            "power: powering off\r\n"
+        } else {
+            "power: rebooting\r\n"
+        });
+        let r = sys_call(SYS_HALT, mode, 0, 0);
+        if r < 0 {
+            print_str("power: halt request failed\r\n");
+            exit(1);
+        }
+        loop {
+            sleep_ms(1000);
+        }
+    }
+    print_str("usage: power status|suspend|poweroff|reboot\r\n");
+    exit(1);
+}
+
+fn main() {
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut si: usize = 0;
+    while si < 1024 {
+        scratch_vec.push(0u64);
+        si += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    run();
+}

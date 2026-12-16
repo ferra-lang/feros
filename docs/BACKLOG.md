@@ -504,6 +504,90 @@ dispatch). See docs/SELFBUILD.md and docs/EDITIONS.md.
       tests/qemu/custom-edition.sh: host workflow checks +
       minimal custom edition booting in QEMU
 
+## Quality desktop wave (Dat, 2026-12-15)
+
+Desktop UX first; performance is part of UX; compactness is not an
+excuse for missing features. Plan: docs/DESKTOP-ROADMAP.md.
+Design + backlog only until Dat dispatches each track.
+
+- [x] GPU 2D acceleration (Track 1, done 2026-12-15): the
+      virtio-gpu 2D command set has no blit/fill/alpha commands,
+      so the host-side offload that exists is used fully —
+      feature negotiation, hardware cursor plane (device
+      composites the cursor; mouse moves need no damage
+      recomposite, software cursor fallback), batched present
+      (SYS_GPU op 8: host TRANSFER per rect + one FLUSH of the
+      union per display, op 2 fallback), accel command list
+      (op 9 fill/blit/alpha-fill/scaled-blit on the backing,
+      CPU fallback in the compositor), caps query (op 6).
+      Surface compositing/animation blending stay guest-CPU
+      (row-copy + two-pixel packed blend fast paths) until a
+      virgl SUBMIT_3D backend exists. No vsync source exists in
+      virtio-gpu; pacing stays the 2-tick animation cap. Gate
+      tests/qemu/gpu.sh 27/27 (caps/cursor/glass; virgl boot
+      skipped, no host GL) + animation gate 38/39 with fps
+      re-measured (DESKTOP-ROADMAP section 1). 60 fps at
+      1920x1080 on real hardware remains the acceptance bar and
+      is NOT met/measured; QEMU TCG numbers are labelled as such
+- [x] Glass/blur effects (Track 1, 2026-12-15): backdrop blur
+      (4x4-block downsample average) + tint on window titlebars,
+      taskbar and launcher in the shell — best feasible today
+      (no blur command in virtio-gpu 2D, virgl rendering not
+      built yet); flat theme fallback, Settings Display
+      "Glass / blur" toggle persisted per user (glass=0|1,
+      default off so TCG redraw cost and exact-colour gates are
+      unchanged until opted in). Gated in tests/qemu/gpu.sh
+      (titlebar row colours flat 5 vs glass 42, persistence
+      across sign-out/in, exact flat colours restored;
+      screenshots build/screenshots/gpu-{flat,glass}.png)
+- [ ] virtio-gpu 3D (virgl) exploration; real GPU drivers
+      (Intel/AMD first) after virtio path is solid. First steps
+      done 2026-12-15: VIRGL feature negotiated when offered,
+      GET_CAPSET_INFO/GET_CAPSET + CTX_CREATE +
+      RESOURCE_CREATE_3D/attach probe at init, logged and in
+      SYS_GPU op 6 caps; SUBMIT_3D rendering not built. This
+      host cannot run virgl at all (no /dev/dri, no libEGL;
+      QEMU: "egl: no drm render node available", plain
+      virtio-gpu-pci offers virgl=0), so the probe is
+      unverified against a GL device — gpu.sh --gl-boot runs
+      it on hosts with a GL stack. Even there, QEMU virgl is
+      host rendering (llvmpipe without a GPU), not a guest GPU
+      driver; real-hardware GPU drivers remain future work
+- [ ] Browser layer 1 (pure Ferra, new): HTML/DOM/CSS/layout/text,
+      images, HTTPS, tabs/history — documentation/news/simple
+      sites; golden-screenshot + parser-fuzz gates
+- [ ] Browser layer 2: JavaScript engine (bytecode VM) + DOM
+      bindings, events, fetch
+- [ ] Browser layer 3: forms, storage, WebSocket, canvas, media,
+      workers, WebAssembly
+- [ ] Browser hardening: per-tab process isolation, permission
+      prompts, auto-update
+- [ ] Desktop apps: editor (LSP + git), media (image/audio/video),
+      mail (IMAP/SMTP), office basics (Markdown/ODF subset, PDF),
+      app store front-end over ferra-pkg
+- [ ] Wi-Fi: 802.11 + WPA2/WPA3, one chipset family first,
+      settings UI. Groundwork done 2026-12-15 (Track 4):
+      MAC skeleton (probe/beacon parse/scan cache/state
+      machine/FCS, self-test 8/8) + PCI probe + design
+      (docs/WIFI.md); QEMU has no 802.11 device, so no
+      chipset driver yet — virtual radio is next
+- [ ] Audio: HD Audio, mixer, per-app volume. First slice
+      done 2026-12-15 (Track 4): virtio-sound PCM playback
+      (tone/wav, master volume/mute, capture-verified gate)
+      + Intel HDA probe only; HDA playback, mixer and
+      per-app volume remain (docs/AUDIO.md)
+- [ ] Bluetooth: HCI + HID/audio profiles, pairing UI.
+      Groundwork done 2026-12-15 (Track 4): HCI H4 skeleton
+      (command/event/LE-adv/ACL reassembly, self-test 9/9)
+      + probe + design (docs/BLUETOOTH.md); QEMU 8.2 has no
+      Bluetooth device — xHCI bulk/isochronous is next
+- [ ] Power: ACPI battery/thermal, suspend/resume, brightness;
+      precision touchpad gestures, HiDPI polish. First slice
+      done 2026-12-15 (Track 4): ACPI status (presence only,
+      no AML interpreter) + S3 suspend/resume QEMU-gated
+      (docs/POWER.md); battery charge/thermal readings,
+      brightness, SCI/GPE events remain
+
 ## Research only (do not implement yet)
 
 Recorded 2026-12-13 as research notes only; no implementation

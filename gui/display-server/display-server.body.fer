@@ -16,6 +16,22 @@
 // composited bottom); later clients are windows above it.
 // Decorations are client-side (V4.3 §1.3): the server draws only
 // a focus border and the cursor.
+//
+// GPU path (quality-desktop wave, DESKTOP-ROADMAP section 1):
+// caps are queried once (SYS_GPU op 6). When the virtio-gpu
+// hardware cursor plane is live the device composites the
+// cursor, so mouse moves need no damage recomposite at all;
+// otherwise the software cursor below is the fallback.
+// Presents are batched (op 8: host TRANSFER per rect, one
+// host FLUSH of the union per display) with per-rect op 2 as
+// fallback, and background/border fills go through the accel
+// command list (op 9) with CPU fill as fallback. virtio-gpu
+// 2D has no blit/alpha commands, so surface compositing and
+// animation blending stay on the guest CPU (fast paths in
+// composite_disp/anim_overlay) until a virgl SUBMIT_3D
+// backend exists; caps log says whether virgl is present.
+// Scratch: 7552 hw-cursor flag, 7560 present-batch count,
+// 7568 batch entries (8x32), 7824 accel entries (5x64).
 
 const MAX_CLIENTS: usize = 4;
 
@@ -112,17 +128,22 @@ fn fill_rect_s(
     // aligned (the common case: background and borders) — the
     // per-pixel loop is the compositor's hot path under TCG.
     let pair = (c as u64) | ((c as u64) << 32);
+    let dw = disp_w_of(disp);
+    let dh = disp_h_of(disp);
+    let x1 = if x + w > dw { dw } else { x + w };
+    let y1 = if y + h > dh { dh } else { y + h };
     let mut yy = y;
-    while yy < y + h && yy < disp_h_of(disp) {
+    while yy < y1 {
+        let row = fb + (yy * dw + x) * 4;
         let mut xx = x;
         if xx % 2 == 0 {
-            while xx + 1 < x + w && xx + 1 < disp_w_of(disp) {
-                write_u64(fb + (yy * disp_w_of(disp) + xx) * 4, pair);
+            while xx + 1 < x1 {
+                write_u64(row + (xx - x) * 4, pair);
                 xx += 2;
             }
         }
-        while xx < x + w && xx < disp_w_of(disp) {
-            write_u32(fb + (yy * disp_w_of(disp) + xx) * 4, c);
+        while xx < x1 {
+            write_u32(row + (xx - x) * 4, c);
             xx += 1;
         }
         yy += 1;
@@ -221,6 +242,75 @@ fn fill_rect_clip(
     }
 }
 
+
+
+fn hw_cursor() -> bool {
+    read_u64(scratch() + 7552) != 0u64
+}
+
+// One accel-list fill (SYS_GPU op 9); false = caller uses the
+// CPU fill_rect_s fallback.
+fn gpu_fill(
+    disp: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    c: u32,
+) -> bool {
+    let e = scratch() + 7824;
+    write_u64(e, 1u64); // op fill
+    write_u64(e + 8, (x | (disp << 32)) as u64);
+    write_u64(e + 16, y as u64);
+    write_u64(e + 24, w as u64);
+    write_u64(e + 32, h as u64);
+    write_u64(e + 40, c as u64);
+    write_u64(e + 48, 0u64);
+    write_u64(e + 56, 0u64);
+    sys_call(SYS_GPU, 9, e, 1) == 1
+}
+
+// Queue a present rect; present_flush() submits the batch.
+fn present_add(disp: usize, x: usize, y: usize, w: usize, h: usize) {
+    let n = read_u64(scratch() + 7560) as usize;
+    if n >= 8 {
+        present_flush();
+    }
+    let n = read_u64(scratch() + 7560) as usize;
+    let e = scratch() + 7568 + n * 32;
+    write_u64(e, (x | (disp << 32)) as u64);
+    write_u64(e + 8, y as u64);
+    write_u64(e + 16, w as u64);
+    write_u64(e + 24, h as u64);
+    write_u64(scratch() + 7560, (n + 1) as u64);
+}
+
+fn present_flush() {
+    let n = read_u64(scratch() + 7560) as usize;
+    if n == 0 {
+        return;
+    }
+    write_u64(scratch() + 7560, 0u64);
+    if sys_call(SYS_GPU, 8, scratch() + 7568, n) == 0 {
+        return;
+    }
+    // CPU/legacy fallback: per-rect transfer+flush (op 2).
+    let mut i: usize = 0;
+    while i < n {
+        let e = scratch() + 7568 + i * 32;
+        let xw = read_u64(e) as usize;
+        let _f = sys_call(
+            SYS_GPU,
+            2,
+            (xw & 65535)
+                | ((read_u64(e + 8) as usize & 65535) << 16)
+                | (((xw >> 32) & 1) << 32),
+            (read_u64(e + 16) as usize & 65535)
+                | ((read_u64(e + 24) as usize & 65535) << 16),
+        );
+        i += 1;
+    }
+}
 
 // ---- Animation engine (docs/DESKTOP-UI.md section 8) ----
 // ONE shared engine in the compositor. Clients declare an
@@ -570,20 +660,39 @@ fn anim_overlay(
     if base == 0 {
         return;
     }
-    // Base layer over the whole region (nearest sampling,
-    // fixed-point x step; no per-pixel division).
+    // Base layer over the whole region. Fast path rdw==rw
+    // (no horizontal scale, the common case): row segment
+    // copy, two pixels per u64. Otherwise nearest sampling
+    // with a fixed-point x step (no per-pixel division).
     let xstep = rw * 65536 / rdw;
     let mut dy = iy0;
     while dy < iy1 {
         let sy = ((dy - rdy) as usize) * rh / rdh;
-        let mut acc = ((ix0 - rdx) as usize) * xstep;
-        let mut dx = ix0;
-        while dx < ix1 {
-            let sx = acc >> 16;
-            let c = read_u32(base + (sy * rw + sx) * 4);
-            write_u32(fb + ((dy as usize) * dw + (dx - ox) as usize) * 4, c);
-            acc += xstep;
-            dx += 1;
+        let srow = base + (sy * rw + (ix0 - rdx) as usize) * 4;
+        let drow = fb + ((dy as usize) * dw + (ix0 - ox) as usize) * 4;
+        let seg = (ix1 - ix0) as usize;
+        if rdw == rw {
+            let mut k: usize = 0;
+            if (ix0 - ox) % 2 == 0 && (ix0 - rdx) % 2 == 0 {
+                while k + 1 < seg {
+                    write_u64(drow + k * 4, read_u64(srow + k * 4));
+                    k += 2;
+                }
+            }
+            while k < seg {
+                write_u32(drow + k * 4, read_u32(srow + k * 4));
+                k += 1;
+            }
+        } else {
+            let mut acc = ((ix0 - rdx) as usize) * xstep;
+            let mut dx = ix0;
+            while dx < ix1 {
+                let sx = acc >> 16;
+                let c = read_u32(base + (sy * rw + sx) * 4);
+                write_u32(drow + (dx - ix0) as usize * 4, c);
+                acc += xstep;
+                dx += 1;
+            }
         }
         dy += 1;
     }
@@ -639,20 +748,65 @@ fn anim_overlay(
     let mut yy = ay0;
     while yy < ay1 {
         let sy = ((yy - ady) as usize) * rh / adh;
-        let mut acc = ((ax0 - adx) as usize) * astep;
-        let mut xx = ax0;
-        while xx < ax1 {
-            let sx = acc >> 16;
-            let fg = read_u32(anim_snap + (sy * rw + sx) * 4);
-            let at = fb + ((yy as usize) * dw + (xx - ox) as usize) * 4;
-            if a256 >= 256 {
-                write_u32(at, fg);
-            } else {
-                let bg = read_u32(at);
-                write_u32(at, anim_blend(fg, bg, a256));
+        let drow = fb + ((yy as usize) * dw + (ax0 - ox) as usize) * 4;
+        let seg = (ax1 - ax0) as usize;
+        if adw == rw {
+            // No horizontal scale: row copy (opaque) or
+            // two-pixel packed RB/G blend in one u64 (lanes
+            // cannot carry: each channel sum <= 255*256).
+            let srow = anim_snap + (sy * rw + (ax0 - adx) as usize) * 4;
+            let mut k: usize = 0;
+            if (ax0 - ox) % 2 == 0 && (ax0 - adx) % 2 == 0 {
+                while k + 1 < seg {
+                    let fg = read_u64(srow + k * 4);
+                    if a256 >= 256 {
+                        write_u64(drow + k * 4, fg);
+                    } else {
+                        let bg = read_u64(drow + k * 4);
+                        let a = a256 as u64;
+                        let rb = (((fg & 71777214294589695u64) * a)
+                            + ((bg & 71777214294589695u64)
+                                * (256u64 - a)))
+                            >> 8;
+                        let g = (((fg & 280375465148160u64) * a)
+                            + ((bg & 280375465148160u64)
+                                * (256u64 - a)))
+                            >> 8;
+                        write_u64(
+                            drow + k * 4,
+                            (rb & 71777214294589695u64)
+                                | (g & 280375465148160u64),
+                        );
+                    }
+                    k += 2;
+                }
             }
-            acc += astep;
-            xx += 1;
+            while k < seg {
+                let fg = read_u32(srow + k * 4);
+                if a256 >= 256 {
+                    write_u32(drow + k * 4, fg);
+                } else {
+                    let bg = read_u32(drow + k * 4);
+                    write_u32(drow + k * 4, anim_blend(fg, bg, a256));
+                }
+                k += 1;
+            }
+        } else {
+            let mut acc = ((ax0 - adx) as usize) * astep;
+            let mut xx = ax0;
+            while xx < ax1 {
+                let sx = acc >> 16;
+                let fg = read_u32(anim_snap + (sy * rw + sx) * 4);
+                let at = drow + (xx - ax0) as usize * 4;
+                if a256 >= 256 {
+                    write_u32(at, fg);
+                } else {
+                    let bg = read_u32(at);
+                    write_u32(at, anim_blend(fg, bg, a256));
+                }
+                acc += astep;
+                xx += 1;
+            }
         }
         yy += 1;
     }
@@ -783,7 +937,10 @@ fn composite_disp(
         }
     }
     if !anim_covers {
-        fill_rect_s(fb, disp, lx, ly, lw, lh, rgb(14, 26, 43));
+        // Accel-list fill, CPU fallback (see header).
+        if !gpu_fill(disp, lx, ly, lw, lh, rgb(14, 26, 43)) {
+            fill_rect_s(fb, disp, lx, ly, lw, lh, rgb(14, 26, 43));
+        }
     }
     let mut i: usize = 0;
     while i < MAX_CLIENTS && !anim_covers {
@@ -815,53 +972,56 @@ fn composite_disp(
                 let mut dy = dy_start;
                 while dy < dy_end {
                     let sy = dy * 100 / scale;
-                    let mut dx = dx_start;
+                    let srow = shm + (sy * ww + dx_start) * 4;
+                    let drow = fb + ((wy + dy) * dw + (wx + dx_start - ox)) * 4;
+                    let seg = dx_end - dx_start;
+                    let mut k: usize = 0;
                     if scale == 100 {
                         // Two pixels per u64 when aligned.
-                        if (wx + dx) % 2 == 0 && (sy * ww + dx) % 2 == 0 {
-                            while dx + 1 < dx_end {
-                                let pair =
-                                    read_u64(shm + (sy * ww + dx) * 4);
+                        if (wx + dx_start) % 2 == 0
+                            && (sy * ww + dx_start) % 2 == 0
+                        {
+                            while k + 1 < seg {
                                 write_u64(
-                                    fb + ((wy + dy) * dw + (wx + dx - ox)) * 4,
-                                    pair,
+                                    drow + k * 4,
+                                    read_u64(srow + k * 4),
                                 );
-                                dx += 2;
+                                k += 2;
                             }
                         }
-                        while dx < dx_end {
-                            let c = read_u32(shm + (sy * ww + dx) * 4);
-                            write_u32(
-                                fb + ((wy + dy) * dw + (wx + dx - ox)) * 4,
-                                c,
-                            );
-                            dx += 1;
+                        while k < seg {
+                            write_u32(drow + k * 4, read_u32(srow + k * 4));
+                            k += 1;
                         }
                     } else {
-                        while dx < dx_end {
-                            let sx = dx * 100 / scale;
+                        // Fixed-point source step, no division
+                        // in the inner loop.
+                        let step = 100usize * 65536 / scale;
+                        let mut acc = dx_start * step;
+                        while k < seg {
+                            let sx = acc >> 16;
                             let c = read_u32(shm + (sy * ww + sx) * 4);
-                            write_u32(
-                                fb + ((wy + dy) * dw + (wx + dx - ox)) * 4,
-                                c,
-                            );
-                            dx += 1;
+                            write_u32(drow + k * 4, c);
+                            acc += step;
+                            k += 1;
                         }
                     }
                     dy += 1;
                 }
             }
-            if i != 0 {
+            if i != 0 && dest_h >= 2 && dest_w >= 2 {
                 let bc = if i == focused {
                     rgb(200, 90, 46)
                 } else {
                     rgb(61, 90, 122)
                 };
-                // Border in virtual coords, clipped to display.
-                fill_rect_clip_v(fb, disp, wx, wy, dest_w, 2, bc, ix0, iy0, ix1, iy1);
-                fill_rect_clip_v(fb, disp, wx, wy + dest_h - 2, dest_w, 2, bc, ix0, iy0, ix1, iy1);
-                fill_rect_clip_v(fb, disp, wx, wy, 2, dest_h, bc, ix0, iy0, ix1, iy1);
-                fill_rect_clip_v(fb, disp, wx + dest_w - 2, wy, 2, dest_h, bc, ix0, iy0, ix1, iy1);
+                // Border fills as one accel batch (clipped to
+                // the damage/display intersection in virtual
+                // coords), CPU fallback per rect.
+                border_fill(fb, disp, wx, wy, dest_w, 2, bc, ix0, iy0, ix1, iy1);
+                border_fill(fb, disp, wx, wy + dest_h - 2, dest_w, 2, bc, ix0, iy0, ix1, iy1);
+                border_fill(fb, disp, wx, wy, 2, dest_h, bc, ix0, iy0, ix1, iy1);
+                border_fill(fb, disp, wx + dest_w - 2, wy, 2, dest_h, bc, ix0, iy0, ix1, iy1);
             }
         }
         i += 1;
@@ -869,16 +1029,44 @@ fn composite_disp(
     // Animation overlay (armed freeze / running effect),
     // under the cursor, inside the same damage flush.
     anim_overlay(fb, disp, clients, ix0, iy0, ix1, iy1);
-    // Software cursor (virtual coords, drawn on its display).
-    if mx >= ox && mx < ox + dw {
+    // Software cursor only when the hardware cursor plane is
+    // unavailable (device composites it otherwise).
+    if !hw_cursor() && mx >= ox && mx < ox + dw {
         draw_cursor(fb, disp, mx - ox, my, lx, ly, lw, lh);
     }
-    let _f = sys_call(
-        SYS_GPU,
-        2,
-        lx | (ly << 16) | (disp << 32),
-        lw | (lh << 16),
-    );
+    present_add(disp, lx, ly, lw, lh);
+}
+
+// Border fill: accel list first, CPU clip fill fallback.
+fn border_fill(
+    fb: usize,
+    disp: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    c: u32,
+    cx0: usize,
+    cy0: usize,
+    cx1: usize,
+    cy1: usize,
+) {
+    let ox = disp_ox(disp);
+    let x0 = if x > cx0 { x } else { cx0 };
+    let y0 = if y > cy0 { y } else { cy0 };
+    let mut x1 = x + w;
+    if x1 > cx1 {
+        x1 = cx1;
+    }
+    let mut y1 = y + h;
+    if y1 > cy1 {
+        y1 = cy1;
+    }
+    if x1 > x0 && y1 > y0 {
+        if !gpu_fill(disp, x0 - ox, y0, x1 - x0, y1 - y0, c) {
+            fill_rect_s(fb, disp, x0 - ox, y0, x1 - x0, y1 - y0, c);
+        }
+    }
 }
 
 // Fill a virtual-coords rect clipped to a virtual clip rect,
@@ -1439,6 +1627,35 @@ fn main() {
             sleep_ms(5000);
         }
     }
+    // GPU caps (op 6): virgl / hardware cursor / probe state.
+    write_u64(scratch() + 7552, 0u64);
+    write_u64(scratch() + 7560, 0u64);
+    let caps = scratch() + 6144;
+    if sys_call(SYS_GPU, 6, caps, 0) == 0 {
+        if read_u64(caps + 24) != 0u64 {
+            write_u64(scratch() + 7552, 1u64);
+        }
+        // Snapshot before printing: print_str's buffer is also
+        // scratch+6144, so it overwrites the caps block.
+        let c_virgl = read_u64(caps + 16) as usize;
+        let c_cursor = read_u64(caps + 24) as usize;
+        let c_capset = read_u64(caps + 32) as usize;
+        let c_ctx = read_u64(caps + 48) as usize;
+        let c_kind = read_u64(caps + 88) as usize;
+        print_str("display-server: gpu accel virgl=");
+        print_num(c_virgl);
+        print_str(" cursor=");
+        print_num(c_cursor);
+        print_str(" capset=");
+        print_num(c_capset);
+        print_str(" virgl_ctx=");
+        print_num(c_ctx);
+        print_str(" kind=");
+        print_num(c_kind);
+        print_str("\r\n");
+    } else {
+        print_str("display-server: gpu caps unavailable, CPU path\r\n");
+    }
     let ic = sys_call(SYS_INPUT, 0, 0, 0);
     if ic != 0 {
         print_str("display-server: input claim failed ");
@@ -1611,7 +1828,7 @@ fn main() {
                 if anim_get(0) == 2 {
                     anim_set(26, anim_get(26) + 1);
                 }
-                if kind == 1 || kind == 2 || kind == 3 {
+                if !hw_cursor() && (kind == 1 || kind == 2 || kind == 3) {
                     dmg_add(dmg, mx, my, 12, 18);
                 }
                 if kind == 1 {
@@ -1647,7 +1864,29 @@ fn main() {
                             );
                         }
                     }
-                    dmg_add(dmg, mx, my, 12, 18);
+                    if hw_cursor() {
+                        // Device composites the cursor; a move
+                        // is one cursor-queue command, no
+                        // damage recomposite. Failure drops
+                        // back to the software cursor.
+                        if sys_call(
+                            SYS_GPU,
+                            7,
+                            mx | (my << 16),
+                            0,
+                        ) == 0 {
+                            if read_u64(scratch() + 8144) == 0u64 {
+                                write_u64(scratch() + 8144, 1u64);
+                                print_str("display-server: hw cursor move ok\r\n");
+                            }
+                        } else {
+                            write_u64(scratch() + 7552, 0u64);
+                            print_str("display-server: hw cursor lost, software fallback\r\n");
+                            dmg_add(dmg, 0, 0, virt_w(), virt_h());
+                        }
+                    } else {
+                        dmg_add(dmg, mx, my, 12, 18);
+                    }
                 } else if kind == 2 {
                     mx = x;
                     my = y;
@@ -1683,7 +1922,29 @@ fn main() {
                             1,
                         );
                     }
-                    dmg_add(dmg, mx, my, 12, 18);
+                    if hw_cursor() {
+                        // Device composites the cursor; a move
+                        // is one cursor-queue command, no
+                        // damage recomposite. Failure drops
+                        // back to the software cursor.
+                        if sys_call(
+                            SYS_GPU,
+                            7,
+                            mx | (my << 16),
+                            0,
+                        ) == 0 {
+                            if read_u64(scratch() + 8144) == 0u64 {
+                                write_u64(scratch() + 8144, 1u64);
+                                print_str("display-server: hw cursor move ok\r\n");
+                            }
+                        } else {
+                            write_u64(scratch() + 7552, 0u64);
+                            print_str("display-server: hw cursor lost, software fallback\r\n");
+                            dmg_add(dmg, 0, 0, virt_w(), virt_h());
+                        }
+                    } else {
+                        dmg_add(dmg, mx, my, 12, 18);
+                    }
                 } else if kind == 3 {
                     mx = x;
                     my = y;
@@ -1702,7 +1963,29 @@ fn main() {
                             2,
                         );
                     }
-                    dmg_add(dmg, mx, my, 12, 18);
+                    if hw_cursor() {
+                        // Device composites the cursor; a move
+                        // is one cursor-queue command, no
+                        // damage recomposite. Failure drops
+                        // back to the software cursor.
+                        if sys_call(
+                            SYS_GPU,
+                            7,
+                            mx | (my << 16),
+                            0,
+                        ) == 0 {
+                            if read_u64(scratch() + 8144) == 0u64 {
+                                write_u64(scratch() + 8144, 1u64);
+                                print_str("display-server: hw cursor move ok\r\n");
+                            }
+                        } else {
+                            write_u64(scratch() + 7552, 0u64);
+                            print_str("display-server: hw cursor lost, software fallback\r\n");
+                            dmg_add(dmg, 0, 0, virt_w(), virt_h());
+                        }
+                    } else {
+                        dmg_add(dmg, mx, my, 12, 18);
+                    }
                 } else if kind == 4 {
                     send_key(clients, focused, x);
                 }
@@ -1765,6 +2048,7 @@ fn main() {
                 di += 1;
             }
             write_u64(dmg, 0u64);
+            present_flush();
             if anim_get(0) == 2 {
                 // Record the frame nearest the midpoint.
                 let prog = anim_get(31);
@@ -1801,6 +2085,8 @@ fn main() {
                 print_str("\r\n");
             }
         }
-        sleep_ms(10);
+        // Poll faster while an effect runs so frame pacing
+        // (2 ticks) is the limit, not the idle sleep.
+        sleep_ms(if anim_get(0) == 2 { 1 } else { 10 });
     }
 }
