@@ -195,7 +195,7 @@ def sc_users(a):
     r.note(ok and b"alice:x:1000:1000:/home/alice:/bin/sh" in out,
            "/etc/passwd has alice")
     ok, out = g.cmd("cat /etc/shadow", "feros$ ")
-    r.note(ok and b"alice:$argon2id$v=19$m=8192,t=2,p=1$" in out
+    r.note(ok and b"alice:$argon2id$v=19$m=8192,t=2,p=1,std=1$" in out
            and b"secret1" not in out and b"feros1" not in out,
            "/etc/shadow has Argon2id PHC hash, no plaintext")
     r.note(b"ARGON2ID RFC9106 vector PASS" in g.buf,
@@ -506,10 +506,11 @@ def sc_ab(a):
 
 
 def sc_migrate(a):
-    """Legacy feros1 shadow entries verify once and upgrade
-    to Argon2id on successful login (disk seeded by
-    phasec.sh gate_migrate: alice/secret1, root/rootpass1,
-    both feros1)."""
+    """Legacy shadow entries verify once and upgrade to
+    standard Argon2id on successful login (disk seeded by
+    phasec.sh gate_migrate: alice/secret1 as pre-fix
+    non-standard unmarked Argon2id, root/rootpass1 as
+    feros1)."""
     r = Results()
     g = Guest(a.kernel, a.disk, a.port)
     ok = g.wait_for(b"FerOS login: ", 120, whole=True)
@@ -521,7 +522,7 @@ def sc_migrate(a):
     g.wait_for(b"Password: ", 30)
     g.send("wrongpass")
     ok = g.wait_for(b"Login incorrect", 60)
-    r.note(ok and b"upgraded to argon2id" not in g.buf,
+    r.note(ok and b"upgraded to" not in g.buf,
            "wrong legacy password rejected, no upgrade")
     # Correct legacy password: logs in and upgrades.
     g.wait_for(b"FerOS login: ", 30)
@@ -530,10 +531,11 @@ def sc_migrate(a):
     t0 = time.time()
     g.send("secret1")
     ok = g.wait_for(b"Welcome, alice (uid=1000)", 90)
-    r.note(ok, "legacy feros1 password still logs in",
+    r.note(ok, "legacy non-standard Argon2id password still logs in",
            f"auth_ms={int((time.time()-t0)*1000)}")
-    r.note(b"auth: feros1 entry upgraded to argon2id" in g.buf,
-           "feros1 entry upgraded to Argon2id on login")
+    r.note(b"auth: legacy argon2id entry upgraded to standard argon2id"
+           in g.buf,
+           "legacy Argon2id entry upgraded to standard on login")
     g.wait_for(b"feros$ ", 30)
     m = g.mark()
     g.send("logout")
@@ -545,14 +547,15 @@ def sc_migrate(a):
     t0 = time.time()
     g.send("secret1")
     ok = g.wait_for(b"Welcome, alice (uid=1000)", 90)
-    r.note(ok, "upgraded Argon2id password logs in",
+    r.note(ok, "upgraded standard Argon2id password logs in",
            f"auth_ms={int((time.time()-t0)*1000)}")
     g.wait_for(b"feros$ ", 30)
     m = g.mark()
     g.send("logout")
     g.wait_for(b"FerOS login: ", 30, start=m)
-    # Root legacy entry upgrades too; root can then read
-    # shadow and confirm no feros1 remains.
+    # Root feros1 entry upgrades too; root can then read
+    # shadow and confirm both entries are standard-marked
+    # and no legacy format remains.
     g.send("root")
     g.wait_for(b"Password: ", 30)
     g.send("rootpass1")
@@ -560,10 +563,13 @@ def sc_migrate(a):
     r.note(ok, "legacy root password logs in")
     g.wait_for(b"feros$ ", 30)
     ok, out = g.cmd("cat /etc/shadow", "feros# ")
-    r.note(ok and out.count(b"$argon2id$v=19$m=8192,t=2,p=1$") == 2
+    r.note(b"auth: feros1 entry upgraded to argon2id" in g.buf,
+           "feros1 entry upgraded to Argon2id on login")
+    r.note(ok and out.count(b"$argon2id$v=19$m=8192,t=2,p=1,std=1$") == 2
+           and out.count(b"$argon2id$") == 2
            and b"feros1" not in out
            and b"secret1" not in out and b"rootpass1" not in out,
-           "shadow fully migrated to Argon2id PHC, no plaintext")
+           "shadow fully migrated to standard Argon2id PHC, no plaintext")
     rc = g.halt()
     r.note(rc == 33, "halt -> QEMU exit 33", f"exit={rc}")
     save_log(g, "migrate")

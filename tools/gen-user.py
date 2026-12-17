@@ -8,6 +8,7 @@ Generated programs (body at <pkg>/src/<name>.body.fer, output
   services/httpsd, services/sshd, services/fail2ban, net/dhcp,
   net/dns (resolve), user/cryptotest, user/acme, user/v6test, user/setup,
   gui/display-server, gui/desktop, gui/apps (gui-apps),
+  gui/browser (ferbrowser),
   tests/guitest.
 Hand-written programs (user/hello, services/httpd, ...) have no
 body file and are not touched. gui/desktop additionally includes
@@ -28,13 +29,16 @@ prelude = open("tools/prelude.fer").read()
 # program name -> extra includes before the body
 INCLUDES = {
     "desktop": ["gui/ui/display-client.fer", "gui/ui/toolkit.fer",
-                "gui/ui/inter-atlas.fer", "gui/ui/inter.fer",
+                "gui/ui/inter-atlas.fer", "gui/ui/inter-ttf.fer",
+                "gui/ui/ttf.fer", "gui/ui/inter.fer",
                 "user/setup/src/setup-core.fer",
                 "gui/apps/files.fer", "gui/apps/terminal.fer",
                 "gui/apps/settings.fer", "gui/apps/ime.fer",
                 "gui/apps/monitor.fer"],
     "setup": ["user/setup/src/setup-core.fer"],
     "gui-apps": ["gui/ui/display-client.fer", "gui/ui/toolkit.fer"],
+    "ferbrowser": ["gui/ui/display-client.fer", "gui/ui/toolkit.fer",
+                   "gui/browser/core.fer"],
 }
 
 

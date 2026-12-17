@@ -53,20 +53,31 @@ gate_users() {
 
 
 gate_migrate() {
-    echo "== Argon2id migration: legacy feros1 shadow upgrades on login =="
+    echo "== Argon2id migration: legacy shadow entries upgrade on login =="
     ./scripts/build.sh > build/phasec/build.log 2>&1
-    # Seed a pre-Argon2id disk: alice/secret1 and
+    # Seed a legacy disk: alice/secret1 as a pre-2026-12-16
+    # non-standard Argon2id entry (unmarked PHC, production
+    # parameters, fixed salt; tag computed with the test-only
+    # legacy reference in tests/host/legacy_argon2.py) and
     # root/rootpass1 as feros1 (salted iterated SHA-256,
-    # 20000 iterations, fixed salts for reproducibility).
+    # 20000 iterations). Both must verify once and be
+    # rehashed to standard ",std=1"-marked Argon2id.
     python3 - <<'PYEOF'
-import hashlib
+import base64, hashlib, sys
+sys.path.insert(0, "tests/host")
+from legacy_argon2 import argon2id
 def feros1(pw, salt):
     h = hashlib.sha256(salt + pw).digest()
     for _ in range(19999):
         h = hashlib.sha256(h + salt).digest()
     return h.hex()
+def b64(b):
+    return base64.b64encode(b).decode().rstrip("=")
 salt_a = bytes(range(16))
 salt_r = bytes(range(16, 32))
+legacy_tag = argon2id(b"secret1", salt_a, 8192, 2, 1, legacy=True)
+std_tag = argon2id(b"secret1", salt_a, 8192, 2, 1)
+assert legacy_tag != std_tag, "seed must exercise the bug"
 with open("build/phasec/migrate-passwd", "w") as f:
     f.write("root:x:0:0:/root:/bin/sh\n")
     f.write("www:x:80:80:/www:/bin/sh\n")
@@ -74,7 +85,8 @@ with open("build/phasec/migrate-passwd", "w") as f:
 with open("build/phasec/migrate-shadow", "w") as f:
     f.write(f"root:feros1:20000:{salt_r.hex()}:{feros1(b'rootpass1', salt_r)}\n")
     f.write("www:!:0:0\n")
-    f.write(f"alice:feros1:20000:{salt_a.hex()}:{feros1(b'secret1', salt_a)}\n")
+    f.write(f"alice:$argon2id$v=19$m=8192,t=2,p=1${b64(salt_a)}${b64(legacy_tag)}\n")
+print("seeded legacy alice tag", legacy_tag.hex())
 PYEOF
     python3 tools/mkferfs.py \
         --packages shell,hello,args,nettest,dnstest,netlisten,httpd,sh,login,useradd,passwd,ferra-pkg,fw,cron \

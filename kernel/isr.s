@@ -180,12 +180,40 @@ isr_common:
     push %r13
     push %r14
     push %r15
+    # Save the outgoing task's FPU/SSE state (FerBrowser
+    # Stage 6: user programs may use f64/SSE; the kernel
+    # handler and other tasks must not clobber XMM regs).
+    # sched state word 2 is ST_CURRENT (kernel/src/
+    # syscall-abi.fer); areas are 512-byte FXSAVE slots for
+    # task ids 0..31 (MAX_TASKS is 16).
+    mov sched_state_ptr(%rip), %rax
+    test %rax, %rax
+    jz .Lfpu_saved
+    mov 16(%rax), %rax
+    cmp $32, %rax
+    jae .Lfpu_saved
+    shl $9, %rax
+    lea fpu_state(%rip), %rcx
+    fxsave (%rcx,%rax)
+.Lfpu_saved:
     mov 120(%rsp), %rdi     # vec
     mov 128(%rsp), %rsi     # error code
     mov %rsp, %rdx          # saved_sp: top of the saved context
     mov sched_state_ptr(%rip), %rcx  # scheduler state page address
     call irq_handler
     mov %rax, %rsp          # switch to the resumed task's stack
+    # Restore the resumed task's FPU/SSE state (ST_CURRENT now
+    # names it; fresh tasks get the initialized area below).
+    mov sched_state_ptr(%rip), %rax
+    test %rax, %rax
+    jz .Lfpu_restored
+    mov 16(%rax), %rax
+    cmp $32, %rax
+    jae .Lfpu_restored
+    shl $9, %rax
+    lea fpu_state(%rip), %rcx
+    fxrstor (%rcx,%rax)
+.Lfpu_restored:
     pop %r15
     pop %r14
     pop %r13
@@ -209,3 +237,18 @@ isr_common:
     .globl sched_state_ptr
 sched_state_ptr:
     .quad 0
+
+# Per-task FXSAVE areas (32 tasks x 512 bytes, 16-aligned).
+# Initialized to the architectural reset state that matters:
+# FCW 0x037f (x87 exceptions masked), MXCSR 0x1f80 (SSE
+# exceptions masked) — a zeroed area would unmask everything
+# and #XM on the first masked SSE operation.
+    .balign 16
+fpu_state:
+    .rept 32
+    .word 0x037f
+    .fill 22, 1, 0
+    .long 0x1f80
+    .long 0xffff
+    .fill 480, 1, 0
+    .endr

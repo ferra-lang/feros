@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""patch-alloc.py — replace the Ferra bump allocator in a
-generated user-program .s with a free-list allocator.
+"""patch-alloc.py — size the allocator heap in a generated
+user-program .s (and, for old compiler output, replace the
+bump allocator with a free-list allocator).
 
-Why (Phase D): Ferra's freestanding runtime allocator is a
-bump pointer and ferra_free is a no-op. The extracted
+Allocator v2 (Ferra docs/design/ALLOC-V2.md): the compiler
+now emits exact size-class free lists + a quarantine ring
+itself (`ferra_buckets` in the .s), so this script only
+applies heap sizing (and quarantine-ring resizing when a
+non-default ring is requested, e.g. sshd). The replacement
+path below remains for .s files from older compilers.
+
+Why (Phase D): Ferra's old freestanding runtime allocator
+was a bump pointer and ferra_free was a no-op. The extracted
 packages/crypto field arithmetic allocates tens of MiB of
 short-lived limb Vecs inside one P-256 scalar multiplication
 (measured: 48 MiB heap still panics OOM), even though the
@@ -199,6 +207,25 @@ def main():
     heap = int(sys.argv[3]) if len(sys.argv) > 3 else 58720256
     s = open(path).read()
     if "ferra_freelist" in s:
+        return 0
+    if "ferra_buckets" in s:
+        # Allocator v2: compiler-emitted free lists +
+        # quarantine. Only sizing: heap extent, and ring
+        # resize when requested (count cap, wrap mask and
+        # the BSS ring buffer move together).
+        s = s.replace(
+            "__ferra_heap_end = __ferra_heap_start + 16777216",
+            "__ferra_heap_end = __ferra_heap_start + %d" % heap)
+        if ring != 262144:
+            start = s.index("ferra_free:")
+            end = s.index("ferra_realloc:", start)
+            seg = s[start:end]
+            seg = seg.replace("$262144", "$%d" % ring)
+            seg = seg.replace("$262143", "$%d" % (ring - 1))
+            s = s[:start] + seg + s[end:]
+            s = s.replace("ferra_q_ring_buf:\n    .space 2097152",
+                          "ferra_q_ring_buf:\n    .space %d" % (ring * 8))
+        open(path, "w").write(s)
         return 0
     # Replace from ferra_alloc: through the end of ferra_realloc
     # (the next top-level label after it).

@@ -53,7 +53,21 @@ const PTE_PRESENT_WRITE: usize = 3;            // page-table entry: present + wr
 const USER_LOAD_BASE: usize = 33554432; // 0x2000000: user-program load base
 const USER_LOAD_SIZE: usize = 67108864; // 64 MiB load region (Phase D: crypto heaps)
 const USER_HEAP_SIZE: usize = 1048576; // 0x100000: default 1 MiB heap after the image
-const USER_HEAP_MAX: usize = 58720256; // Phase D: PT_NOTE may request up to 56 MiB heap (crypto programs: Ferra bump allocator never reuses Vec allocations, and one P-256 scalar multiplication allocates tens of MiB of limb Vecs)
+const USER_HEAP_MAX: usize = 58720256; // Phase D: PT_NOTE may request up to 56 MiB contiguous heap above the image (crypto programs)
+// Stage 5 (self-rebuild): a PT_NOTE heap request above
+// USER_HEAP_MAX (up to USER_BIGHEAP_MAX) is a big heap: the
+// heap window moves to USER_BIGHEAP_BASE, far above the
+// 16 GiB identity map, so no physical page underneath it
+// ever needs PMM reservation and it cannot collide with
+// the argv/httpd/FB/SHM windows above the load region.
+// Pages are demand-mapped in USER_BIGHEAP_CHUNK chunks on
+// page faults (deferred to main, like exec: the fault
+// handler never allocates). Old binaries cannot request
+// this (both compilers capped --feros-heap at 56 MiB), so
+// the size alone selects the new runtime heap base.
+const USER_BIGHEAP_BASE: usize = 68719476736; // 64 GiB
+const USER_BIGHEAP_MAX: usize = 1610612736; // 1536 MiB (i32 heap_bytes in the Ferra-written codegen)
+const USER_BIGHEAP_CHUNK: usize = 4194304; // 4 MiB demand-map chunk
 const USER_ARGV_ADDR: usize = 100663296; // 0x6000000: F6 argv page (one page, see F6.md D2)
 // F8: the httpd shared region [USER_HTTPD_SHARED_ADDR,
 // +USER_HTTPD_SHARED_PAGES * 4096). Page 0 is the control block
@@ -397,8 +411,19 @@ fn cmdline_slot() -> u8 {
 }
 
 // Group 3: feros.encrypt=1 on the kernel command line asks
-// for disk encryption to be enabled at this boot (setup).
+// for disk encryption to be enabled at this boot (setup);
+// feros.encrypt=migrate asks for a legacy (header v1,
+// pre-standard-Argon2id) volume to be re-encrypted under a
+// standard-derived key after a successful unlock.
 fn cmdline_has_encrypt() -> bool {
+    cmdline_contains("feros.encrypt=1")
+}
+
+fn cmdline_has_encrypt_migrate() -> bool {
+    cmdline_contains("feros.encrypt=migrate")
+}
+
+fn cmdline_contains(pat: &str) -> bool {
     let info = ferra_boot_info();
     if info == 0 {
         return false;
@@ -431,12 +456,12 @@ fn cmdline_has_encrypt() -> bool {
     if cmd == 0 {
         return false;
     }
-    let pat = "feros.encrypt=1";
+    let plen = pat.len() as usize;
     let mut i: usize = 0;
-    while i + 15 <= cmd_len {
+    while i + plen <= cmd_len {
         let mut j: usize = 0;
         let mut same = true;
-        while j < 15 {
+        while j < plen {
             if read_u8_at(cmd + i + j) != pat[j] as u8 {
                 same = false;
             }

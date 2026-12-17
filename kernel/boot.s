@@ -181,6 +181,17 @@ gdt_ptr64:
 # and halts if main ever returns. The stub does none of that any more.
     .code64
 long_mode:
+    # Enable SSE (FerBrowser Stage 6: the vendored core is
+    # f64-heavy; without OSFXSR every SSE instruction #UDs).
+    # CR0: clear EM+TS, set MP. CR4: set OSFXSR+OSXMMEXCPT.
+    # Per-task XMM state is saved/restored in isr_common.
+    mov %cr0, %rax
+    and $~0xc, %rax
+    or $0x2, %rax
+    mov %rax, %cr0
+    mov %cr4, %rax
+    or $0x600, %rax
+    mov %rax, %cr4
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
@@ -214,6 +225,17 @@ efi_entry:
     pushq %rax
     lretq
 efi_long:
+    # Enable SSE (FerBrowser Stage 6: the vendored core is
+    # f64-heavy; without OSFXSR every SSE instruction #UDs).
+    # CR0: clear EM+TS, set MP. CR4: set OSFXSR+OSXMMEXCPT.
+    # Per-task XMM state is saved/restored in isr_common.
+    mov %cr0, %rax
+    and $~0xc, %rax
+    or $0x2, %rax
+    mov %rax, %cr0
+    mov %cr4, %rax
+    or $0x600, %rax
+    mov %rax, %cr4
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
@@ -270,6 +292,17 @@ ap32:
     ljmp $0x18, $(0x8000 + ap64 - ap_trampoline_start)
     .code64
 ap64:
+    # Enable SSE (FerBrowser Stage 6: the vendored core is
+    # f64-heavy; without OSFXSR every SSE instruction #UDs).
+    # CR0: clear EM+TS, set MP. CR4: set OSFXSR+OSXMMEXCPT.
+    # Per-task XMM state is saved/restored in isr_common.
+    mov %cr0, %rax
+    and $~0xc, %rax
+    or $0x2, %rax
+    mov %rax, %cr0
+    mov %cr4, %rax
+    or $0x600, %rax
+    mov %rax, %cr4
     movw $0x20, %ax
     movw %ax, %ds
     movw %ax, %es

@@ -95,6 +95,20 @@ const F_ANIM_W: usize = 108;
 const F_ANIM_H: usize = 109;
 const F_ANIM_PRESENT: usize = 110; // 1 = region+launcher+taskbar
 const F_GLASS: usize = 111; // 1 = glass/blur titlebar+taskbar+launcher
+// Drag-and-drop fields (docs/DESKTOP-UI.md section 10).
+// Coordinates are stored offset by +4096 (layout coords can
+// be negative left of the primary display anchor).
+const F_DND_STATE: usize = 112; // 0 idle 1 armed 2 dragging 3 external over
+const F_DND_SRC_KIND: usize = 113; // 1 Files entry, 2 pinned icon
+const F_DND_SRC_IDX: usize = 114;
+const F_DND_START_X: usize = 115;
+const F_DND_START_Y: usize = 116;
+const F_DND_CUR_X: usize = 117;
+const F_DND_CUR_Y: usize = 118;
+const F_DND_COPY: usize = 119; // 0 move, 1 copy (C toggles)
+const F_DND_TARGET: usize = 120; // dnd_target_at kind
+const F_DND_TARGET_IDX: usize = 121; // nav row / entry index
+const F_DND_SRC_TYPE: usize = 122; // 1 file, 2 directory
 // Per-app window geometry at 80 + (app-1)*6: x, y, w, h,
 // minimized, z-sequence. Apps: 1 Files 2 Terminal 3 Settings
 // 4 System Monitor.
@@ -133,11 +147,16 @@ const B_PROMPT: usize = 61632; // 128 Files prompt input
 const B_MON_STATS: usize = 61760; // 2112 SYS_STATS snapshot
 const B_MON_PREV: usize = 63872; // 16 u64 previous CPU ticks
 const B_MON_ORDER: usize = 64000; // 16 u64 sorted task order
+const B_DND_SRC: usize = 64128; // 512 drag source path
+const B_DND_DST: usize = 64640; // 512 drop destination path
+const B_DND_TMP: usize = 65152; // 384 scratch (dst dir / candidate)
 // Asset pixels decoded at startup (arena is ~3.3 MiB):
 const B_WALL: usize = 65536; // 1024*768 u32 wallpaper
 const B_ICONS: usize = 3211264; // 16 slots * 16*16 u32
 const B_ICON32: usize = 3227648; // 32*32 u32 sign-in logo
 const B_INTER: usize = 3231744; // Inter atlas arena, INTER_ARENA_BYTES (134615)
+const B_TTF: usize = 3366368; // TrueType rasterizer arena, TTF_ARENA_BYTES (281600)
+const B_DND_STACK: usize = 3647968; // drag-and-drop copy stack, 16384
 const IC_FEROS: usize = 0;
 const IC_FILES: usize = 1;
 const IC_TERM: usize = 2;
@@ -2838,6 +2857,7 @@ fn draw_desktop(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
         theme.taskbar_fg,
         1,
     );
+    draw_dnd(a, &mut *fb, font, theme);
     if fg(a, F_MODAL) == 1 {
         draw_modal(a, &mut *fb, font, theme);
     }
@@ -2968,6 +2988,815 @@ fn clip_paste_focus(a: usize) {
     } else if focus == C_TERM_IN || focus == C_TERM_OUT {
         term_send_bytes(a, a + B_CLIP, buf_len(a + B_CLIP));
     }
+}
+
+// ---- Drag-and-drop (docs/DESKTOP-UI.md section 10) ----
+// Sources: Files list entries and pinned ~/Desktop icons.
+// Press arms a drag; moving past a small threshold starts it
+// (ghost + drop-target highlight, protocol DragOffer to the
+// display server).  Targets: Files navigation rows, a folder
+// entry in the list, the Files window / its taskbar button
+// (current folder), the desktop background (~/Desktop), and
+// the Terminal window / its taskbar button (inserts the
+// path).  Default is move; pressing C during the drag
+// toggles copy, Esc cancels.  The server delivers the drop
+// event (opcode 24) before mouse-up; a mouse-up with no drop
+// means the drop went to another client or nowhere and the
+// drag is cancelled locally.  Drops offered by other clients
+// copy (the source keeps its file; there is no ack protocol).
+// Move never overwrites an existing destination; copy
+// uniquifies the name ("name copy", "name copy 2", ...).
+
+fn dnd_coord(v: i32) -> usize {
+    (v + 4096) as usize
+}
+
+fn dnd_uncoord(v: usize) -> i32 {
+    (v as i32) - 4096
+}
+
+// Pointer to the last path component of a NUL-terminated path.
+fn dnd_basename(path: usize) -> usize {
+    let n = buf_len(path);
+    let mut i = n;
+    while i > 0 && peek(path, i - 1) != 47u8 {
+        i -= 1;
+    }
+    path + i
+}
+
+// out = dir + "/" + name (no double slash at root).
+fn dnd_join(dir: usize, name: usize, out: usize) {
+    let mut off = buf_put_buf(out, 0, dir, buf_len(dir));
+    if off == 0 || peek(out, off - 1) != 47u8 {
+        poke(out, off, 47u8);
+        off += 1;
+        poke(out, off, 0u8);
+    }
+    let _n = buf_put_buf(out, off, name, buf_len(name));
+}
+
+fn dnd_stat_type(a: usize, path: usize) -> i64 {
+    // 1 file, 2 directory, negative errno when missing.
+    let r = sys_call(SYS_STAT, path, a + B_TEMP, 0);
+    if r != 0 {
+        return r;
+    }
+    read_u64(a + B_TEMP + 32) as i64
+}
+
+fn dnd_exists(a: usize, path: usize) -> bool {
+    dnd_stat_type(a, path) >= 0
+}
+
+// True when path equals dir or lives under dir + "/".
+fn dnd_under(path: usize, dir: usize) -> bool {
+    let dn = buf_len(dir);
+    let pn = buf_len(path);
+    if pn < dn {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < dn {
+        if peek(path, i) != peek(dir, i) {
+            return false;
+        }
+        i += 1;
+    }
+    pn == dn || peek(path, dn) == 47u8
+}
+
+// Stream-copy one file (4 KiB chunks via B_TEMP).
+fn dnd_copy_file(a: usize, src: usize, dst: usize) -> i64 {
+    let mut in_fd = sys_call(SYS_OPEN, src, OPEN_READ, 0);
+    let mut tries: usize = 0;
+    while in_fd == -11 && tries < 100 {
+        sleep_ms(10);
+        in_fd = sys_call(SYS_OPEN, src, OPEN_READ, 0);
+        tries += 1;
+    }
+    if in_fd < 0 {
+        return in_fd;
+    }
+    let mut out_fd = sys_call(
+        SYS_OPEN,
+        dst,
+        OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC,
+        420,
+    );
+    tries = 0;
+    while out_fd == -11 && tries < 100 {
+        sleep_ms(10);
+        out_fd = sys_call(
+            SYS_OPEN,
+            dst,
+            OPEN_WRITE | OPEN_CREAT | OPEN_TRUNC,
+            420,
+        );
+        tries += 1;
+    }
+    if out_fd < 0 {
+        let _c = sys_call(SYS_CLOSE, in_fd as usize, 0, 0);
+        return out_fd;
+    }
+    let mut result: i64 = 0;
+    loop {
+        let n = sys_call(SYS_READ, in_fd as usize, a + B_TEMP, 4096);
+        if n == -11 {
+            sleep_ms(10);
+            continue;
+        }
+        if n < 0 {
+            result = n;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let mut done: usize = 0;
+        while done < n as usize {
+            let w = sys_call(
+                SYS_WRITE,
+                out_fd as usize,
+                a + B_TEMP + done,
+                (n as usize) - done,
+            );
+            if w == -11 {
+                sleep_ms(10);
+                continue;
+            }
+            if w <= 0 {
+                result = if w == 0 { -5 } else { w };
+                break;
+            }
+            done += w as usize;
+        }
+        if result != 0 {
+            break;
+        }
+    }
+    let _c1 = sys_call(SYS_CLOSE, in_fd as usize, 0, 0);
+    let _c2 = sys_call(SYS_CLOSE, out_fd as usize, 0, 0);
+    result
+}
+
+// Recursive copy with bounded stack frames in B_DND_STACK:
+// 8 frames of 2048 bytes (src path 384, dst path 384, raw
+// directory listing 1280).  Paths or listings beyond the
+// frame caps fail with -36 (ENAMETOOLONG-ish) instead of
+// truncating silently.
+fn dnd_copy_tree(a: usize, src: usize, dst: usize, depth: usize) -> i64 {
+    if depth >= 8 || buf_len(src) >= 384 || buf_len(dst) >= 384 {
+        return -36;
+    }
+    let frame = a + B_DND_STACK + depth * 2048;
+    let fsrc = frame;
+    let fdst = frame + 384;
+    let flist = frame + 768;
+    let _s = buf_put_buf(fsrc, 0, src, buf_len(src));
+    let _d = buf_put_buf(fdst, 0, dst, buf_len(dst));
+    let typ = dnd_stat_type(a, fsrc);
+    if typ < 0 {
+        return typ;
+    }
+    if typ != 2 {
+        return dnd_copy_file(a, fsrc, fdst);
+    }
+    let mr = sys_call(SYS_MKDIR, fdst, 0, 0);
+    if mr != 0 && !dnd_exists(a, fdst) {
+        return mr;
+    }
+    let mut r = sys_call(SYS_LIST, fsrc, flist, 1280);
+    let mut tries: usize = 0;
+    while r == -11 && tries < 100 {
+        sleep_ms(10);
+        r = sys_call(SYS_LIST, fsrc, flist, 1280);
+        tries += 1;
+    }
+    if r < 0 {
+        return r;
+    }
+    if r >= 1280 {
+        return -36; // listing may be truncated; refuse
+    }
+    poke(flist, r as usize, 0u8);
+    let mut i: usize = 0;
+    while i < r as usize {
+        let start = i;
+        while i < r as usize && peek(flist, i) != 10u8 {
+            i += 1;
+        }
+        let name_len = i - start;
+        i += 1;
+        if name_len == 0 {
+            continue;
+        }
+        // Child paths into the next frame's slots via the
+        // recursion arguments (copied there on entry); build
+        // them in B_DND_TMP-sized pieces first: name into a
+        // NUL-terminated scratch at flist+1280 is out of the
+        // frame, so terminate in place (the newline byte).
+        poke(flist, start + name_len, 0u8);
+        if buf_len(fsrc) + 1 + name_len >= 384
+            || buf_len(fdst) + 1 + name_len >= 384
+        {
+            return -36;
+        }
+        let child_src = a + B_DND_TMP;
+        let child_dst = a + B_DND_DST;
+        dnd_join(fsrc, flist + start, child_src);
+        dnd_join(fdst, flist + start, child_dst);
+        // Recursion reuses B_DND_TMP/B_DND_DST for its own
+        // children only after copying its arguments into its
+        // frame, and this loop rebuilds them per entry.
+        let cr = dnd_copy_tree(a, child_src, child_dst, depth + 1);
+        if cr != 0 {
+            return cr;
+        }
+    }
+    0
+}
+
+// Recursive delete (same bounded frames), for the
+// cross-mount move fallback.  Best effort: first error wins.
+fn dnd_delete_tree(a: usize, path: usize, depth: usize) -> i64 {
+    if depth >= 8 || buf_len(path) >= 384 {
+        return -36;
+    }
+    let frame = a + B_DND_STACK + depth * 2048;
+    let fpath = frame;
+    let flist = frame + 768;
+    let _s = buf_put_buf(fpath, 0, path, buf_len(path));
+    let typ = dnd_stat_type(a, fpath);
+    if typ < 0 {
+        return typ;
+    }
+    if typ != 2 {
+        let mut r = sys_call(SYS_UNLINK, fpath, 0, 0);
+        let mut tries: usize = 0;
+        while r == -11 && tries < 100 {
+            sleep_ms(10);
+            r = sys_call(SYS_UNLINK, fpath, 0, 0);
+            tries += 1;
+        }
+        return r;
+    }
+    let mut r = sys_call(SYS_LIST, fpath, flist, 1280);
+    let mut tries: usize = 0;
+    while r == -11 && tries < 100 {
+        sleep_ms(10);
+        r = sys_call(SYS_LIST, fpath, flist, 1280);
+        tries += 1;
+    }
+    if r < 0 {
+        return r;
+    }
+    if r >= 1280 {
+        return -36;
+    }
+    poke(flist, r as usize, 0u8);
+    let mut i: usize = 0;
+    let mut result: i64 = 0;
+    while i < r as usize {
+        let start = i;
+        while i < r as usize && peek(flist, i) != 10u8 {
+            i += 1;
+        }
+        let name_len = i - start;
+        i += 1;
+        if name_len == 0 {
+            continue;
+        }
+        poke(flist, start + name_len, 0u8);
+        if buf_len(fpath) + 1 + name_len >= 384 {
+            return -36;
+        }
+        let child = a + B_DND_TMP;
+        dnd_join(fpath, flist + start, child);
+        let cr = dnd_delete_tree(a, child, depth + 1);
+        if cr != 0 && result == 0 {
+            result = cr;
+        }
+    }
+    if result != 0 {
+        return result;
+    }
+    let mut ur = sys_call(SYS_UNLINK, fpath, 0, 0);
+    tries = 0;
+    while ur == -11 && tries < 100 {
+        sleep_ms(10);
+        ur = sys_call(SYS_UNLINK, fpath, 0, 0);
+        tries += 1;
+    }
+    ur
+}
+
+// Move src to dst (dst must not exist): rename first, with a
+// copy+delete fallback when rename cannot (cross-mount).
+fn dnd_move(a: usize, src: usize, dst: usize) -> i64 {
+    let mut r = sys_call(SYS_RENAME, src, dst, 0);
+    let mut tries: usize = 0;
+    while r == -11 && tries < 100 {
+        sleep_ms(10);
+        r = sys_call(SYS_RENAME, src, dst, 0);
+        tries += 1;
+    }
+    if r == 0 {
+        return 0;
+    }
+    // Copy into place, then delete the source.  The copy
+    // helpers clobber B_DND_TMP/B_DND_DST, so keep src/dst in
+    // stack frame 0 slots across the calls: copy_tree copies
+    // its arguments into frame 0 itself, and delete_tree
+    // likewise, but dst is needed between them -- stash it
+    // in B_LINE (512, unused during a drop).
+    let keep_dst = a + B_LINE;
+    let _k = buf_put_buf(keep_dst, 0, dst, buf_len(dst));
+    let cr = dnd_copy_tree(a, src, keep_dst, 0);
+    if cr != 0 {
+        return cr;
+    }
+    dnd_delete_tree(a, src, 0)
+}
+
+// Pick a free destination for a copy: dst_dir/name, then
+// "name copy", "name copy 2", ...  Writes the full path to
+// out; false when no candidate is free (or names overflow).
+fn dnd_unique_dst(
+    a: usize,
+    dst_dir: usize,
+    name: usize,
+    out: usize,
+) -> bool {
+    dnd_join(dst_dir, name, out);
+    if !dnd_exists(a, out) {
+        return true;
+    }
+    let mut n: usize = 1;
+    while n < 100 {
+        // candidate name in B_DND_TMP
+        let cand = a + B_DND_TMP;
+        let mut off = buf_put_buf(cand, 0, name, buf_len(name));
+        off = buf_put_str(cand, off, " copy");
+        if n > 1 {
+            poke(cand, off, 32u8);
+            off += 1;
+            poke(cand, off, 0u8);
+            off = put_num(cand, off, n);
+        }
+        if off >= 380 {
+            return false;
+        }
+        dnd_join(dst_dir, cand, out);
+        if !dnd_exists(a, out) {
+            return true;
+        }
+        n += 1;
+    }
+    false
+}
+
+
+// Drop-target kinds: 0 none, 1 Files current folder,
+// 2 Files navigation row (idx), 3 desktop (~/Desktop),
+// 4 Files taskbar button, 5 folder entry in the Files list
+// (idx), 6 Terminal window, 7 Terminal taskbar button.
+fn dnd_target_at(a: usize, x: i32, y: i32) -> usize {
+    fs(a, F_DND_TARGET, 0);
+    fs(a, F_DND_TARGET_IDX, 0);
+    if fg(a, F_SCREEN) != 1 || fg(a, F_MODAL) == 1
+        || fg(a, F_LAUNCHER) == 1
+    {
+        return 0;
+    }
+    // Taskbar above windows.
+    if in_rect(ctrl_rect(a, C_TASK_FILES), x, y) {
+        fs(a, F_DND_TARGET, 4);
+        return 4;
+    }
+    if in_rect(ctrl_rect(a, C_TASK_TERM), x, y) {
+        fs(a, F_DND_TARGET, 7);
+        return 7;
+    }
+    if y >= 728 {
+        return 0; // taskbar, but not a drop button
+    }
+    // Windows topmost-first; the first window containing the
+    // point decides (other apps block the desktop target).
+    let mut order: [usize; 4] = [1, 2, 3, 4];
+    let mut oi: usize = 0;
+    while oi < 4 {
+        let mut oj: usize = 0;
+        while oj + 1 < 4usize - oi {
+            if app_geo(a, order[oj], 5) < app_geo(a, order[oj + 1], 5) {
+                let t = order[oj];
+                order[oj] = order[oj + 1];
+                order[oj + 1] = t;
+            }
+            oj += 1;
+        }
+        oi += 1;
+    }
+    let mut k: usize = 0;
+    while k < 4 {
+        let app = order[k];
+        k += 1;
+        if !app_visible(a, app) {
+            continue;
+        }
+        let wx = app_geo(a, app, 0) as i32;
+        let wy = app_geo(a, app, 1) as i32;
+        let ww = app_geo(a, app, 2) as i32;
+        let wh = app_geo(a, app, 3) as i32;
+        if x < wx || x >= wx + ww || y < wy || y >= wy + wh {
+            continue;
+        }
+        if app == 2 {
+            fs(a, F_DND_TARGET, 6);
+            return 6;
+        }
+        if app != 1 || fg(a, F_FILES_MODE) != 0 {
+            return 0;
+        }
+        // Files window: navigation row, folder entry, else
+        // the current folder.
+        let nr = ctrl_rect(a, C_FILES_NAV);
+        if in_rect(nr, x, y) {
+            let row = ((y - rect_y(nr)) / 18) as usize;
+            if row < 5 {
+                fs(a, F_DND_TARGET, 2);
+                fs(a, F_DND_TARGET_IDX, row);
+                return 2;
+            }
+            fs(a, F_DND_TARGET, 1);
+            return 1;
+        }
+        let lr = ctrl_rect(a, C_FILES_LIST);
+        if in_rect(lr, x, y) && x < rect_x(lr) + rect_w(lr) - 8 {
+            let row = ((y - rect_y(lr)) / 18) as usize;
+            let idx = fg(a, F_FILES_SCROLL) + row;
+            if idx < fg(a, F_FILES_COUNT)
+                && entry_type(a, idx) == 2
+            {
+                fs(a, F_DND_TARGET, 5);
+                fs(a, F_DND_TARGET_IDX, idx);
+                return 5;
+            }
+        }
+        fs(a, F_DND_TARGET, 1);
+        return 1;
+    }
+    // Desktop background.
+    fs(a, F_DND_TARGET, 3);
+    3
+}
+
+// Highlight rect for the current target (pack_rect or 0).
+fn dnd_target_rect(a: usize) -> usize {
+    let kind = fg(a, F_DND_TARGET);
+    if kind == 2 {
+        let nr = ctrl_rect(a, C_FILES_NAV);
+        return pack_rect(
+            rect_x(nr) as usize,
+            (rect_y(nr) + (fg(a, F_DND_TARGET_IDX) as i32) * 18)
+                as usize,
+            160,
+            18,
+        );
+    }
+    if kind == 5 {
+        let lr = ctrl_rect(a, C_FILES_LIST);
+        let row = fg(a, F_DND_TARGET_IDX) - fg(a, F_FILES_SCROLL);
+        return pack_rect(
+            rect_x(lr) as usize,
+            (rect_y(lr) + (row as i32) * 18) as usize,
+            (rect_w(lr) - 8) as usize,
+            18,
+        );
+    }
+    if kind == 1 {
+        return pack_rect(
+            app_geo(a, 1, 0),
+            app_geo(a, 1, 1),
+            app_geo(a, 1, 2),
+            app_geo(a, 1, 3),
+        );
+    }
+    if kind == 4 {
+        return ctrl_rect(a, C_TASK_FILES);
+    }
+    if kind == 7 {
+        return ctrl_rect(a, C_TASK_TERM);
+    }
+    if kind == 6 {
+        return pack_rect(
+            app_geo(a, 2, 0),
+            app_geo(a, 2, 1),
+            app_geo(a, 2, 2),
+            app_geo(a, 2, 3),
+        );
+    }
+    if kind == 3 {
+        return pack_rect(4, 4, 1016, 720);
+    }
+    0
+}
+
+fn dnd_target_label(a: usize) -> &str {
+    let kind = fg(a, F_DND_TARGET);
+    if kind == 1 || kind == 4 {
+        return "Files folder";
+    }
+    if kind == 2 {
+        return nav_label(fg(a, F_DND_TARGET_IDX));
+    }
+    if kind == 3 {
+        return "Desktop";
+    }
+    if kind == 5 {
+        return "Folder";
+    }
+    if kind == 6 || kind == 7 {
+        return "Terminal";
+    }
+    "No target"
+}
+
+// Ghost + target highlight, drawn above windows/taskbar.
+fn draw_dnd(a: usize, fb: &mut Fb, font: &InterFonts, theme: &Theme) {
+    if fg(a, F_DND_STATE) != 2 && fg(a, F_DND_STATE) != 3 {
+        return;
+    }
+    let tr = dnd_target_rect(a);
+    if tr != 0 {
+        fb_rect(
+            &mut *fb,
+            rect_x(tr),
+            rect_y(tr),
+            rect_w(tr),
+            rect_h(tr),
+            theme.accent,
+        );
+        fb_rect(
+            &mut *fb,
+            rect_x(tr) + 1,
+            rect_y(tr) + 1,
+            rect_w(tr) - 2,
+            rect_h(tr) - 2,
+            theme.accent,
+        );
+    }
+    let cx = dnd_uncoord(fg(a, F_DND_CUR_X));
+    let cy = dnd_uncoord(fg(a, F_DND_CUR_Y));
+    let mut gx = cx + 14;
+    let mut gy = cy + 14;
+    if gx > 1024 - 224 {
+        gx = 1024 - 224;
+    }
+    if gx < 0 {
+        gx = 0;
+    }
+    if gy > 728 - 48 {
+        gy = 728 - 48;
+    }
+    if gy < 0 {
+        gy = 0;
+    }
+    fb_fill_rect(&mut *fb, gx, gy, 216, 44, theme.window_bg);
+    fb_rect(&mut *fb, gx, gy, 216, 44, theme.accent);
+    draw_icon(
+        a,
+        &mut *fb,
+        if fg(a, F_DND_SRC_TYPE) == 2 { IC_FOLDER } else { IC_TEXT },
+        gx + 8,
+        gy + 8,
+    );
+    draw_buf(
+        &mut *fb,
+        font,
+        gx + 32,
+        gy + 8,
+        dnd_basename(a + B_DND_SRC),
+        176,
+        theme.text_fg,
+        1,
+    );
+    let line = a + B_LINE;
+    let mut off = buf_put_str(
+        line,
+        0,
+        if fg(a, F_DND_COPY) == 1 { "Copy to " } else { "Move to " },
+    );
+    off = buf_put_str(line, off, dnd_target_label(a));
+    draw_buf(
+        &mut *fb,
+        font,
+        gx + 32,
+        gy + 26,
+        line,
+        176,
+        theme.title_fg_unfocused,
+        1,
+    );
+}
+
+// Arm a potential drag on press (Files entry / pinned icon).
+// src path is already in B_DND_SRC.
+fn dnd_arm(
+    a: usize,
+    src_kind: usize,
+    src_idx: usize,
+    src_type: usize,
+    x: i32,
+    y: i32,
+) {
+    fs(a, F_DND_STATE, 1);
+    fs(a, F_DND_SRC_KIND, src_kind);
+    fs(a, F_DND_SRC_IDX, src_idx);
+    fs(a, F_DND_SRC_TYPE, src_type);
+    fs(a, F_DND_START_X, dnd_coord(x));
+    fs(a, F_DND_START_Y, dnd_coord(y));
+    fs(a, F_DND_CUR_X, dnd_coord(x));
+    fs(a, F_DND_CUR_Y, dnd_coord(y));
+    fs(a, F_DND_COPY, 0);
+    fs(a, F_DND_TARGET, 0);
+}
+
+// Mouse move with the button held: promote armed -> dragging
+// past the threshold (offering the payload to the server),
+// then track cursor + drop target for the ghost/highlight.
+fn dnd_drag_move(a: usize, x: i32, y: i32) {
+    let state = fg(a, F_DND_STATE);
+    if state != 1 && state != 2 {
+        return;
+    }
+    fs(a, F_DND_CUR_X, dnd_coord(x));
+    fs(a, F_DND_CUR_Y, dnd_coord(y));
+    if state == 1 {
+        let dx = x - dnd_uncoord(fg(a, F_DND_START_X));
+        let dy = y - dnd_uncoord(fg(a, F_DND_START_Y));
+        let adx = if dx < 0 { -dx } else { dx };
+        let ady = if dy < 0 { -dy } else { dy };
+        if adx + ady < 8 {
+            return;
+        }
+        fs(a, F_DND_STATE, 2);
+        let _o = disp_drag_offer(1, a + B_DND_SRC, buf_len(a + B_DND_SRC));
+        print_str("desktop: dnd start src=");
+        print_buf(a + B_DND_SRC, buf_len(a + B_DND_SRC));
+        print_str(" copy=0\r\n");
+    }
+    let _t = dnd_target_at(a, x, y);
+    fs(a, F_FORCE, 1);
+}
+
+fn dnd_cancel(a: usize, notify_server: bool) {
+    if fg(a, F_DND_STATE) == 2 && notify_server {
+        let _c = disp_drag_cancel();
+    }
+    if fg(a, F_DND_STATE) != 0 {
+        print_str("desktop: dnd cancel\r\n");
+    }
+    fs(a, F_DND_STATE, 0);
+    fs(a, F_DND_TARGET, 0);
+    // Full-canvas present: the ghost/highlight must be
+    // erased even if an animation-region present is
+    // pending (it clears F_FORCE=1 and presents only the
+    // effect region, leaving stale ghost pixels behind).
+    fs(a, F_FORCE, 2);
+}
+
+// Perform a drop at layout coords (x, y).  Source path in
+// B_DND_SRC, copy flag in F_DND_COPY.  Logs one line with
+// target/copy/src/dst/result for the gate.
+fn dnd_perform_drop(
+    a: usize,
+    fb: &mut Fb,
+    font: &InterFonts,
+    theme: &Theme,
+    win: usize,
+    x: i32,
+    y: i32,
+) {
+    let kind = dnd_target_at(a, x, y);
+    let copy = fg(a, F_DND_COPY);
+    print_str("desktop: dnd drop target=");
+    print_num(kind);
+    print_str(" copy=");
+    print_num(copy);
+    print_str(" src=");
+    print_buf(a + B_DND_SRC, buf_len(a + B_DND_SRC));
+    if kind == 0 {
+        print_str(" r=-1\r\n");
+        fs(a, F_FORCE, 2);
+        return;
+    }
+    if kind == 6 || kind == 7 {
+        // Terminal: insert the path (plus a space) at the
+        // prompt; raise the window so the user sees it.
+        open_app(a, &mut *fb, font, theme, win, 2);
+        term_send_bytes(a, a + B_DND_SRC, buf_len(a + B_DND_SRC));
+        let sp = a + B_LINE;
+        poke(sp, 0, 32u8);
+        term_send_bytes(a, sp, 1);
+        print_str(" dst=terminal r=0\r\n");
+        fs(a, F_FORCE, 2);
+        return;
+    }
+    // Destination directory into B_DND_TMP (384; paths from
+    // home/nav/current-dir are <= 255 + one entry name).
+    let dst_dir = a + B_DND_TMP;
+    if kind == 3 {
+        let mut off = buf_put_buf(dst_dir, 0, a + B_HOME, buf_len(a + B_HOME));
+        off = buf_put_str(dst_dir, off, "/Desktop");
+    } else if kind == 2 {
+        files_nav_path(a, fg(a, F_DND_TARGET_IDX), dst_dir);
+    } else if kind == 5 {
+        let idx = fg(a, F_DND_TARGET_IDX);
+        dnd_join(a + B_FILES_DIR, entry_name(a, idx), dst_dir);
+    } else {
+        let _n = buf_put_buf(
+            dst_dir,
+            0,
+            a + B_FILES_DIR,
+            buf_len(a + B_FILES_DIR),
+        );
+    }
+    let name = dnd_basename(a + B_DND_SRC);
+    // Refuse dropping a folder into itself or its subtree.
+    if fg(a, F_DND_SRC_TYPE) == 2 && dnd_under(dst_dir, a + B_DND_SRC) {
+        print_str(" dst=");
+        print_buf(dst_dir, buf_len(dst_dir));
+        print_str(" r=-22\r\n");
+        fs(a, F_FORCE, 2);
+        return;
+    }
+    // Same-folder move is a no-op success.
+    let dst = a + B_DND_DST;
+    dnd_join(dst_dir, name, dst);
+    let mut same = buf_len(dst) == buf_len(a + B_DND_SRC);
+    if same {
+        let mut i: usize = 0;
+        while i < buf_len(dst) {
+            if peek(dst, i) != peek(a + B_DND_SRC, i) {
+                same = false;
+            }
+            i += 1;
+        }
+    }
+    if same && copy == 0 {
+        print_str(" dst=");
+        print_buf(dst, buf_len(dst));
+        print_str(" r=0 noop=1\r\n");
+        fs(a, F_FORCE, 2);
+        return;
+    }
+    let mut r: i64 = 0;
+    if copy == 1 {
+        // Uniquify: dnd_unique_dst uses B_DND_TMP as scratch,
+        // which currently holds dst_dir -- copy dst_dir aside
+        // into B_LINE first.
+        let keep = a + B_LINE;
+        let _k = buf_put_buf(keep, 0, dst_dir, buf_len(dst_dir));
+        if !dnd_unique_dst(a, keep, name, dst) {
+            r = -17;
+        }
+    } else if dnd_exists(a, dst) {
+        r = -17; // move never overwrites
+    }
+    // The recursive copy helpers reuse B_DND_DST for child
+    // paths; stash the final destination for the log line.
+    let log_dst = a + B_EXEC;
+    let _l = buf_put_buf(log_dst, 0, dst, buf_len(dst));
+    if r == 0 && copy == 1 {
+        r = dnd_copy_tree(a, a + B_DND_SRC, dst, 0);
+    } else if r == 0 {
+        r = dnd_move(a, a + B_DND_SRC, dst);
+    }
+    print_str(" dst=");
+    print_buf(log_dst, buf_len(log_dst));
+    print_str(" r=");
+    print_i64(r);
+    print_str("\r\n");
+    // Refresh views: pinned icons always; Files listing when
+    // the window is open (raise it for Files targets).
+    pinned_load(a);
+    if fg(a, F_OPEN_MASK) & 1 != 0 {
+        if kind == 1 || kind == 2 || kind == 4 || kind == 5 {
+            raise_app(a, 1);
+        }
+        let dir = a + B_LINE + 256;
+        let _d = buf_put_buf(
+            dir,
+            0,
+            a + B_FILES_DIR,
+            buf_len(a + B_FILES_DIR),
+        );
+        files_load(a, &mut *fb, font, theme, win, dir);
+    }
+    // Full-canvas present so the ghost/highlight is erased
+    // even under a pending animation-region present.
+    fs(a, F_FORCE, 2);
 }
 
 fn activate(
@@ -3149,6 +3978,24 @@ fn on_click(
         fs(a, F_PIN_SEL, idx);
         fs(a, F_CLICK_ID, hit);
         fs(a, F_CLICK_TICK, now);
+        // Arm a drag from this pinned icon.
+        let src = a + B_DND_SRC;
+        let mut off = buf_put_buf(src, 0, a + B_HOME, buf_len(a + B_HOME));
+        off = buf_put_str(src, off, "/Desktop/");
+        off = buf_put_buf(
+            src,
+            off,
+            a + B_PIN + idx * 80,
+            buf_len(a + B_PIN + idx * 80),
+        );
+        dnd_arm(
+            a,
+            2,
+            idx,
+            read_u64(a + B_PIN + idx * 80 + 64) as usize,
+            x,
+            y,
+        );
         return;
     }
     if hit == 0 {
@@ -3176,6 +4023,10 @@ fn on_click(
             }
             fs(a, F_CLICK_ID, hit);
             fs(a, F_CLICK_TICK, now);
+            // Arm a drag from this entry.
+            if files_selected_path(a, a + B_DND_SRC) {
+                dnd_arm(a, 1, idx, entry_type(a, idx), x, y);
+            }
         }
         return;
     }
@@ -3231,6 +4082,9 @@ fn on_click(
 }
 
 fn on_drag(a: usize, x: i32, y: i32) {
+    if fg(a, F_DND_STATE) == 1 || fg(a, F_DND_STATE) == 2 {
+        dnd_drag_move(a, x, y);
+    }
     let drag = fg(a, F_DRAG);
     if drag == 1 {
         let app = fg(a, F_DRAG_APP);
@@ -3345,6 +4199,21 @@ fn on_key(
         print_num(fg(a, F_IME));
         print_str("\r\n");
         return;
+    }
+    // Drag-and-drop keys: Esc cancels, C toggles copy/move.
+    if fg(a, F_DND_STATE) == 2 {
+        if key == 27 {
+            dnd_cancel(a, true);
+            return;
+        }
+        if key == 99 || key == 67 {
+            fs(a, F_DND_COPY, if fg(a, F_DND_COPY) == 1 { 0 } else { 1 });
+            print_str("desktop: dnd copy=");
+            print_num(fg(a, F_DND_COPY));
+            print_str("\r\n");
+            fs(a, F_FORCE, 1);
+            return;
+        }
     }
     if fg(a, F_MODAL) == 1 {
         if key == 27 || key == 10 || key == 13 {
@@ -3626,9 +4495,11 @@ fn main() {
     init_scratch(bp);
     let mut arena_vec: Vec<u64> = Vec::new();
     let mut ai: usize = 0;
-    // 440000 u64 = 3.52 MB: wallpaper/icons plus the 134615-byte
-    // Inter atlas arena at B_INTER (ASCII+Vietnamese glyphs).
-    while ai < 440000 {
+    // 460000 u64 = 3.68 MB: wallpaper/icons, the 134615-byte
+    // Inter atlas arena at B_INTER (fallback), the TrueType
+    // rasterizer arena at B_TTF (font bytes + glyph cache)
+    // and the drag-and-drop copy stack.
+    while ai < 460000 {
         arena_vec.push(0u64);
         ai += 1;
     }
@@ -3704,7 +4575,12 @@ fn main() {
         fs(a, F_SETUP_POLL, ticks());
     }
     let theme = theme_default();
-    let font = inter_fonts(a + B_INTER);
+    let font = inter_fonts(a + B_INTER, a + B_TTF);
+    print_str("desktop: ttf rasterizer regular=");
+    print_i64(inter_ttf_status(&font, 0));
+    print_str(" semibold=");
+    print_i64(inter_ttf_status(&font, 1));
+    print_str(" cache=160\r\n");
     let mut fb = fb_new(2048, 800);
     fb.ox = shell_ox();
     fb.oy = shell_oy();
@@ -3750,13 +4626,34 @@ fn main() {
                     on_click(a, &mut fb, &font, &theme, win, x, y);
                     redraw = true;
                 } else if kind == 0 {
-                    if fg(a, F_DRAG) != 0 {
+                    if fg(a, F_DRAG) != 0
+                        || fg(a, F_DND_STATE) == 1
+                        || fg(a, F_DND_STATE) == 2
+                    {
                         on_drag(a, x, y);
                         redraw = true;
                     }
                 } else if kind == 2 {
                     fs(a, F_PRESSED, 0);
                     fs(a, F_DRAG, 0);
+                    // A server-completed drop arrives as
+                    // opcode 24 before this mouse-up and
+                    // clears the state (phase 1 to us, phase 3
+                    // when it went elsewhere/nowhere).  Still
+                    // dragging here means our DragOffer reached
+                    // the server after the release (the shell
+                    // was behind on move events): perform the
+                    // drop locally at the release point and
+                    // cancel the server's stale drag.
+                    if fg(a, F_DND_STATE) == 2 {
+                        fs(a, F_DND_STATE, 0);
+                        dnd_perform_drop(
+                            a, &mut fb, &font, &theme, win, x, y,
+                        );
+                        let _c = disp_drag_cancel();
+                    } else if fg(a, F_DND_STATE) == 1 {
+                        fs(a, F_DND_STATE, 0);
+                    }
                     redraw = true;
                 } else if kind == 3 {
                     let hit = hit_test(a, x, y);
@@ -3775,6 +4672,94 @@ fn main() {
                 let key = get_u32(msg, 5);
                 on_key(a, &mut fb, &font, &theme, win, key);
                 redraw = true;
+            } else if op == 24 {
+                // DragEvent: u32 win, i16 x, i16 y, u8 phase,
+                // u16 type, u16 len, payload (display-client).
+                let x = get_i16(msg, 5) as i32 - shell_ox();
+                let y = get_i16(msg, 7) as i32 - shell_oy();
+                let phase = peek(msg, 9) as usize;
+                let dlen = get_u16(msg, 12);
+                if phase == 1 {
+                    if fg(a, F_DND_STATE) == 2 {
+                        // Our own drag: source path and copy
+                        // flag are already in shell state.
+                        fs(a, F_DND_STATE, 0);
+                        dnd_perform_drop(
+                            a, &mut fb, &font, &theme, win, x, y,
+                        );
+                    } else if dlen > 0 && dlen <= 400 {
+                        // Another client's drop: copy it in.
+                        let mut i: usize = 0;
+                        while i < dlen {
+                            poke(
+                                a + B_DND_SRC,
+                                i,
+                                peek(msg, 14usize + i),
+                            );
+                            i += 1;
+                        }
+                        poke(a + B_DND_SRC, dlen, 0u8);
+                        fs(a, F_DND_COPY, 1);
+                        fs(
+                            a,
+                            F_DND_SRC_TYPE,
+                            if dnd_stat_type(a, a + B_DND_SRC) == 2 {
+                                2usize
+                            } else {
+                                1usize
+                            },
+                        );
+                        fs(a, F_DND_STATE, 0);
+                        dnd_perform_drop(
+                            a, &mut fb, &font, &theme, win, x, y,
+                        );
+                    }
+                    redraw = true;
+                } else if phase == 0 {
+                    if fg(a, F_DND_STATE) == 0
+                        && dlen > 0 && dlen <= 400
+                    {
+                        // External drag over the shell: show
+                        // the ghost/highlight as a copy.
+                        let mut i: usize = 0;
+                        while i < dlen {
+                            poke(
+                                a + B_DND_SRC,
+                                i,
+                                peek(msg, 14usize + i),
+                            );
+                            i += 1;
+                        }
+                        poke(a + B_DND_SRC, dlen, 0u8);
+                        fs(a, F_DND_STATE, 3);
+                        fs(a, F_DND_COPY, 1);
+                        fs(a, F_DND_SRC_TYPE, 1);
+                    }
+                    if fg(a, F_DND_STATE) == 3 {
+                        fs(a, F_DND_CUR_X, dnd_coord(x));
+                        fs(a, F_DND_CUR_Y, dnd_coord(y));
+                        let _t = dnd_target_at(a, x, y);
+                        fs(a, F_FORCE, 1);
+                        redraw = true;
+                    }
+                } else if phase == 3 {
+                    // Our drag dropped on another client or
+                    // nowhere; the mouse-up that follows must
+                    // not act on it again.
+                    if fg(a, F_DND_STATE) == 2 {
+                        fs(a, F_DND_STATE, 0);
+                        fs(a, F_DND_TARGET, 0);
+                        fs(a, F_FORCE, 2);
+                        redraw = true;
+                    }
+                } else if phase == 2 {
+                    if fg(a, F_DND_STATE) == 3 {
+                        fs(a, F_DND_STATE, 0);
+                        fs(a, F_DND_TARGET, 0);
+                        fs(a, F_FORCE, 2);
+                        redraw = true;
+                    }
+                }
             } else if op == 13 {
                 // ModeChanged: display-info payload; re-anchor
                 // the layout on the primary display.

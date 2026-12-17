@@ -9,7 +9,19 @@
 //   8  salt (16 bytes)
 //   24 Argon2id t, m, p (u64 each)
 //   48 verifier: SHA-256(key || "FerOS disk unlock v1")
-//   80 version u64 = 1, 88 total sectors u64
+//   80 version u64, 88 total sectors u64
+// Header version 2 (2026-12-16) means the key was derived
+// with standard RFC 9106 Argon2id. Version 1 volumes were
+// derived with the pre-fix non-standard Argon2id (see
+// auth.fer): they still unlock, with the legacy algorithm,
+// so existing encrypted disks are never silently broken.
+// There is no key-wrapping layer, so migrating a v1 volume
+// means re-encrypting every sector under a standard-derived
+// key; that is done only on explicit request (kernel
+// cmdline feros.encrypt=migrate, after a successful legacy
+// unlock), never silently at boot, because an interrupted
+// re-encryption is not recoverable (same documented limit
+// as the initial conversion). New volumes are always v2.
 // Every other sector is ciphertext. XTS gives
 // confidentiality and tweak separation, not authentication
 // (same as LUKS XTS mode); the verifier only checks the
@@ -577,6 +589,8 @@ fn diskcrypt_prompt(sched: usize, buf: usize) -> usize {
     n
 }
 
+// legacy=true derives with the pre-fix non-standard
+// Argon2id and is only for unlocking header-v1 volumes.
 fn diskcrypt_derive(
     sched: usize,
     pmm: &mut Pmm,
@@ -587,12 +601,18 @@ fn diskcrypt_derive(
     m: usize,
     p: usize,
     kp: usize,
+    legacy: bool,
 ) -> bool {
     let t0 = st_get(sched, ST_TICKS);
     let ok = argon2id(
         &mut *pmm, pass, plen, salt, 16, pass, 0, pass, 0, t, m, p, kp, 64,
+        legacy,
     );
-    serial_write("diskcrypt argon2id m=");
+    if legacy {
+        serial_write("diskcrypt argon2id legacy m=");
+    } else {
+        serial_write("diskcrypt argon2id m=");
+    }
     serial_write_dec(m as u64);
     serial_write(" t=");
     serial_write_dec(t as u64);
@@ -657,6 +677,97 @@ fn diskcrypt_magic(buf: usize) -> bool {
     true
 }
 
+// Re-encrypt a header-v1 (legacy Argon2id KDF) volume
+// under a standard-derived key: fresh salt, same t/m/p,
+// every sector decrypted with the old key and encrypted
+// with the new one, header v2 written last. Returns the
+// new key page, or 0 on failure. Only called after a
+// successful legacy unlock when the operator explicitly
+// asked with feros.encrypt=migrate: an interrupted
+// re-encryption leaves a mixed volume that is not
+// recoverable (same documented limit as conversion).
+fn diskcrypt_migrate_v1(
+    sched: usize,
+    pmm: &mut Pmm,
+    drv: usize,
+    scratch: usize,
+    pass: usize,
+    plen: usize,
+    t: usize,
+    m: usize,
+    par: usize,
+    old_kp: usize,
+    total: usize,
+) -> usize {
+    serial_write(
+        "disk encryption: migrating legacy volume to standard Argon2id KDF (re-encrypting)\r\n",
+    );
+    let kp2 = pmm.alloc_pages(4);
+    if kp2 == 0 {
+        return 0;
+    }
+    zero_page(kp2);
+    let salt = scratch + 2048;
+    kernel_fill_random(drv, sched, salt, 16);
+    if !diskcrypt_derive(
+        sched, &mut *pmm, pass, plen, salt, t, m, par, kp2, false,
+    ) {
+        zero_mem(kp2, 16384);
+        let _f = pmm.free_pages(kp2, 4);
+        return 0;
+    }
+    let data = st_get(drv, DRV_BLK_BUF) + 16;
+    let mut sector: usize = 0;
+    while sector < total {
+        let mut count: usize = 8;
+        if sector + count > total {
+            count = total - sector;
+        }
+        if !blk_rw(drv, false, sector, count) {
+            return 0;
+        }
+        let mut j: usize = 0;
+        while j < count {
+            if sector + j != ENC_HEADER_SECTOR {
+                xts_crypt(old_kp, sector + j, data + j * 512, 512, true);
+                xts_crypt(kp2, sector + j, data + j * 512, 512, false);
+            }
+            j += 1;
+        }
+        if !blk_rw(drv, true, sector, count) {
+            return 0;
+        }
+        sector += count;
+    }
+    // Header v2 last.
+    let hdr = scratch + 512;
+    zero_mem(hdr, 512);
+    let magic = "FERENC01";
+    let mut i: usize = 0;
+    while i < 8 {
+        write_u8_at(hdr + i, magic[i] as u8);
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        write_u8_at(hdr + 8 + i, read_u8_at(salt + i));
+        i += 1;
+    }
+    write_u64_at(hdr + 24, t as u64);
+    write_u64_at(hdr + 32, m as u64);
+    write_u64_at(hdr + 40, par as u64);
+    diskcrypt_verifier(kp2, hdr + 48);
+    write_u64_at(hdr + 80, 2u64);
+    write_u64_at(hdr + 88, total as u64);
+    if !diskcrypt_raw(drv, true, ENC_HEADER_SECTOR, hdr) {
+        return 0;
+    }
+    zero_mem(old_kp, 16384);
+    let _f2 = pmm.free_pages(old_kp, 4);
+    serial_write("disk encryption: migrated to header v2 (standard Argon2id)\r\n");
+    kp2
+}
+
 // Prepare the root disk before the superblock check.
 // Returns: 0 = plain (proceed as before), 1 = encrypted and
 // unlocked/created (proceed; format only if superblock check
@@ -694,6 +805,15 @@ fn diskcrypt_prepare(
         let t = read_u64_at(hdr + 24) as usize;
         let m = read_u64_at(hdr + 32) as usize;
         let p = read_u64_at(hdr + 40) as usize;
+        // Header v1: legacy pre-fix Argon2id KDF. v2:
+        // standard RFC 9106 Argon2id. Anything else is not
+        // a volume this kernel can unlock.
+        let version = read_u64_at(hdr + 80) as usize;
+        if version != 1 && version != 2 {
+            serial_write("disk encryption: bad header version\r\n");
+            return -1;
+        }
+        let legacy = version == 1;
         if t == 0 || t > 10 || m < 8 || m > 32768 || p == 0 || p > 4 {
             serial_write("disk encryption: bad header parameters\r\n");
             return -1;
@@ -704,12 +824,32 @@ fn diskcrypt_prepare(
             if plen > 0
                 && diskcrypt_derive(
                     sched, &mut *pmm, pass, plen, hdr + 8, t, m, p, kp,
+                    legacy,
                 )
             {
                 let ver = scratch + 1024;
                 diskcrypt_verifier(kp, ver);
                 if ct_eq(ver, hdr + 48, 32) {
-                    st_set(fs, FSK_KEYPAGE, kp);
+                    let mut use_kp = kp;
+                    if legacy && cmdline_has_encrypt_migrate() {
+                        use_kp = diskcrypt_migrate_v1(
+                            sched, &mut *pmm, drv, scratch, pass, plen,
+                            t, m, p, kp, total,
+                        );
+                        if use_kp == 0 {
+                            zero_mem(pass, 128);
+                            serial_write(
+                                "disk encryption: migration FAILED, refusing to mount\r\n",
+                            );
+                            return -1;
+                        }
+                    } else if legacy {
+                        serial_write(
+                            "disk encryption: legacy Argon2id KDF (header v1); boot with feros.encrypt=migrate to re-encrypt under standard Argon2id\r\n",
+                        );
+                    }
+                    zero_mem(pass, 128);
+                    st_set(fs, FSK_KEYPAGE, use_kp);
                     st_set(fs, FSK_ENC, 1);
                     serial_write(
                         "disk encryption: unlocked (AES-256-XTS)\r\n",
@@ -747,7 +887,9 @@ fn diskcrypt_prepare(
     zero_page(kp);
     let salt = scratch + 4608;
     kernel_fill_random(drv, sched, salt, 16);
-    if !diskcrypt_derive(sched, &mut *pmm, pass, plen, salt, 2, 8192, 1, kp) {
+    if !diskcrypt_derive(
+        sched, &mut *pmm, pass, plen, salt, 2, 8192, 1, kp, false,
+    ) {
         return -1;
     }
     // Is there a plain FerFS volume to convert?
@@ -806,7 +948,8 @@ fn diskcrypt_prepare(
     write_u64_at(hdr + 32, 8192u64);
     write_u64_at(hdr + 40, 1u64);
     diskcrypt_verifier(kp, hdr + 48);
-    write_u64_at(hdr + 80, 1u64);
+    // Header v2: standard RFC 9106 Argon2id KDF.
+    write_u64_at(hdr + 80, 2u64);
     write_u64_at(hdr + 88, total as u64);
     if !diskcrypt_raw(drv, true, ENC_HEADER_SECTOR, hdr) {
         return -1;

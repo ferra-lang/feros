@@ -8,8 +8,20 @@
 // entries still authenticate once and are then upgraded
 // to Argon2id on successful login (auth_handle); no new
 // feros1 hashes are ever written.
+//
+// 2026-12-16 fix: the Argon2id above was non-standard for
+// segment length > 2 (the slice-0 address block was never
+// generated for blocks 2..127 of pass 0; see argon2id).
+// It was self-consistent within FerOS but did not verify
+// against reference libraries. Standard entries now carry
+// an explicit ",std=1" marker in the PHC parameter list;
+// unmarked $argon2id$ entries are legacy (pre-fix) hashes:
+// they verify once with the old algorithm and are rehashed
+// to a standard marked entry on successful login, exactly
+// like feros1. No new legacy hashes are ever written.
 // Shadow lines:
-//   name:$argon2id$v=19$m=8192,t=2,p=1$<salt b64>$<tag b64>
+//   name:$argon2id$v=19$m=8192,t=2,p=1,std=1$<salt>$<tag>
+//   name:$argon2id$v=19$m=8192,t=2,p=1$<salt>$<tag> (legacy)
 //   name:feros1:<iters>:<salt hex>:<hash hex>   (legacy)
 //   name:!                                      (locked)
 
@@ -305,6 +317,13 @@ fn hex_encode(src: usize, nbytes: usize, dst: usize) {
 // base64, no padding>$<tag base64, no padding>
 // Legacy feros1 lines still verify (pw_hash above) and are
 // upgraded to Argon2id on successful login (auth_handle).
+// The same holds for legacy (unmarked, pre-2026-12-16-fix)
+// Argon2id lines, which verify with the old non-standard
+// addressing (argon2id legacy=true) and are rehashed to a
+// standard ",std=1"-marked entry on successful login. The
+// marker is a FerOS shadow-format field, not part of the
+// Argon2 PHC string: stripping ",std=1" yields a standard
+// PHC string that reference libraries verify.
 
 const PW_ARGON_M: usize = 8192;
 const PW_ARGON_T: usize = 2;
@@ -314,7 +333,10 @@ const PW_TAG_LEN: usize = 32;
 // Shadow-entry kinds written by shadow_lookup2.
 const SH_NONE: usize = 0;
 const SH_FEROS1: usize = 1;
-const SH_ARGON2ID: usize = 2;
+// Pre-fix non-standard Argon2id (no ",std=1" marker).
+const SH_ARGON2ID_LEGACY: usize = 2;
+// Standard RFC 9106 Argon2id (",std=1" marker present).
+const SH_ARGON2ID: usize = 3;
 
 fn zero_mem(ptr: usize, len: usize) {
     let mut i: usize = 0;
@@ -752,6 +774,21 @@ fn argon_addr_block(work: usize, work2: usize) {
 // allocated from the PMM and zeroed before freeing.
 // Returns false on bad parameters or allocation failure
 // (never falls back to a weaker hash).
+//
+// legacy=true reproduces the pre-2026-12-16 non-standard
+// addressing exactly, for verifying/migrating existing
+// hashes and unlocking v1 disk-encryption volumes only;
+// it must never be used to write a new hash. The bug: in
+// pass 0 slice 0 filling starts at block i=2 (blocks 0,1
+// are seeded), but the data-independent address block was
+// only (re)generated when i % 128 == 0, so blocks 2..127
+// took their pseudo-random reference index from a zero
+// block (first lane) or the previous lane's stale address
+// block instead of address block counter 1. The RFC 9106
+// section 5.3 vector has segment length 2, so slice 0
+// fills nothing and the bug was invisible to the boot
+// self-test; production parameters (segment length 2048)
+// were affected on every hash.
 fn argon2id(
     pmm: &mut Pmm,
     pass: usize,
@@ -767,6 +804,7 @@ fn argon2id(
     p: usize,
     out: usize,
     outlen: usize,
+    legacy: bool,
 ) -> bool {
     if t == 0 || t > 10 || p == 0 || p > 4 || m < p * 8 || m > 32768
         || m * t > 131072 || outlen < 4 || outlen > 64
@@ -888,7 +926,15 @@ fn argon2id(
                         };
                         let mut pseudo: u64 = 0;
                         if data_indep {
-                            if i % 128 == 0 {
+                            // Slice 0 of pass 0 starts at
+                            // i=2, so its first address block
+                            // (counter 1) must be generated
+                            // explicitly; waiting for
+                            // i % 128 == 0 is the pre-fix bug
+                            // kept only under legacy=true.
+                            if i % 128 == 0
+                                || (!legacy && i == 2 && slice == 0)
+                            {
                                 // Address block input words:
                                 // pass, lane, slice, total
                                 // blocks, t, type=2, counter.
@@ -992,7 +1038,7 @@ fn argon2id(
     ok
 }
 
-// ---- PHC string encoding ($argon2id$v=19$m=...,t=...,p=...)
+// ---- PHC string encoding ($argon2id$v=19$m=...,t=...,p=...,std=1$...)
 // Standard base64 alphabet, no padding (PHC format).
 
 fn b64_encode(src: usize, len: usize, dst: usize) -> usize {
@@ -1169,8 +1215,11 @@ fn parse_dec(buf: usize, pos: usize, end: usize, val_out: usize) -> usize {
 // fills info (words: kind, m-or-iters, t, p, salt length),
 // salt_out (32 bytes) and hash_out (32 bytes) and returns
 // true. Locked ("!"), absent and malformed entries return
-// false. Both the current Argon2id PHC format and the
-// legacy feros1 format parse; anything else does not.
+// false. The current standard Argon2id PHC format
+// (",std=1" marker), the legacy unmarked Argon2id format
+// and the legacy feros1 format parse; anything else does
+// not. The marker is the only distinction between the two
+// Argon2id kinds, so an entry can never be ambiguous.
 fn shadow_lookup2(
     buf: usize,
     len: usize,
@@ -1234,7 +1283,11 @@ fn shadow_lookup2(
                     write_u64_at(info + 32, 16u64);
                     return true;
                 }
-                // Current: $argon2id$v=19$m=..,t=..,p=..$salt$tag
+                // Argon2id: $argon2id$v=19$m=..,t=..,p=..
+                // [,std=1]$salt$tag -- ",std=1" marks a
+                // standard RFC 9106 hash; its absence marks
+                // a legacy pre-fix hash (verify once with
+                // the old algorithm, then rehash).
                 let mut cur = expect_str(buf, rest, end, "$argon2id$v=19$m=");
                 if cur == 0 {
                     return false;
@@ -1256,7 +1309,16 @@ fn shadow_lookup2(
                     return false;
                 }
                 cur = parse_dec(buf, cur, end, info + 24);
-                if cur == 0 || cur >= end || read_u8_at(buf + cur) != 36u8 {
+                if cur == 0 {
+                    return false;
+                }
+                let mut kind = SH_ARGON2ID_LEGACY;
+                let marked = expect_str(buf, cur, end, ",std=1");
+                if marked != 0 {
+                    kind = SH_ARGON2ID;
+                    cur = marked;
+                }
+                if cur >= end || read_u8_at(buf + cur) != 36u8 {
                     return false;
                 }
                 cur += 1;
@@ -1289,7 +1351,7 @@ fn shadow_lookup2(
                 {
                     return false;
                 }
-                write_u64_at(info, SH_ARGON2ID as u64);
+                write_u64_at(info, kind as u64);
                 write_u64_at(info + 32, slen as u64);
                 return true;
             }
@@ -1433,7 +1495,7 @@ fn shadow_build_argon(
         }
         pos = eol + 1;
     }
-    // name:$argon2id$v=19$m=8192,t=2,p=1$<salt>$<tag>\n
+    // name:$argon2id$v=19$m=8192,t=2,p=1,std=1$<salt>$<tag>\n
     if olen + nlen + 120 > 1900 {
         return 0;
     }
@@ -1445,6 +1507,7 @@ fn shadow_build_argon(
     olen = append_dec(out, olen, t);
     olen = append_str(out, olen, ",p=");
     olen = append_dec(out, olen, par);
+    olen = append_str(out, olen, ",std=1");
     write_u8_at(out + olen, 36u8);
     olen += 1;
     olen += b64_encode(salt, PW_SALT_LEN, out + olen);
@@ -1460,6 +1523,8 @@ fn shadow_build_argon(
 // 100 Hz tick counter and logged to serial (parameters and
 // duration only, never password material) so TCG/real
 // timing stays measurable from gate transcripts.
+// legacy=true selects the pre-fix algorithm and is only
+// for verifying an existing legacy entry before rehash.
 fn pw_argon2id(
     sched: usize,
     pmm: &mut Pmm,
@@ -1471,14 +1536,19 @@ fn pw_argon2id(
     m: usize,
     p: usize,
     out: usize,
+    legacy: bool,
 ) -> bool {
     let t0 = st_get(sched, ST_TICKS);
     let ok = argon2id(
         &mut *pmm, pass, plen, salt, slen, pass, 0, pass, 0,
-        t, m, p, out, PW_TAG_LEN,
+        t, m, p, out, PW_TAG_LEN, legacy,
     );
     let dt = st_get(sched, ST_TICKS) - t0;
-    serial_write("argon2id m=");
+    if legacy {
+        serial_write("argon2id legacy m=");
+    } else {
+        serial_write("argon2id m=");
+    }
     serial_write_dec(m as u64);
     serial_write(" t=");
     serial_write_dec(t as u64);
@@ -1492,9 +1562,17 @@ fn pw_argon2id(
 
 // RFC 9106 section 5.3 Argon2id test vector (password
 // 32x01, salt 16x02, secret 8x03, AD 12x04, m=32 KiB,
-// t=3, p=4, tag 32) plus the Blake2b-512("abc") vector.
-// Run once at boot; failure is fatal (test_exit) because
-// every password check depends on this code.
+// t=3, p=4, tag 32), a reference-library vector with
+// segment length 8 (password "hunter2", salt
+// "0123456789abcdef", m=64 KiB, t=3, p=2 -- cross-checked
+// against libargon2 argon2id_hash_raw; this is the case
+// the pre-2026-12-16 bug broke, because the RFC vector's
+// segment length 2 fills nothing in slice 0), the same
+// vector under the legacy algorithm (pinning the exact
+// pre-fix behaviour the migration verify depends on), plus
+// the Blake2b-512("abc") vector. Run once at boot; failure
+// is fatal (test_exit) because every password check
+// depends on this code.
 fn argon2_selftest(pmm: &mut Pmm) -> bool {
     let page = pmm.alloc_pages(1);
     if page == 0 {
@@ -1529,7 +1607,7 @@ fn argon2_selftest(pmm: &mut Pmm) -> bool {
     }
     let ok = argon2id(
         &mut *pmm, pwd, 32, salt, 16, secret, 8, ad, 12,
-        3, 32, 4, tag, 32,
+        3, 32, 4, tag, 32, false,
     );
     let expect: [u8; 32] = [
         13u8, 100u8, 13u8, 245u8, 141u8, 120u8, 118u8, 108u8,
@@ -1541,6 +1619,59 @@ fn argon2_selftest(pmm: &mut Pmm) -> bool {
     i = 0;
     while i < 32 {
         if read_u8_at(tag + i) != expect[i] {
+            good = false;
+        }
+        i += 1;
+    }
+    // Segment-fill reference vector, standard then legacy.
+    let hpwd = "hunter2";
+    i = 0;
+    while i < 7 {
+        write_u8_at(pwd + i, hpwd[i] as u8);
+        i += 1;
+    }
+    let hsalt = "0123456789abcdef";
+    i = 0;
+    while i < 16 {
+        write_u8_at(salt + i, hsalt[i] as u8);
+        i += 1;
+    }
+    let ok2 = argon2id(
+        &mut *pmm, pwd, 7, salt, 16, secret, 0, ad, 0,
+        3, 64, 2, tag, 32, false,
+    );
+    let hexpect: [u8; 32] = [
+        91u8, 120u8, 232u8, 116u8, 68u8, 11u8, 232u8, 241u8,
+        152u8, 206u8, 118u8, 163u8, 244u8, 87u8, 162u8, 49u8,
+        214u8, 220u8, 192u8, 182u8, 147u8, 29u8, 174u8, 87u8,
+        251u8, 134u8, 210u8, 197u8, 126u8, 57u8, 209u8, 35u8,
+    ];
+    if !ok2 {
+        good = false;
+    }
+    i = 0;
+    while i < 32 {
+        if read_u8_at(tag + i) != hexpect[i] {
+            good = false;
+        }
+        i += 1;
+    }
+    let ok3 = argon2id(
+        &mut *pmm, pwd, 7, salt, 16, secret, 0, ad, 0,
+        3, 64, 2, tag, 32, true,
+    );
+    let lexpect: [u8; 32] = [
+        243u8, 80u8, 94u8, 162u8, 255u8, 233u8, 244u8, 255u8,
+        27u8, 152u8, 72u8, 234u8, 112u8, 76u8, 191u8, 64u8,
+        5u8, 97u8, 174u8, 178u8, 141u8, 21u8, 37u8, 219u8,
+        69u8, 55u8, 94u8, 176u8, 14u8, 62u8, 90u8, 170u8,
+    ];
+    if !ok3 {
+        good = false;
+    }
+    i = 0;
+    while i < 32 {
+        if read_u8_at(tag + i) != lexpect[i] {
             good = false;
         }
         i += 1;
@@ -1634,11 +1765,16 @@ fn write_file_main(
 // success records TA_AUTH (auth_pack) for a following SYS_SETUID
 // and returns uid | gid<<32; otherwise -1. Unknown/locked/
 // malformed entries burn a full production Argon2id to
-// blunt timing probing. A legacy feros1 entry that verifies
-// is upgraded to Argon2id in place before returning (the
-// login still succeeds if the upgrade write fails; it is
-// retried on the next login). The password copy in scratch
-// is zeroed on every path.
+// blunt timing probing. A legacy entry that verifies --
+// feros1, or an unmarked pre-fix Argon2id hash verified
+// with the old algorithm -- is upgraded to a standard
+// ",std=1"-marked Argon2id entry in place before returning
+// (the login still succeeds if the upgrade write fails; it
+// is retried on the next login). This is the single
+// authentication path for console login, desktop sign-in,
+// passwd and SSH password auth (all SYS_AUTH), so the
+// migration covers every password path. The password copy
+// in scratch is zeroed on every path.
 fn auth_handle(
     sched: usize,
     vfs: usize,
@@ -1673,12 +1809,15 @@ fn auth_handle(
             && shadow_lookup2(buf, blen as usize, name, nlen, info, salt, want)
         {
             kind = read_u64_at(info) as usize;
-            if kind == SH_ARGON2ID {
+            if kind == SH_ARGON2ID || kind == SH_ARGON2ID_LEGACY {
                 let m = read_u64_at(info + 8) as usize;
                 let t = read_u64_at(info + 16) as usize;
                 let p = read_u64_at(info + 24) as usize;
                 let slen = read_u64_at(info + 32) as usize;
-                if pw_argon2id(sched, &mut *pmm, pass, plen, salt, slen, t, m, p, got) {
+                if pw_argon2id(
+                    sched, &mut *pmm, pass, plen, salt, slen, t, m, p, got,
+                    kind == SH_ARGON2ID_LEGACY,
+                ) {
                     ok = ct_eq(got, want, PW_TAG_LEN);
                 }
             } else if kind == SH_FEROS1 {
@@ -1702,13 +1841,14 @@ fn auth_handle(
                 read_u64_at(prm) as usize,
                 read_u64_at(prm + 16) as usize,
                 got,
+                false,
             );
         }
         if ok && ug != 18446744073709551615usize {
-            if kind == SH_FEROS1 {
+            if kind == SH_FEROS1 || kind == SH_ARGON2ID_LEGACY {
                 // Upgrade-on-login: fresh salt from the
-                // getrandom source, Argon2id hash, rewrite
-                // shadow preserving other lines.
+                // getrandom source, standard Argon2id hash,
+                // rewrite shadow preserving other lines.
                 kernel_fill_random(
                     st_get(sched, ST_DRV), sched, salt, PW_SALT_LEN,
                 );
@@ -1720,7 +1860,7 @@ fn auth_handle(
                 let mut upgraded = false;
                 if pw_argon2id(
                     sched, &mut *pmm, pass, plen, salt, PW_SALT_LEN,
-                    at, am, ap, got,
+                    at, am, ap, got, false,
                 ) {
                     let out = scratch + 32;
                     let olen = shadow_build_argon(
@@ -1733,10 +1873,14 @@ fn auth_handle(
                         upgraded = true;
                     }
                 }
-                if upgraded {
+                if upgraded && kind == SH_FEROS1 {
                     serial_write("auth: feros1 entry upgraded to argon2id\r\n");
+                } else if upgraded {
+                    serial_write(
+                        "auth: legacy argon2id entry upgraded to standard argon2id\r\n",
+                    );
                 } else {
-                    serial_write("auth: feros1 upgrade failed, will retry\r\n");
+                    serial_write("auth: legacy entry upgrade failed, will retry\r\n");
                 }
             }
             let uid = ug & 65535;
@@ -1754,7 +1898,8 @@ fn auth_handle(
 // SYS_SETPASS: set name's password. Root may set anyone's; a
 // non-root caller must have just authenticated as that user
 // (TA_AUTH from SYS_AUTH, consumed here). Hashes with
-// Argon2id (production parameters, fresh 16-byte salt from
+// standard Argon2id (",std=1" marker; production
+// parameters, fresh 16-byte salt from
 // the SYS_GETRANDOM source) and rewrites /etc/shadow (0600)
 // preserving other lines. Used by setup, passwd and
 // useradd; the password copy is zeroed on every path.
@@ -1803,7 +1948,7 @@ fn setpass_handle(
                 let ap = read_u64_at(prm + 16) as usize;
                 if pw_argon2id(
                     sched, &mut *pmm, pass, plen, salt, PW_SALT_LEN,
-                    at, am, ap, hash,
+                    at, am, ap, hash, false,
                 ) {
                     let buf = scratch + 2560;
                     let blen = read_file_main(vfs, "/etc/shadow", buf, 1400);

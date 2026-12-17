@@ -148,8 +148,22 @@ for pkg in $EDITION_PACKAGES; do
     if [ "$pkg" = "shell" ]; then
         continue
     fi
+    # FerBrowser's vendored core uses Ferra >= 4.10 stdlib
+    # (Vec/String ops the pinned 4.5.0 lacks); compile that one
+    # package with FERRA_BROWSER, defaulting to a sibling
+    # ferra-lang checkout's debug build when present.
+    PKG_FERRA="$FERRA"
+    if [ "$pkg" = "ferbrowser" ]; then
+        if [ -n "$FERRA_BROWSER" ]; then
+            PKG_FERRA="$FERRA_BROWSER"
+        elif [ -x "$HOME/workspace/work/ferra-lang/target/debug/ferra" ]; then
+            PKG_FERRA="$HOME/workspace/work/ferra-lang/target/debug/ferra"
+        else
+            echo "note: ferbrowser needs Ferra >= 4.10; set FERRA_BROWSER (pinned $FERRA will fail)"
+        fi
+    fi
     set +e
-    "$FERRA" build "$pkg_dir/$pkg.fer" --target freestanding-x86_64 --emit-asm --output "$OUT/$pkg" > "$OUT/$pkg-build.log" 2>&1
+    "$PKG_FERRA" build "$pkg_dir/$pkg.fer" --target freestanding-x86_64 --emit-asm --output "$OUT/$pkg" > "$OUT/$pkg-build.log" 2>&1
     PKG_CODE=$?
     set -e
     if [ "$PKG_CODE" -ne 0 ] || [ ! -f "$OUT/$pkg.s" ] || [ "$OUT/$pkg.s" -ot "$pkg_dir/$pkg.fer" ]; then
@@ -164,6 +178,11 @@ for pkg in $EDITION_PACKAGES; do
     case "$pkg" in
         sshd) python3 tools/patch-alloc.py "$OUT/$pkg.s" 131072 41943040 ;;
         httpsd|cryptotest|acme|desktop|gui-apps|ferra-pkg) python3 tools/patch-alloc.py "$OUT/$pkg.s" ;;
+        # ferbrowser re-renders per navigation under the
+        # 56 MiB heap cap; the packed raster (core
+        # pai_raster_packed) keeps per-render churn low
+        # enough for the default quarantine ring.
+        ferbrowser) python3 tools/patch-alloc.py "$OUT/$pkg.s" ;;
     esac
     as "$OUT/$pkg.s" -o "$OUT/$pkg.o"
     ld -T "$pkg_dir/$pkg-gnu.ld" "$OUT/$pkg.o" -o "$OUT/$pkg.elf"

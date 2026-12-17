@@ -243,7 +243,7 @@ def sc_argon(a):
     r.note(ok and b"useradd: created alice uid=1000" in out,
            "useradd alice with raised Argon2id params")
     ok, out = g.cmd("cat /etc/shadow")
-    r.note(ok and b"alice:$argon2id$v=19$m=12288,t=3,p=1$" in out,
+    r.note(ok and b"alice:$argon2id$v=19$m=12288,t=3,p=1,std=1$" in out,
            "shadow PHC stores configured m=12288,t=3,p=1",
            out.decode(errors="replace").strip().splitlines()[-2]
            if out.strip() else "")
@@ -264,7 +264,7 @@ def sc_argon(a):
     r.note(ok and b"useradd: created bob" in out,
            "useradd bob with out-of-bounds config")
     ok, out = g.cmd("cat /etc/shadow")
-    r.note(ok and b"bob:$argon2id$v=19$m=8192,t=2,p=1$" in out,
+    r.note(ok and b"bob:$argon2id$v=19$m=8192,t=2,p=1,std=1$" in out,
            "out-of-bounds values ignored, defaults m=8192,t=2 kept")
     g.screenshot("group2-argon")
     # halt with users present respawns login (documented);

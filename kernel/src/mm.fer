@@ -743,6 +743,163 @@ fn pt_unmap_in(pml4: usize, virt: usize) -> bool {
     true
 }
 
+// ---- Stage 5: big-heap demand paging ----
+// A big heap (PT_NOTE request above USER_HEAP_MAX) lives at
+// USER_BIGHEAP_BASE in the process clone only. Intermediate
+// tables and leaf pages are created by main when it serves a
+// deferred demand fault (serve_heap_faults), never in IRQ
+// context, and are NOT on the load list: reap walks the heap
+// tables and frees exactly what is present (bigheap_free),
+// so a 1 GiB heap needs no 262k-entry page list.
+
+// Ensure the table at parent[idx] exists (allocate + zero +
+// link user-accessible); return its physical address or 0.
+fn pt_ensure_table(pmm: &mut Pmm, parent: usize, idx: usize) -> usize {
+    let e = read_u64_at(parent + idx * 8);
+    if e & 1u64 != 0u64 {
+        if e & 128u64 != 0u64 {
+            return 0; // large page where a table must go
+        }
+        if e & (PTE_USER as u64) == 0u64 {
+            write_u64_at(parent + idx * 8, e | (PTE_USER as u64));
+        }
+        return (e as usize) & PAGE_MASK;
+    }
+    let tab = pmm.alloc_pages(1);
+    if tab == 0 {
+        return 0;
+    }
+    zero_page(tab);
+    write_u64_at(
+        parent + idx * 8,
+        (tab | PTE_PRESENT_WRITE | PTE_USER) as u64,
+    );
+    tab
+}
+
+// Map the USER_BIGHEAP_CHUNK chunk containing `va` (clamped
+// to the heap end) in `pml4`, skipping pages already present.
+// Returns pages newly mapped + 1 on success (so a chunk a
+// sibling thread already mapped, 0 new pages, still reads
+// as success), or 0 on allocation failure (pages mapped
+// before the failure stay mapped; the caller kills the
+// task, and reap frees them via bigheap_free).
+fn bigheap_map_chunk(
+    pmm: &mut Pmm,
+    pml4: usize,
+    va: usize,
+    heap_size: usize,
+) -> usize {
+    let heap_end = USER_BIGHEAP_BASE + heap_size;
+    if va < USER_BIGHEAP_BASE || va >= heap_end {
+        return 0;
+    }
+    let mut chunk = va - va % USER_BIGHEAP_CHUNK;
+    if chunk < USER_BIGHEAP_BASE {
+        chunk = USER_BIGHEAP_BASE;
+    }
+    let mut chunk_end = chunk + USER_BIGHEAP_CHUNK;
+    if chunk_end > heap_end {
+        chunk_end = heap_end;
+    }
+    let mut mapped: usize = 0;
+    let mut page_va = chunk;
+    while page_va < chunk_end {
+        if pt_walk_pml4(pml4, page_va) & 1u64 == 0u64 {
+            let pdpt = pt_ensure_table(
+                &mut *pmm,
+                pml4,
+                (page_va >> 39) & 511,
+            );
+            if pdpt == 0 {
+                return 0;
+            }
+            let pd = pt_ensure_table(
+                &mut *pmm,
+                pdpt,
+                (page_va >> 30) & 511,
+            );
+            if pd == 0 {
+                return 0;
+            }
+            let tab = pt_ensure_table(
+                &mut *pmm,
+                pd,
+                (page_va >> 21) & 511,
+            );
+            if tab == 0 {
+                return 0;
+            }
+            let phys = pmm.alloc_pages(1);
+            if phys == 0 {
+                return 0;
+            }
+            zero_page(phys);
+            write_u64_at(
+                tab + ((page_va >> 12) & 511) * 8,
+                (phys | PTE_PRESENT_WRITE | PTE_USER) as u64,
+            );
+            mapped += 1;
+        }
+        page_va += 4096;
+    }
+    // No invlpg needed: the faulting task resumes on a CR3
+    // reload (schedule switches tables), and a not-present
+    // entry is not cached as a translation. Main runs on the
+    // kernel tables, which never map the heap window.
+    mapped + 1
+}
+
+// Free every present big-heap leaf page plus the PT/PD pages
+// created for it in `pml4`. USER_BIGHEAP_BASE is PDPT index
+// 64 under PML4[0]; the PDPT page itself is the clone's
+// private copy (load list) and is not freed here, only its
+// heap entries are cleared. Returns leaf pages freed.
+fn bigheap_free(pmm: &mut Pmm, pml4: usize, heap_size: usize) -> usize {
+    let mut freed: usize = 0;
+    if pml4 == 0 || heap_size == 0 {
+        return 0;
+    }
+    let pml4e = read_u64_at(pml4);
+    if pml4e & 1u64 == 0u64 || pml4e & 128u64 != 0u64 {
+        return 0;
+    }
+    let pdpt = (pml4e as usize) & PAGE_MASK;
+    let first = (USER_BIGHEAP_BASE >> 30) & 511;
+    let last = ((USER_BIGHEAP_BASE + heap_size - 1) >> 30) & 511;
+    let mut i = first;
+    while i <= last {
+        let pdpte = read_u64_at(pdpt + i * 8);
+        if pdpte & 1u64 != 0u64 && pdpte & 128u64 == 0u64 {
+            let pd = (pdpte as usize) & PAGE_MASK;
+            let mut k: usize = 0;
+            while k < 512 {
+                let pte = read_u64_at(pd + k * 8);
+                if pte & 1u64 != 0u64 && pte & 128u64 == 0u64 {
+                    let tab = (pte as usize) & PAGE_MASK;
+                    let mut m: usize = 0;
+                    while m < 512 {
+                        let leaf = read_u64_at(tab + m * 8);
+                        if leaf & 1u64 != 0u64 {
+                            let phys = (leaf as usize) & PAGE_MASK;
+                            if pmm.free_pages(phys, 1) {
+                                freed += 1;
+                            }
+                        }
+                        m += 1;
+                    }
+                    let _f = pmm.free_pages(tab, 1);
+                }
+                k += 1;
+            }
+            let _f2 = pmm.free_pages(pd, 1);
+            write_u64_at(pdpt + i * 8, 0u64);
+        }
+        i += 1;
+    }
+    freed
+}
+
 // pt_set_user_code for a cloned table set (spawn entries).
 fn pt_set_user_code_in(pml4: usize, addr: usize) -> bool {
     let virt = addr & PAGE_MASK;

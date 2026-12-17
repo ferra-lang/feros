@@ -727,8 +727,9 @@ fn get_i16(p: usize, off: usize) -> i64 {
 // animation blending stay on the guest CPU (fast paths in
 // composite_disp/anim_overlay) until a virgl SUBMIT_3D
 // backend exists; caps log says whether virgl is present.
-// Scratch: 7552 hw-cursor flag, 7560 present-batch count,
-// 7568 batch entries (8x32), 7824 accel entries (5x64).
+// Scratch: 7256 drag-and-drop state ptr, 7552 hw-cursor flag,
+// 7560 present-batch count, 7568 batch entries (8x32),
+// 7824 accel entries (5x64).
 
 const MAX_CLIENTS: usize = 4;
 
@@ -1858,6 +1859,11 @@ fn close_client(clients: usize, i: usize) {
     if anim_get(0) != 0 && anim_get(1) == i {
         anim_set(0, 0);
     }
+    if dnd_base() != 0 && dnd_get(0) != 0
+        && (dnd_get(1) == i || dnd_get(4) == i)
+    {
+        dnd_clear();
+    }
     print_str("display-server: client ");
     print_num(i);
     print_str(" disconnected\r\n");
@@ -2129,6 +2135,59 @@ fn handle_msg(clients: usize, i: usize, msg: usize, plen: usize) -> bool {
         print_str("\r\n");
         return true;
     }
+    if op == 22 {
+        // DragOffer: u16 type, u16 len, payload bytes.
+        if plen < 4 {
+            return false;
+        }
+        let typ = get_u16(msg, 1);
+        let dlen = get_u16(msg, 3);
+        if (typ != 1 && typ != 2) || dlen > 400 || plen < 4usize + dlen {
+            print_str("display-server: drag offer rejected\r\n");
+            return true;
+        }
+        if dnd_get(5) == 0 {
+            // Offer reached us after the button release
+            // (source was behind on move events): the
+            // source performs the drop locally at its
+            // mouse-up, so accepting here would deliver a
+            // second, late DragEvent drop that the source
+            // would misread as another client's drop.
+            print_str("display-server: drag offer late rejected\r\n");
+            return true;
+        }
+        dnd_set(1, i);
+        dnd_set(2, typ);
+        dnd_set(3, dlen);
+        dnd_set(4, 99);
+        let payload = dnd_base() + 64;
+        let mut k: usize = 0;
+        while k < dlen {
+            poke(payload, k, peek(msg, 5usize + k));
+            k += 1;
+        }
+        dnd_set(0, 1);
+        print_str("display-server: drag offer client=");
+        print_num(i);
+        print_str(" type=");
+        print_num(typ);
+        print_str(" len=");
+        print_num(dlen);
+        print_str("\r\n");
+        return true;
+    }
+    if op == 23 {
+        // DragCancel from the source client.
+        if dnd_get(0) != 0 && dnd_get(1) == i {
+            let target = dnd_get(4);
+            if target != 99 {
+                send_drag(clients, target, 0, 0, 2);
+            }
+            dnd_clear();
+            print_str("display-server: drag cancel\r\n");
+        }
+        return true;
+    }
     print_str("display-server: bad opcode ");
     print_num(op);
     print_str("\r\n");
@@ -2209,6 +2268,67 @@ fn send_focus(clients: usize, i: usize, focused: bool) {
     let _s = srv_send(cl_get(clients, i, 0) - 1, 11, 5);
 }
 
+// ---- Drag-and-drop (docs/DESKTOP-UI.md section 10) ----
+// One drag at a time, server-tracked: a client offers a
+// typed payload (opcode 22 DragOffer: u16 type, u16 len,
+// bytes; type 1 file path, 2 text, len <= 400) while the
+// mouse button is held; the server sends the client under
+// the cursor opcode 24 DragEvent (u32 win, i16 x, i16 y,
+// u8 phase, u16 type, u16 len, bytes) with phase 0 over,
+// 1 drop (on button release, before the source's mouse-up),
+// 3 ended-elsewhere (to the source when the drop target is
+// another client or none),
+// 2 leave.  Opcode 23 DragCancel from the source ends the
+// drag.  State in the bufs extension (main): words 0 active,
+// 1 source client, 2 type, 3 payload len, 4 last target
+// client (99 none), 5 mouse buttons currently held (for
+// rejecting offers that arrive after the release);
+// payload bytes at +64 (<= 400).
+fn dnd_base() -> usize {
+    read_u64(scratch() + 7256) as usize
+}
+fn dnd_get(f: usize) -> usize {
+    read_u64(dnd_base() + f * 8) as usize
+}
+fn dnd_set(f: usize, v: usize) {
+    write_u64(dnd_base() + f * 8, v as u64);
+}
+
+fn send_drag(
+    clients: usize,
+    i: usize,
+    lx: usize,
+    ly: usize,
+    phase: usize,
+) {
+    if cl_get(clients, i, 0) == 0 {
+        return;
+    }
+    let tx = srv_tx();
+    put_u32(tx, 0, cl_get(clients, i, 3));
+    put_u16(tx, 4, lx);
+    put_u16(tx, 6, ly);
+    poke(tx, 8, phase as u8);
+    put_u16(tx, 9, dnd_get(2));
+    put_u16(tx, 11, dnd_get(3));
+    let payload = dnd_base() + 64;
+    let mut k: usize = 0;
+    while k < dnd_get(3) {
+        poke(tx, 13usize + k, peek(payload, k));
+        k += 1;
+    }
+    let _s = srv_send(
+        cl_get(clients, i, 0) - 1,
+        24,
+        13usize + dnd_get(3),
+    );
+}
+
+fn dnd_clear() {
+    dnd_set(0, 0);
+    dnd_set(4, 99);
+}
+
 fn exec_program(path: &str, argv0: &str) -> i64 {
     let pbuf = scratch() + 1024;
     let _n = buf_put_str(pbuf, 0, path);
@@ -2241,7 +2361,7 @@ fn main() {
     // 64, rx 512, input records 256, message 128.
     let mut bufs_vec: Vec<u64> = Vec::new();
     let mut bi: usize = 0;
-    while bi < 1024 {
+    while bi < 1152 {
         bufs_vec.push(0u64);
         bi += 1;
     }
@@ -2251,6 +2371,9 @@ fn main() {
     let rp = bufs + 640 + 4096;
     let msg = rp + 2048;
     let dmg = bufs + 7808; // damage rect list (count + 8 rects)
+    // Drag-and-drop state + payload (bufs extension).
+    write_u64(scratch() + 7256, (bufs + 8192) as u64);
+    dnd_clear();
     // Animation snapshot layers (before/after), each up to
     // ANIM_MAX_PX u32 pixels, in one SYS_SHM segment (6 MiB
     // exact; a heap Vec this size churns ~2x its size in
@@ -2490,10 +2613,14 @@ fn main() {
                     }
                     if op == 6 {
                         let sc = cl_scale(clients, i);
+                        // Fields 12/13 already include the
+                        // window position (see op 6); adding it
+                        // again offset every non-shell client's
+                        // damage rect by its window origin.
                         dmg_add(
                             dmg,
-                            cl_get(clients, i, 4) + cl_get(clients, i, 12) * sc / 100,
-                            cl_get(clients, i, 5) + cl_get(clients, i, 13) * sc / 100,
+                            cl_get(clients, i, 12) * sc / 100,
+                            cl_get(clients, i, 13) * sc / 100,
                             cl_get(clients, i, 14) * sc / 100 + 2,
                             cl_get(clients, i, 15) * sc / 100 + 2,
                         );
@@ -2532,6 +2659,7 @@ fn main() {
                     mx = x;
                     my = y;
                     buttons = btn;
+                    dnd_set(5, buttons);
                     if buttons != 0 && cl_get(clients, focused, 8) == 1 {
                         let wx = cl_get(clients, focused, 4);
                         let wy = cl_get(clients, focused, 5);
@@ -2545,7 +2673,28 @@ fn main() {
                             buttons,
                             0,
                         );
-                    } else if buttons == 0 {
+                    }
+                    if buttons != 0 && dnd_get(0) != 0 {
+                        // Drag-over: notify the client under
+                        // the cursor (leave for the previous
+                        // target when it changes).
+                        let hit = cl_hit(clients, mx, my);
+                        if hit != 99 {
+                            let last = dnd_get(4);
+                            if last != 99 && last != hit {
+                                send_drag(clients, last, 0, 0, 2);
+                            }
+                            send_drag(
+                                clients,
+                                hit,
+                                cl_local_x(clients, hit, mx),
+                                cl_local_y(clients, hit, my),
+                                0,
+                            );
+                            dnd_set(4, hit);
+                        }
+                    }
+                    if buttons == 0 {
                         // Hover (Desktop UI): forward move kind 3
                         // to the topmost client under the cursor
                         // without changing focus.
@@ -2588,6 +2737,7 @@ fn main() {
                     mx = x;
                     my = y;
                     buttons = btn;
+                    dnd_set(5, buttons);
                     // Hit test topmost first.
                     let hit = cl_hit(clients, mx, my);
                     if hit != 99 {
@@ -2646,6 +2796,45 @@ fn main() {
                     mx = x;
                     my = y;
                     buttons = btn;
+                    dnd_set(5, buttons);
+                    if dnd_get(0) != 0 {
+                        // Drop on the client under the cursor,
+                        // delivered before the source's
+                        // mouse-up so the source can tell a
+                        // completed drop from a cancel.
+                        let hit = cl_hit(clients, mx, my);
+                        if hit != 99 {
+                            send_drag(
+                                clients,
+                                hit,
+                                cl_local_x(clients, hit, mx),
+                                cl_local_y(clients, hit, my),
+                                1,
+                            );
+                            print_str(
+                                "display-server: drag drop target=",
+                            );
+                            print_num(hit);
+                            print_str("\r\n");
+                        } else {
+                            print_str(
+                                "display-server: drag drop no target\r\n",
+                            );
+                        }
+                        if hit != dnd_get(1) {
+                            // Tell the source the drop ended
+                            // elsewhere (or nowhere) so it does
+                            // not also act on its mouse-up.
+                            send_drag(
+                                clients,
+                                dnd_get(1),
+                                cl_local_x(clients, dnd_get(1), mx),
+                                cl_local_y(clients, dnd_get(1), my),
+                                3,
+                            );
+                        }
+                        dnd_clear();
+                    }
                     if cl_get(clients, focused, 8) == 1 {
                         let wx = cl_get(clients, focused, 4);
                         let wy = cl_get(clients, focused, 5);

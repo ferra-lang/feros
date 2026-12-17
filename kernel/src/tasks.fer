@@ -143,6 +143,9 @@ fn sched_spawn(sched: usize, pmm: &mut Pmm, pt: &PageTables, entry: usize) -> us
     ta_set(sched, TA_AUTH, id, 0);
     ta_set(sched, TA_WAIT, id, 0);
     ta_set(sched, TA_STDIO, id, 0);
+    ta_set(sched, TA_HEAP_SIZE, id, 0);
+    ta_set(sched, TA_HEAP_FAULT, id, 0);
+    ta_set(sched, TA_HEAP_MAPPED, id, 0);
     task_reset_stats(sched, id);
     if id == count {
         st_set(sched, ST_COUNT, count + 1);
@@ -322,6 +325,16 @@ fn sched_spawn_user_ex(
     ta_set(sched, TA_STDIO, id, 0);
     ta_set(sched, TA_PTY, id, 0);
     ta_set(sched, TA_PARENT, id, 0);
+    // Stage 5: a thread shares its process big heap; a new
+    // process starts with none (elf_load sets it from the
+    // PT_NOTE before publishing the task).
+    if my_proc == id {
+        ta_set(sched, TA_HEAP_SIZE, id, 0);
+    } else {
+        ta_set(sched, TA_HEAP_SIZE, id, ta_get(sched, TA_HEAP_SIZE, my_proc));
+    }
+    ta_set(sched, TA_HEAP_FAULT, id, 0);
+    ta_set(sched, TA_HEAP_MAPPED, id, 0);
     task_reset_stats(sched, id);
     if id == count {
         st_set(sched, ST_COUNT, count + 1);

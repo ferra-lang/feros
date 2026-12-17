@@ -1,0 +1,1663 @@
+// ttf — pure-Ferra TrueType (glyf) rasterizer for the FerOS
+// desktop (docs/DESKTOP-UI.md section 9).  No allocation: all
+// state lives in a caller-provided arena of TTF_ARENA_BYTES
+// (two faces, a bounded LRU glyph cache, outline scratch and
+// the decoded font bytes), addressed with the prelude's
+// peek/poke/read_u64/write_u64 byte-buffer convention, so the
+// same source runs in the desktop shell and in the host unit
+// test (tests/host/ttf-test.py).
+//
+// Supported: sfnt version 1.0 / 'true', table directory with
+// every offset+length bounds-checked against the font length,
+// head/maxp/hhea/hmtx/loca (short and long), cmap format 4
+// and format 12, glyf simple glyphs (on/off-curve points with
+// implied on-curve midpoints, repeat flags, instructions
+// skipped) and composite glyphs (XY offsets and point
+// matching, uniform/XY/2x2 scale, scaled-component-offset,
+// nesting depth cap).  Quadratic Bezier outlines are flattened
+// by recursive subdivision and filled scanline by scanline
+// with the non-zero winding rule: 8 sub-rows per pixel row
+// with analytic horizontal coverage, so alpha is a true area
+// coverage estimate (no hinting in v1 -- the embedded Inter
+// subsets have their hinting bytecode stripped by
+// tools/gen-inter-ttf.py).
+//
+// Rejected with a distinct error code, never a panic: CFF
+// fonts ('OTTO' or a CFF table with no glyf), TrueType
+// collections, truncated/out-of-bounds tables, missing
+// required tables, cmap formats other than 4/12, malformed
+// outlines (point/contour/component caps exceeded) and
+// glyphs too large for the cache bitmap.  Callers fall back
+// to the pre-rendered Inter atlas on any error
+// (gui/ui/inter.fer), so a bad font can never blank the shell.
+//
+// UTF-8 API: ttf_text_width / ttf_buf_width measure strings
+// with the same validating decoder rules as inter.fer
+// (overlong forms, surrogates and >U+10FFFF are invalid and
+// measure as .notdef, resyncing at the next byte);
+// ttf_glyph renders one codepoint into the cache and returns
+// its slot for ttf_slot_alpha / ttf_slot_metric.
+
+const TTF_OK: i32 = 0;
+const TTF_ERR_SFNT: i32 = -1; // not a TrueType sfnt
+const TTF_ERR_CFF: i32 = -2; // CFF/OpenType-CFF, unsupported
+const TTF_ERR_TTC: i32 = -3; // TrueType collection, unsupported
+const TTF_ERR_TRUNC: i32 = -4; // table/offset out of bounds
+const TTF_ERR_TABLE: i32 = -5; // required table missing
+const TTF_ERR_CMAP: i32 = -6; // no format 4/12 cmap subtable
+const TTF_ERR_HEAD: i32 = -7; // bad head/maxp/hhea values
+const TTF_ERR_GLYPH: i32 = -8; // malformed outline / caps
+const TTF_ERR_SIZE: i32 = -9; // px or bitmap out of range
+const TTF_ERR_FACE: i32 = -10; // face not initialised
+
+const TTF_FONT_CAP: usize = 16384; // per-face font bytes
+const TTF_CACHE_ENTRIES: usize = 160;
+const TTF_GLYPH_MAX_W: i32 = 32;
+const TTF_GLYPH_MAX_H: i32 = 40;
+const TTF_MIN_PX: i32 = 6;
+const TTF_MAX_PX: i32 = 24;
+// Cache entry: 32-byte header + TTF_GLYPH_MAX_W*TTF_GLYPH_MAX_H
+// alpha bytes.
+const TTF_CACHE_STRIDE: usize = 1312;
+
+// Arena layout (byte offsets from the arena base):
+//   0       face headers, 2 * 256
+//   512     globals (age clock, hits/misses/evictions, counts)
+//   1024    glyph cache, 80 * 1312 = 104960
+//   105984  raw outline points, 1024 * 12
+//   118272  raw contour ends, 128 * 8
+//   119296  flattened points (1/256 px), 2048 * 8
+//   135680  flattened contour ends, 128 * 8
+//   136704  scanline crossings, 256 * 8
+//   138752  coverage accumulator, 1280 * 4 (also flag temp)
+//   143872  face 0 font bytes, TTF_FONT_CAP
+//   160256  face 1 font bytes, TTF_FONT_CAP
+const TTF_OFF_CACHE: usize = 1024;
+const TTF_OFF_RAW: usize = 210944;
+const TTF_OFF_RAW_ENDS: usize = 223232;
+const TTF_OFF_FLAT: usize = 224256;
+const TTF_OFF_FLAT_ENDS: usize = 240640;
+const TTF_OFF_CROSS: usize = 241664;
+const TTF_OFF_COVER: usize = 243712;
+const TTF_OFF_FONT0: usize = 248832;
+const TTF_ARENA_BYTES: usize = 281600;
+
+const TTF_RAW_MAX: usize = 1024;
+const TTF_FLAT_MAX: usize = 2048;
+const TTF_CONTOUR_MAX: usize = 128;
+const TTF_CROSS_MAX: usize = 256;
+
+// ---- small helpers ----
+
+fn ttf_put_i32(p: usize, off: usize, v: i32) {
+    let u = v as u32;
+    poke(p, off, (u & 255u32) as u8);
+    poke(p, off + 1, ((u >> 8) & 255u32) as u8);
+    poke(p, off + 2, ((u >> 16) & 255u32) as u8);
+    poke(p, off + 3, ((u >> 24) & 255u32) as u8);
+}
+
+fn ttf_get_i32(p: usize, off: usize) -> i32 {
+    let u = (peek(p, off) as i64)
+        | ((peek(p, off + 1) as i64) << 8)
+        | ((peek(p, off + 2) as i64) << 16)
+        | ((peek(p, off + 3) as i64) << 24);
+    // Ferra's u32 -> i32 cast zero-extends, so sign-extend
+    // by hand.
+    if u >= 2147483648 { (u - 4294967296) as i32 } else { u as i32 }
+}
+
+// Big-endian font reads; -1 when [off, off+n) leaves the font.
+fn ttf_u16(font: usize, flen: usize, off: usize) -> i32 {
+    if off + 2 > flen || off + 2 < off {
+        return -1;
+    }
+    let v = ((peek(font, off) as i32) << 8)
+        | (peek(font, off + 1) as i32);
+    v
+}
+
+fn ttf_i16(font: usize, flen: usize, off: usize) -> i32 {
+    let v = ttf_u16(font, flen, off);
+    if v < 0 {
+        return -100000;
+    }
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+fn ttf_u32(font: usize, flen: usize, off: usize) -> i64 {
+    if off + 4 > flen || off + 4 < off {
+        return -1;
+    }
+    let v = ((peek(font, off) as i64) << 24)
+        | ((peek(font, off + 1) as i64) << 16)
+        | ((peek(font, off + 2) as i64) << 8)
+        | (peek(font, off + 3) as i64);
+    v
+}
+
+fn ttf_tag(font: usize, off: usize, a: u8, b: u8, c: u8, d: u8) -> bool {
+    peek(font, off) == a && peek(font, off + 1) == b
+        && peek(font, off + 2) == c && peek(font, off + 3) == d
+}
+
+// Round-to-nearest signed division (denominator > 0).
+fn ttf_div_round(num: i64, den: i64) -> i64 {
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        -((-num + den / 2) / den)
+    }
+}
+
+fn ttf_floor_div(a: i32, b: i32) -> i32 {
+    // b > 0; Ferra division truncates toward zero.
+    if a >= 0 { a / b } else { -((-a + b - 1) / b) }
+}
+
+// ---- arena state ----
+
+// Face header field (u64 word).  Fields: 0 ok, 1 font ptr,
+// 2 font len, 3 unitsPerEm, 4 numGlyphs, 5 loca format,
+// 6 numberOfHMetrics, 7 cmap off, 8 cmap len, 9 glyf off,
+// 10 glyf len, 11 loca off, 12 hmtx off, 13 cmap subtable
+// off (absolute), 14 cmap format, 15 ascent units,
+// 16 descent units.
+fn ttf_fget(fonts: usize, face: usize, f: usize) -> usize {
+    read_u64(fonts + face * 256 + f * 8) as usize
+}
+
+fn ttf_fset(fonts: usize, face: usize, f: usize, v: usize) {
+    write_u64(fonts + face * 256 + f * 8, v as u64);
+}
+
+fn ttf_fget_i(fonts: usize, face: usize, f: usize) -> i64 {
+    read_u64(fonts + face * 256 + f * 8) as i64
+}
+
+// Global field (u64 word at +512): 0 age clock, 1 hits,
+// 2 misses, 3 evictions, 4 raw point count, 5 raw contour
+// count, 6 flat point count, 7 flat contour count.
+fn ttf_gget(fonts: usize, f: usize) -> usize {
+    read_u64(fonts + 512 + f * 8) as usize
+}
+
+fn ttf_gset(fonts: usize, f: usize, v: usize) {
+    write_u64(fonts + 512 + f * 8, v as u64);
+}
+
+fn ttf_font_ptr(fonts: usize, face: usize) -> usize {
+    fonts + TTF_OFF_FONT0 + face * TTF_FONT_CAP
+}
+
+fn ttf_face_ok(fonts: usize, face: usize) -> bool {
+    face < 2 && ttf_fget(fonts, face, 0) == 1
+}
+
+// Cache statistics: 0 hits, 1 misses, 2 evictions.
+fn ttf_stats(fonts: usize, field: usize) -> usize {
+    ttf_gget(fonts, 1usize + field)
+}
+
+// Zero the cache/globals and mark both faces uninitialised.
+// The caller then hex-decodes each face's font bytes into
+// ttf_font_ptr(fonts, face) and calls ttf_init_face.
+fn ttf_fonts_init(fonts: usize) {
+    let mut i: usize = 0;
+    while i < 1024 {
+        poke(fonts, i, 0u8);
+        i += 1;
+    }
+    i = 0;
+    while i < TTF_CACHE_ENTRIES {
+        write_u64(fonts + TTF_OFF_CACHE + i * TTF_CACHE_STRIDE, 0u64);
+        i += 1;
+    }
+}
+
+// ---- font parsing ----
+
+// Find a table in the directory; returns its offset and
+// stores its length at fonts+512+64 (scratch), or -1 absent,
+// -2 out of bounds.  Directory itself is validated by caller.
+fn ttf_find_table(
+    fonts: usize,
+    font: usize,
+    flen: usize,
+    ntables: usize,
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+) -> i64 {
+    let mut i: usize = 0;
+    while i < ntables {
+        let rec = 12usize + i * 16;
+        if ttf_tag(font, rec, a, b, c, d) {
+            let off = ttf_u32(font, flen, rec + 8);
+            let tlen = ttf_u32(font, flen, rec + 12);
+            if off < 0 || tlen < 0
+                || (off as usize) > flen
+                || (tlen as usize) > flen - (off as usize)
+            {
+                return -2;
+            }
+            write_u64(fonts + 512 + 64, tlen as u64);
+            return off;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn ttf_table_len(fonts: usize) -> usize {
+    read_u64(fonts + 512 + 64) as usize
+}
+
+// Parse and validate one face.  font_ptr/font_len point at
+// the decoded TTF bytes (inside the arena via ttf_font_ptr,
+// or anywhere readable).  Returns TTF_OK or a negative error.
+fn ttf_init_face(
+    fonts: usize,
+    face: usize,
+    font: usize,
+    flen: usize,
+) -> i32 {
+    if face >= 2 {
+        return TTF_ERR_FACE;
+    }
+    ttf_fset(fonts, face, 0, 0);
+    if flen < 12 {
+        return TTF_ERR_TRUNC;
+    }
+    // sfnt version: 0x00010000 or 'true' are TrueType glyf;
+    // 'OTTO' is CFF, 'ttcf' a collection -- reject clearly.
+    if ttf_tag(font, 0, 79u8, 84u8, 84u8, 79u8) {
+        return TTF_ERR_CFF;
+    }
+    if ttf_tag(font, 0, 116u8, 116u8, 99u8, 102u8) {
+        return TTF_ERR_TTC;
+    }
+    let ver = ttf_u32(font, flen, 0);
+    let is_true = ttf_tag(font, 0, 116u8, 114u8, 117u8, 101u8);
+    if ver != 65536 && !is_true {
+        return TTF_ERR_SFNT;
+    }
+    let ntables = ttf_u16(font, flen, 4);
+    if ntables <= 0 || ntables > 64 {
+        return TTF_ERR_SFNT;
+    }
+    if 12usize + (ntables as usize) * 16 > flen {
+        return TTF_ERR_TRUNC;
+    }
+    let nt = ntables as usize;
+    // Required tables.
+    let head = ttf_find_table(fonts, font, flen, nt, 104u8, 101u8, 97u8, 100u8);
+    if head == -2 {
+        return TTF_ERR_TRUNC;
+    }
+    if head < 0 {
+        return TTF_ERR_TABLE;
+    }
+    let head_len = ttf_table_len(fonts);
+    let maxp = ttf_find_table(fonts, font, flen, nt, 109u8, 97u8, 120u8, 112u8);
+    if maxp == -2 {
+        return TTF_ERR_TRUNC;
+    }
+    if maxp < 0 {
+        return TTF_ERR_TABLE;
+    }
+    let hhea = ttf_find_table(fonts, font, flen, nt, 104u8, 104u8, 101u8, 97u8);
+    if hhea == -2 {
+        return TTF_ERR_TRUNC;
+    }
+    if hhea < 0 {
+        return TTF_ERR_TABLE;
+    }
+    let hmtx = ttf_find_table(fonts, font, flen, nt, 104u8, 109u8, 116u8, 120u8);
+    if hmtx == -2 {
+        return TTF_ERR_TRUNC;
+    }
+    if hmtx < 0 {
+        return TTF_ERR_TABLE;
+    }
+    let hmtx_len = ttf_table_len(fonts);
+    let cmap = ttf_find_table(fonts, font, flen, nt, 99u8, 109u8, 97u8, 112u8);
+    if cmap == -2 {
+        return TTF_ERR_TRUNC;
+    }
+    if cmap < 0 {
+        return TTF_ERR_TABLE;
+    }
+    let cmap_len = ttf_table_len(fonts);
+    let loca = ttf_find_table(fonts, font, flen, nt, 108u8, 111u8, 99u8, 97u8);
+    if loca == -2 {
+        return TTF_ERR_TRUNC;
+    }
+    let glyf = ttf_find_table(fonts, font, flen, nt, 103u8, 108u8, 121u8, 102u8);
+    if glyf == -2 {
+        return TTF_ERR_TRUNC;
+    }
+    if glyf < 0 || loca < 0 {
+        // No glyf outlines: a CFF table means CFF-flavoured
+        // OpenType, which this rasterizer rejects by design.
+        let cff = ttf_find_table(fonts, font, flen, nt, 67u8, 70u8, 70u8, 32u8);
+        if cff >= 0 {
+            return TTF_ERR_CFF;
+        }
+        return TTF_ERR_TABLE;
+    }
+    let glyf_len = ttf_table_len(fonts);
+    let loca_len = {
+        let _l = ttf_find_table(fonts, font, flen, nt, 108u8, 111u8, 99u8, 97u8);
+        ttf_table_len(fonts)
+    };
+    // head: unitsPerEm, indexToLocFormat, glyphDataFormat.
+    if head_len < 54 {
+        return TTF_ERR_TRUNC;
+    }
+    let upem = ttf_u16(font, flen, (head as usize) + 18);
+    let loca_fmt = ttf_i16(font, flen, (head as usize) + 50);
+    let gdf = ttf_i16(font, flen, (head as usize) + 52);
+    if upem < 64 || upem > 16384 || gdf != 0
+        || (loca_fmt != 0 && loca_fmt != 1)
+    {
+        return TTF_ERR_HEAD;
+    }
+    // maxp: numGlyphs.
+    let num_glyphs = ttf_u16(font, flen, (maxp as usize) + 4);
+    if num_glyphs <= 0 {
+        return TTF_ERR_HEAD;
+    }
+    // hhea: ascent/descent/numberOfHMetrics.
+    let ascent = ttf_i16(font, flen, (hhea as usize) + 4);
+    let descent = ttf_i16(font, flen, (hhea as usize) + 6);
+    let num_hmtx = ttf_u16(font, flen, (hhea as usize) + 34);
+    if ascent == -100000 || descent == -100000
+        || num_hmtx <= 0 || num_hmtx > num_glyphs
+    {
+        return TTF_ERR_HEAD;
+    }
+    if hmtx_len < (num_hmtx as usize) * 4 {
+        return TTF_ERR_TRUNC;
+    }
+    let loca_entry = if loca_fmt == 0 { 2usize } else { 4usize };
+    if loca_len < ((num_glyphs as usize) + 1) * loca_entry {
+        return TTF_ERR_TRUNC;
+    }
+    // cmap: pick a format 12 subtable if present, else
+    // format 4; prefer Unicode platforms (0 or 3,1).
+    if cmap_len < 4 {
+        return TTF_ERR_TRUNC;
+    }
+    let cmap_off = cmap as usize;
+    if ttf_u16(font, flen, cmap_off) != 0 {
+        return TTF_ERR_CMAP;
+    }
+    let nsub = ttf_u16(font, flen, cmap_off + 2);
+    if nsub <= 0 || nsub > 32 || 4usize + (nsub as usize) * 8 > cmap_len {
+        return TTF_ERR_CMAP;
+    }
+    let mut best_off: usize = 0;
+    let mut best_fmt: i32 = 0;
+    let mut best_score: i32 = -1;
+    let mut si: usize = 0;
+    while si < nsub as usize {
+        let rec = cmap_off + 4 + si * 8;
+        let platform = ttf_u16(font, flen, rec);
+        let encoding = ttf_u16(font, flen, rec + 2);
+        let sub = ttf_u32(font, flen, rec + 4);
+        si += 1;
+        if sub < 0 || (sub as usize) + 2 > cmap_len {
+            continue;
+        }
+        let fmt = ttf_u16(font, flen, cmap_off + (sub as usize));
+        if fmt != 4 && fmt != 12 {
+            continue;
+        }
+        let mut score = if fmt == 12 { 10 } else { 0 };
+        if platform == 0 {
+            score += 2;
+        } else if platform == 3 && encoding == 1 {
+            score += 1;
+        } else {
+            continue; // not a Unicode cmap
+        }
+        if score > best_score {
+            best_score = score;
+            best_off = cmap_off + (sub as usize);
+            best_fmt = fmt;
+        }
+    }
+    if best_score < 0 {
+        return TTF_ERR_CMAP;
+    }
+    // Validate the chosen subtable's internal lengths.
+    if best_fmt == 4 {
+        let sub_len = ttf_u16(font, flen, best_off + 2);
+        let seg_x2 = ttf_u16(font, flen, best_off + 6);
+        if sub_len < 16 || seg_x2 <= 0 || seg_x2 % 2 != 0
+            || best_off + (sub_len as usize) > cmap_off + cmap_len
+            || 16usize + (seg_x2 as usize) * 4 > sub_len as usize
+        {
+            return TTF_ERR_CMAP;
+        }
+    } else {
+        let sub_len = ttf_u32(font, flen, best_off + 4);
+        let ngroups = ttf_u32(font, flen, best_off + 12);
+        if sub_len < 16 || ngroups < 0 || ngroups > 100000
+            || best_off + (sub_len as usize) > cmap_off + cmap_len
+            || 16usize + (ngroups as usize) * 12 > sub_len as usize
+        {
+            return TTF_ERR_CMAP;
+        }
+    }
+    ttf_fset(fonts, face, 1, font);
+    ttf_fset(fonts, face, 2, flen);
+    ttf_fset(fonts, face, 3, upem as usize);
+    ttf_fset(fonts, face, 4, num_glyphs as usize);
+    ttf_fset(fonts, face, 5, loca_fmt as usize);
+    ttf_fset(fonts, face, 6, num_hmtx as usize);
+    ttf_fset(fonts, face, 7, cmap_off);
+    ttf_fset(fonts, face, 8, cmap_len);
+    ttf_fset(fonts, face, 9, glyf as usize);
+    ttf_fset(fonts, face, 10, glyf_len);
+    ttf_fset(fonts, face, 11, loca as usize);
+    ttf_fset(fonts, face, 12, hmtx as usize);
+    ttf_fset(fonts, face, 13, best_off);
+    ttf_fset(fonts, face, 14, best_fmt as usize);
+    write_u64(fonts + face * 256 + 15usize * 8, (ascent as i64) as u64);
+    write_u64(fonts + face * 256 + 16usize * 8, (descent as i64) as u64);
+    ttf_fset(fonts, face, 0, 1);
+    TTF_OK
+}
+
+// Codepoint -> glyph id, 0 (.notdef) when unmapped or the
+// face is not initialised.  Bounds-checked throughout.
+fn ttf_glyph_id(fonts: usize, face: usize, cp: i32) -> i32 {
+    if !ttf_face_ok(fonts, face) || cp <= 0 {
+        return 0;
+    }
+    let font = ttf_fget(fonts, face, 1);
+    let len = ttf_fget(fonts, face, 2);
+    let sub = ttf_fget(fonts, face, 13);
+    let fmt = ttf_fget(fonts, face, 14);
+    let num_glyphs = ttf_fget(fonts, face, 4) as i32;
+    if fmt == 12 {
+        let ngroups = ttf_u32(font, len, sub + 12);
+        if ngroups <= 0 {
+            return 0;
+        }
+        let mut lo: i64 = 0;
+        let mut hi: i64 = ngroups - 1;
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let rec = sub + 16 + (mid as usize) * 12;
+            let start = ttf_u32(font, len, rec);
+            let end = ttf_u32(font, len, rec + 4);
+            if start < 0 || end < start {
+                return 0;
+            }
+            if (cp as i64) < start {
+                hi = mid - 1;
+            } else if (cp as i64) > end {
+                lo = mid + 1;
+            } else {
+                let gid = ttf_u32(font, len, rec + 8)
+                    + ((cp as i64) - start);
+                if gid <= 0 || gid >= num_glyphs as i64 {
+                    return 0;
+                }
+                return gid as i32;
+            }
+        }
+        return 0;
+    }
+    // Format 4 (BMP only).
+    if cp > 65535 {
+        return 0;
+    }
+    let sub_len = ttf_u16(font, len, sub + 2);
+    let seg_count = ttf_u16(font, len, sub + 6) / 2;
+    if sub_len < 16 || seg_count <= 0 {
+        return 0;
+    }
+    let end_codes = sub + 14;
+    let start_codes = end_codes + (seg_count as usize) * 2 + 2;
+    let id_deltas = start_codes + (seg_count as usize) * 2;
+    let id_range_offs = id_deltas + (seg_count as usize) * 2;
+    let mut lo: i32 = 0;
+    let mut hi: i32 = seg_count - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let end_code = ttf_u16(font, len, end_codes + (mid as usize) * 2);
+        if end_code < 0 {
+            return 0;
+        }
+        if cp > end_code {
+            lo = mid + 1;
+            continue;
+        }
+        let start_code =
+            ttf_u16(font, len, start_codes + (mid as usize) * 2);
+        if start_code < 0 || cp < start_code {
+            hi = mid - 1;
+            continue;
+        }
+        let delta = ttf_i16(font, len, id_deltas + (mid as usize) * 2);
+        let range_off =
+            ttf_u16(font, len, id_range_offs + (mid as usize) * 2);
+        if delta == -100000 || range_off < 0 {
+            return 0;
+        }
+        if range_off == 0 {
+            let gid = (cp + delta) & 65535;
+            if gid >= num_glyphs {
+                return 0;
+            }
+            return gid;
+        }
+        // glyphIdArray entry, addressed relative to the
+        // idRangeOffset word itself; must stay in the subtable.
+        let addr = id_range_offs + (mid as usize) * 2
+            + (range_off as usize)
+            + ((cp - start_code) as usize) * 2;
+        if addr + 2 > sub + (sub_len as usize) {
+            return 0;
+        }
+        let g = ttf_u16(font, len, addr);
+        if g <= 0 {
+            return 0;
+        }
+        let gid = (g + delta) & 65535;
+        if gid >= num_glyphs {
+            return 0;
+        }
+        return gid;
+    }
+    0
+}
+
+// Advance width in font units for a glyph id.
+fn ttf_advance_units(fonts: usize, face: usize, gid: i32) -> i32 {
+    if !ttf_face_ok(fonts, face) || gid < 0 {
+        return 0;
+    }
+    let font = ttf_fget(fonts, face, 1);
+    let len = ttf_fget(fonts, face, 2);
+    let num_hmtx = ttf_fget(fonts, face, 6) as i32;
+    let mut idx = gid;
+    if idx >= num_hmtx {
+        idx = num_hmtx - 1;
+    }
+    let adv = ttf_u16(
+        font,
+        len,
+        ttf_fget(fonts, face, 12) + (idx as usize) * 4,
+    );
+    if adv < 0 { 0 } else { adv }
+}
+
+// Advance width in whole pixels at px (rounded to nearest,
+// matching the atlas generator's round(getlength())).
+fn ttf_advance_px(fonts: usize, face: usize, px: i32, cp: i32) -> i32 {
+    if !ttf_face_ok(fonts, face) {
+        return 0;
+    }
+    let gid = ttf_glyph_id(fonts, face, cp);
+    let adv = ttf_advance_units(fonts, face, gid) as i64;
+    let upem = ttf_fget(fonts, face, 3) as i64;
+    ttf_div_round(adv * (px as i64), upem) as i32
+}
+
+// ---- outline extraction (raw points, font units) ----
+
+// Raw point i: x i32, y i32, on-curve u8 at +8 (stride 12).
+fn ttf_raw_set(fonts: usize, i: usize, x: i32, y: i32, on: bool) {
+    let p = fonts + TTF_OFF_RAW + i * 12;
+    ttf_put_i32(p, 0, x);
+    ttf_put_i32(p, 4, y);
+    poke(p, 8, if on { 1u8 } else { 0u8 });
+}
+
+fn ttf_raw_x(fonts: usize, i: usize) -> i32 {
+    ttf_get_i32(fonts + TTF_OFF_RAW + i * 12, 0)
+}
+
+fn ttf_raw_y(fonts: usize, i: usize) -> i32 {
+    ttf_get_i32(fonts + TTF_OFF_RAW + i * 12, 4)
+}
+
+fn ttf_raw_on(fonts: usize, i: usize) -> bool {
+    peek(fonts + TTF_OFF_RAW + i * 12, 8) != 0u8
+}
+
+// Apply a component transform: (a b / c d) in F2DOT14
+// (16384 = 1.0) plus translation (dx, dy) in font units.
+fn ttf_xform_x(a: i32, b: i32, dx: i32, x: i32, y: i32) -> i32 {
+    let v = ttf_div_round(
+        (a as i64) * (x as i64) + (b as i64) * (y as i64),
+        16384,
+    ) as i32;
+    v + dx
+}
+
+fn ttf_xform_y(c: i32, d: i32, dy: i32, x: i32, y: i32) -> i32 {
+    let v = ttf_div_round(
+        (c as i64) * (x as i64) + (d as i64) * (y as i64),
+        16384,
+    ) as i32;
+    v + dy
+}
+
+// Append a simple glyph's contours to the raw point list.
+// goff/glen: glyph location inside the font; contours > 0.
+fn ttf_outline_simple(
+    fonts: usize,
+    face: usize,
+    goff: usize,
+    glen: usize,
+    contours: i32,
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+    dx: i32,
+    dy: i32,
+) -> i32 {
+    let font = ttf_fget(fonts, face, 1);
+    let len = ttf_fget(fonts, face, 2);
+    let gend = goff + glen;
+    if contours <= 0 || contours > 64 {
+        return TTF_ERR_GLYPH;
+    }
+    if 10usize + (contours as usize) * 2 + 2 > glen {
+        return TTF_ERR_GLYPH;
+    }
+    // Contour end-point indices must be non-decreasing.
+    let mut total: i32 = 0;
+    let mut ci: i32 = 0;
+    let mut prev_end: i32 = -1;
+    while ci < contours {
+        let e = ttf_u16(font, len, goff + 10 + (ci as usize) * 2);
+        if e < 0 || e <= prev_end {
+            return TTF_ERR_GLYPH;
+        }
+        prev_end = e;
+        total = e + 1;
+        ci += 1;
+    }
+    let raw_count = ttf_gget(fonts, 4);
+    let raw_contours = ttf_gget(fonts, 5);
+    if raw_count + (total as usize) > TTF_RAW_MAX
+        || raw_contours + (contours as usize) > TTF_CONTOUR_MAX
+    {
+        return TTF_ERR_GLYPH;
+    }
+    let instr_len = ttf_u16(
+        font,
+        len,
+        goff + 10 + (contours as usize) * 2,
+    );
+    if instr_len < 0 {
+        return TTF_ERR_GLYPH;
+    }
+    let mut pos = goff + 12 + (contours as usize) * 2
+        + (instr_len as usize);
+    if pos > gend {
+        return TTF_ERR_GLYPH;
+    }
+    // Flags (with repeat) into the coverage area as temp bytes.
+    let flags = fonts + TTF_OFF_COVER;
+    let mut fi: i32 = 0;
+    while fi < total {
+        if pos >= gend {
+            return TTF_ERR_GLYPH;
+        }
+        let flag = peek(font, pos) as i32;
+        pos += 1;
+        poke(flags, fi as usize, flag as u8);
+        fi += 1;
+        if flag & 8 != 0 {
+            if pos >= gend {
+                return TTF_ERR_GLYPH;
+            }
+            let rep = peek(font, pos) as i32;
+            pos += 1;
+            let mut r: i32 = 0;
+            while r < rep {
+                if fi >= total {
+                    return TTF_ERR_GLYPH;
+                }
+                poke(flags, fi as usize, flag as u8);
+                fi += 1;
+                r += 1;
+            }
+        }
+    }
+    // X coordinates (delta encoded).
+    let mut x: i32 = 0;
+    let mut pi: i32 = 0;
+    while pi < total {
+        let flag = peek(flags, pi as usize) as i32;
+        if flag & 2 != 0 {
+            if pos >= gend {
+                return TTF_ERR_GLYPH;
+            }
+            let v = peek(font, pos) as i32;
+            pos += 1;
+            if flag & 16 != 0 {
+                x += v;
+            } else {
+                x -= v;
+            }
+        } else if flag & 16 == 0 {
+            let v = ttf_i16(font, len, pos);
+            if v == -100000 || pos + 2 > gend {
+                return TTF_ERR_GLYPH;
+            }
+            pos += 2;
+            x += v;
+        }
+        // Stash x in the raw point; y filled in below.  The
+        // transform needs both, so stash untransformed first.
+        ttf_raw_set(
+            fonts,
+            raw_count + (pi as usize),
+            x,
+            0,
+            flag & 1 != 0,
+        );
+        pi += 1;
+    }
+    // Y coordinates, then apply the transform in place.
+    let mut y: i32 = 0;
+    pi = 0;
+    while pi < total {
+        let flag = peek(flags, pi as usize) as i32;
+        if flag & 4 != 0 {
+            if pos >= gend {
+                return TTF_ERR_GLYPH;
+            }
+            let v = peek(font, pos) as i32;
+            pos += 1;
+            if flag & 32 != 0 {
+                y += v;
+            } else {
+                y -= v;
+            }
+        } else if flag & 32 == 0 {
+            let v = ttf_i16(font, len, pos);
+            if v == -100000 || pos + 2 > gend {
+                return TTF_ERR_GLYPH;
+            }
+            pos += 2;
+            y += v;
+        }
+        let idx = raw_count + (pi as usize);
+        let px0 = ttf_raw_x(fonts, idx);
+        let on = ttf_raw_on(fonts, idx);
+        ttf_raw_set(
+            fonts,
+            idx,
+            ttf_xform_x(a, b, dx, px0, y),
+            ttf_xform_y(c, d, dy, px0, y),
+            on,
+        );
+        pi += 1;
+    }
+    // Contour ends (cumulative raw indices, exclusive).
+    ci = 0;
+    while ci < contours {
+        let e = ttf_u16(font, len, goff + 10 + (ci as usize) * 2);
+        write_u64(
+            fonts + TTF_OFF_RAW_ENDS + (raw_contours + (ci as usize)) * 8,
+            (raw_count + (e as usize) + 1) as u64,
+        );
+        ci += 1;
+    }
+    ttf_gset(fonts, 4, raw_count + (total as usize));
+    ttf_gset(fonts, 5, raw_contours + (contours as usize));
+    TTF_OK
+}
+
+// Append glyph gid's outline (simple or composite) to the
+// raw point list under the given transform.
+fn ttf_outline_glyph(
+    fonts: usize,
+    face: usize,
+    gid: i32,
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+    dx: i32,
+    dy: i32,
+    depth: i32,
+) -> i32 {
+    if depth > 4 {
+        return TTF_ERR_GLYPH;
+    }
+    let font = ttf_fget(fonts, face, 1);
+    let len = ttf_fget(fonts, face, 2);
+    let num_glyphs = ttf_fget(fonts, face, 4) as i32;
+    if gid < 0 || gid >= num_glyphs {
+        return TTF_ERR_GLYPH;
+    }
+    // loca: glyph byte range inside glyf.
+    let loca = ttf_fget(fonts, face, 11);
+    let glyf = ttf_fget(fonts, face, 9);
+    let glyf_len = ttf_fget(fonts, face, 10);
+    let mut start: usize = 0;
+    let mut end: usize = 0;
+    if ttf_fget(fonts, face, 5) == 0 {
+        let s = ttf_u16(font, len, loca + (gid as usize) * 2);
+        let e = ttf_u16(font, len, loca + (gid as usize) * 2 + 2);
+        if s < 0 || e < 0 {
+            return TTF_ERR_TRUNC;
+        }
+        start = (s as usize) * 2;
+        end = (e as usize) * 2;
+    } else {
+        let s = ttf_u32(font, len, loca + (gid as usize) * 4);
+        let e = ttf_u32(font, len, loca + (gid as usize) * 4 + 4);
+        if s < 0 || e < 0 {
+            return TTF_ERR_TRUNC;
+        }
+        start = s as usize;
+        end = e as usize;
+    }
+    if end < start || end > glyf_len {
+        return TTF_ERR_TRUNC;
+    }
+    if end == start {
+        return TTF_OK; // empty glyph (space etc.)
+    }
+    let goff = glyf + start;
+    let glen = end - start;
+    if glen < 10 {
+        return TTF_ERR_GLYPH;
+    }
+    let contours = ttf_i16(font, len, goff);
+    if contours > 0 {
+        return ttf_outline_simple(
+            fonts, face, goff, glen, contours, a, b, c, d, dx, dy,
+        );
+    }
+    if contours == 0 {
+        return TTF_OK;
+    }
+    if contours != -1 {
+        return TTF_ERR_GLYPH;
+    }
+    // Composite glyph: component records until MORE_COMPONENTS
+    // clears.  Component matrix m composes inside the parent
+    // transform: point' = P * (m * p + off) + D.
+    let gend = goff + glen;
+    let mut pos = goff + 10;
+    let mut components: i32 = 0;
+    loop {
+        components += 1;
+        if components > 16 || pos + 4 > gend {
+            return TTF_ERR_GLYPH;
+        }
+        let flags = ttf_u16(font, len, pos);
+        let cgid = ttf_u16(font, len, pos + 2);
+        pos += 4;
+        if flags < 0 || cgid < 0 || cgid >= num_glyphs {
+            return TTF_ERR_GLYPH;
+        }
+        let mut arg1: i32 = 0;
+        let mut arg2: i32 = 0;
+        if flags & 1 != 0 {
+            arg1 = ttf_i16(font, len, pos);
+            arg2 = ttf_i16(font, len, pos + 2);
+            pos += 4;
+            if arg1 == -100000 || arg2 == -100000 || pos > gend {
+                return TTF_ERR_GLYPH;
+            }
+        } else {
+            if pos + 2 > gend {
+                return TTF_ERR_GLYPH;
+            }
+            arg1 = peek(font, pos) as i32;
+            if arg1 >= 128 {
+                arg1 -= 256;
+            }
+            arg2 = peek(font, pos + 1) as i32;
+            if arg2 >= 128 {
+                arg2 -= 256;
+            }
+            pos += 2;
+        }
+        // Component scale matrix (F2DOT14).
+        let mut ma: i32 = 16384;
+        let mut mb: i32 = 0;
+        let mut mc: i32 = 0;
+        let mut md: i32 = 16384;
+        if flags & 8 != 0 {
+            let s = ttf_i16(font, len, pos);
+            pos += 2;
+            if s == -100000 || pos > gend {
+                return TTF_ERR_GLYPH;
+            }
+            ma = s;
+            md = s;
+        } else if flags & 64 != 0 {
+            ma = ttf_i16(font, len, pos);
+            md = ttf_i16(font, len, pos + 2);
+            pos += 4;
+            if ma == -100000 || md == -100000 || pos > gend {
+                return TTF_ERR_GLYPH;
+            }
+        } else if flags & 128 != 0 {
+            ma = ttf_i16(font, len, pos);
+            mb = ttf_i16(font, len, pos + 2);
+            mc = ttf_i16(font, len, pos + 4);
+            md = ttf_i16(font, len, pos + 6);
+            pos += 8;
+            if ma == -100000 || mb == -100000 || mc == -100000
+                || md == -100000 || pos > gend
+            {
+                return TTF_ERR_GLYPH;
+            }
+        }
+        // Composed matrix P * m (F2DOT14 multiply).
+        let na = ttf_div_round(
+            (a as i64) * (ma as i64) + (b as i64) * (mc as i64),
+            16384,
+        ) as i32;
+        let nb = ttf_div_round(
+            (a as i64) * (mb as i64) + (b as i64) * (md as i64),
+            16384,
+        ) as i32;
+        let nc = ttf_div_round(
+            (c as i64) * (ma as i64) + (d as i64) * (mc as i64),
+            16384,
+        ) as i32;
+        let nd = ttf_div_round(
+            (c as i64) * (mb as i64) + (d as i64) * (md as i64),
+            16384,
+        ) as i32;
+        if flags & 2 != 0 {
+            // XY offset; SCALED_COMPONENT_OFFSET (0x800)
+            // scales the offset by the component matrix first.
+            let mut ox = arg1;
+            let mut oy = arg2;
+            if flags & 2048 != 0 {
+                ox = ttf_xform_x(ma, mb, 0, arg1, arg2);
+                oy = ttf_xform_y(mc, md, 0, arg1, arg2);
+            }
+            let ndx = ttf_xform_x(a, b, dx, ox, oy);
+            let ndy = ttf_xform_y(c, d, dy, ox, oy);
+            let r = ttf_outline_glyph(
+                fonts, face, cgid, na, nb, nc, nd, ndx, ndy,
+                depth + 1,
+            );
+            if r != TTF_OK {
+                return r;
+            }
+        } else {
+            // Point matching: arg1 = point index in the
+            // composite so far, arg2 = point index in this
+            // component; translate the component so they meet.
+            // (Phantom points are not materialised, so indices
+            // must name real outline points.)
+            let raw_before = ttf_gget(fonts, 4);
+            if arg1 < 0 || (arg1 as usize) >= raw_before || arg2 < 0 {
+                return TTF_ERR_GLYPH;
+            }
+            let r = ttf_outline_glyph(
+                fonts, face, cgid, na, nb, nc, nd, dx, dy,
+                depth + 1,
+            );
+            if r != TTF_OK {
+                return r;
+            }
+            let raw_after = ttf_gget(fonts, 4);
+            if raw_before + (arg2 as usize) >= raw_after {
+                return TTF_ERR_GLYPH;
+            }
+            let shift_x = ttf_raw_x(fonts, arg1 as usize)
+                - ttf_raw_x(fonts, raw_before + (arg2 as usize));
+            let shift_y = ttf_raw_y(fonts, arg1 as usize)
+                - ttf_raw_y(fonts, raw_before + (arg2 as usize));
+            let mut i = raw_before;
+            while i < raw_after {
+                let on = ttf_raw_on(fonts, i);
+                ttf_raw_set(
+                    fonts,
+                    i,
+                    ttf_raw_x(fonts, i) + shift_x,
+                    ttf_raw_y(fonts, i) + shift_y,
+                    on,
+                );
+                i += 1;
+            }
+        }
+        if flags & 32 == 0 {
+            // WE_HAVE_INSTRUCTIONS (0x100) on the last
+            // component: validate the block fits, skip it.
+            if flags & 256 != 0 {
+                let ilen = ttf_u16(font, len, pos);
+                if ilen < 0 || pos + 2 + (ilen as usize) > gend {
+                    return TTF_ERR_GLYPH;
+                }
+            }
+            break;
+        }
+    }
+    TTF_OK
+}
+
+// ---- flattening (font units -> 1/256 px, y down) ----
+
+fn ttf_scale(fonts: usize, face: usize, px: i32, v: i32) -> i32 {
+    let upem = ttf_fget(fonts, face, 3) as i64;
+    ttf_div_round((v as i64) * (px as i64) * 256, upem) as i32
+}
+
+fn ttf_flat_push(fonts: usize, x: i32, y: i32) -> bool {
+    let n = ttf_gget(fonts, 6);
+    if n >= TTF_FLAT_MAX {
+        return false;
+    }
+    let p = fonts + TTF_OFF_FLAT + n * 8;
+    ttf_put_i32(p, 0, x);
+    ttf_put_i32(p, 4, y);
+    ttf_gset(fonts, 6, n + 1);
+    true
+}
+
+fn ttf_flat_x(fonts: usize, i: usize) -> i32 {
+    ttf_get_i32(fonts + TTF_OFF_FLAT + i * 8, 0)
+}
+
+fn ttf_flat_y(fonts: usize, i: usize) -> i32 {
+    ttf_get_i32(fonts + TTF_OFF_FLAT + i * 8, 4)
+}
+
+// Flatten one quadratic Bezier (fixed-point px) by recursive
+// subdivision; appends segment end points, not the start.
+fn ttf_flatten_quad(
+    fonts: usize,
+    x0: i32,
+    y0: i32,
+    cx: i32,
+    cy: i32,
+    x1: i32,
+    y1: i32,
+    depth: i32,
+) -> bool {
+    // Deviation of the curve from the chord peaks at
+    // |2c - p0 - p1| / 4; subdivide while that exceeds
+    // ~1/8 px (32/256).
+    let dev_x = 2 * cx - x0 - x1;
+    let dev_y = 2 * cy - y0 - y1;
+    let adev = (if dev_x < 0 { -dev_x } else { dev_x })
+        + (if dev_y < 0 { -dev_y } else { dev_y });
+    if depth >= 8 || adev <= 128 {
+        return ttf_flat_push(fonts, x1, y1);
+    }
+    let q0x = (x0 + cx) / 2;
+    let q0y = (y0 + cy) / 2;
+    let q1x = (cx + x1) / 2;
+    let q1y = (cy + y1) / 2;
+    let mx = (q0x + q1x) / 2;
+    let my = (q0y + q1y) / 2;
+    if !ttf_flatten_quad(fonts, x0, y0, q0x, q0y, mx, my, depth + 1) {
+        return false;
+    }
+    ttf_flatten_quad(fonts, mx, my, q1x, q1y, x1, y1, depth + 1)
+}
+
+// Convert raw contours to flattened fixed-point polygons.
+// Implied on-curve points are inserted between consecutive
+// off-curve points, per the TrueType outline model.
+fn ttf_flatten(fonts: usize, face: usize, px: i32) -> i32 {
+    ttf_gset(fonts, 6, 0);
+    ttf_gset(fonts, 7, 0);
+    let raw_contours = ttf_gget(fonts, 5);
+    let mut start: usize = 0;
+    let mut ci: usize = 0;
+    while ci < raw_contours {
+        let end = read_u64(fonts + TTF_OFF_RAW_ENDS + ci * 8) as usize;
+        ci += 1;
+        let n = end - start;
+        if n < 2 {
+            start = end;
+            continue; // degenerate contour: no area
+        }
+        // Scaled point accessor values are recomputed inline
+        // below via ttf_scale on raw coordinates.
+        let p0_on = ttf_raw_on(fonts, start);
+        let plast_on = ttf_raw_on(fonts, end - 1);
+        // Start point S and the sequence that follows it.
+        let mut sx: i32 = 0;
+        let mut sy: i32 = 0;
+        let mut seq_start: usize = 0; // raw index offset in contour
+        let mut seq_count: usize = 0; // points incl. final S
+        if p0_on {
+            sx = ttf_scale(fonts, face, px, ttf_raw_x(fonts, start));
+            sy = -ttf_scale(fonts, face, px, ttf_raw_y(fonts, start));
+            seq_start = 1;
+            seq_count = n;
+        } else if plast_on {
+            sx = ttf_scale(fonts, face, px, ttf_raw_x(fonts, end - 1));
+            sy = -ttf_scale(fonts, face, px, ttf_raw_y(fonts, end - 1));
+            seq_start = 0;
+            seq_count = n;
+        } else {
+            // No on-curve point: S is the implied midpoint of
+            // the last and first points.
+            let ax = ttf_scale(fonts, face, px, ttf_raw_x(fonts, end - 1));
+            let ay = -ttf_scale(fonts, face, px, ttf_raw_y(fonts, end - 1));
+            let bx = ttf_scale(fonts, face, px, ttf_raw_x(fonts, start));
+            let by = -ttf_scale(fonts, face, px, ttf_raw_y(fonts, start));
+            sx = (ax + bx) / 2;
+            sy = (ay + by) / 2;
+            seq_start = 0;
+            seq_count = n + 1;
+        }
+        if !ttf_flat_push(fonts, sx, sy) {
+            return TTF_ERR_GLYPH;
+        }
+        let mut cur_x = sx;
+        let mut cur_y = sy;
+        let mut have_ctrl = false;
+        let mut ctrl_x: i32 = 0;
+        let mut ctrl_y: i32 = 0;
+        let mut k: usize = 0;
+        while k < seq_count {
+            // Next sequence point; the last one is S itself.
+            let mut qx = sx;
+            let mut qy = sy;
+            let mut q_on = true;
+            if k + 1 < seq_count {
+                let idx = start + ((seq_start + k) % n);
+                qx = ttf_scale(fonts, face, px, ttf_raw_x(fonts, idx));
+                qy = -ttf_scale(fonts, face, px, ttf_raw_y(fonts, idx));
+                q_on = ttf_raw_on(fonts, idx);
+            }
+            if q_on {
+                if have_ctrl {
+                    if !ttf_flatten_quad(
+                        fonts, cur_x, cur_y, ctrl_x, ctrl_y, qx, qy, 0,
+                    ) {
+                        return TTF_ERR_GLYPH;
+                    }
+                    have_ctrl = false;
+                } else if k + 1 < seq_count {
+                    // Straight segment; the closing segment
+                    // back to S is the contour wrap, not a
+                    // duplicated point.
+                    if !ttf_flat_push(fonts, qx, qy) {
+                        return TTF_ERR_GLYPH;
+                    }
+                }
+                cur_x = qx;
+                cur_y = qy;
+            } else if have_ctrl {
+                // Two off-curve points in a row: implied
+                // on-curve midpoint between them.
+                let mx = (ctrl_x + qx) / 2;
+                let my = (ctrl_y + qy) / 2;
+                if !ttf_flatten_quad(
+                    fonts, cur_x, cur_y, ctrl_x, ctrl_y, mx, my, 0,
+                ) {
+                    return TTF_ERR_GLYPH;
+                }
+                cur_x = mx;
+                cur_y = my;
+                ctrl_x = qx;
+                ctrl_y = qy;
+            } else {
+                have_ctrl = true;
+                ctrl_x = qx;
+                ctrl_y = qy;
+            }
+            k += 1;
+        }
+        let fc = ttf_gget(fonts, 7);
+        if fc >= TTF_CONTOUR_MAX {
+            return TTF_ERR_GLYPH;
+        }
+        write_u64(
+            fonts + TTF_OFF_FLAT_ENDS + fc * 8,
+            ttf_gget(fonts, 6) as u64,
+        );
+        ttf_gset(fonts, 7, fc + 1);
+        start = end;
+    }
+    TTF_OK
+}
+
+// ---- rasterization (scanline, non-zero winding) ----
+
+// Cache slot header: +0 key u64 (face<<56 | px<<48 | cp,
+// 0 = empty), +8 last-use age, +16 metrics bytes
+// [advance, bearing_x+64, bearing_y+64, width, height],
+// +32 alpha (width*height bytes, row-major).
+fn ttf_slot_base(fonts: usize, slot: usize) -> usize {
+    fonts + TTF_OFF_CACHE + slot * TTF_CACHE_STRIDE
+}
+
+fn ttf_slot_alpha(fonts: usize, slot: usize) -> usize {
+    ttf_slot_base(fonts, slot) + 32
+}
+
+// Metric field: 0 advance, 1 bearing_x, 2 bearing_y
+// (ink top relative to baseline, negative above), 3 width,
+// 4 height.  All in whole pixels.
+fn ttf_slot_metric(fonts: usize, slot: usize, field: usize) -> i32 {
+    let v = peek(ttf_slot_base(fonts, slot), 16usize + field) as i32;
+    if field == 1 || field == 2 { v - 64 } else { v }
+}
+
+fn ttf_slot_set_metrics(
+    fonts: usize,
+    slot: usize,
+    adv: i32,
+    bx: i32,
+    by: i32,
+    w: i32,
+    h: i32,
+) {
+    let base = ttf_slot_base(fonts, slot);
+    poke(base, 16, adv as u8);
+    poke(base, 17, (bx + 64) as u8);
+    poke(base, 18, (by + 64) as u8);
+    poke(base, 19, w as u8);
+    poke(base, 20, h as u8);
+}
+
+// Rasterize one glyph into a cache slot (key/age set by
+// caller).  8 sub-rows per pixel row; horizontal coverage is
+// analytic, vertical coverage is the sub-row fraction, and
+// spans are filled where the winding number is non-zero.
+fn ttf_rasterize(
+    fonts: usize,
+    face: usize,
+    px: i32,
+    gid: i32,
+    slot: usize,
+) -> i32 {
+    let adv = ttf_div_round(
+        (ttf_advance_units(fonts, face, gid) as i64) * (px as i64),
+        ttf_fget(fonts, face, 3) as i64,
+    ) as i32;
+    ttf_gset(fonts, 4, 0);
+    ttf_gset(fonts, 5, 0);
+    let r = ttf_outline_glyph(
+        fonts, face, gid, 16384, 0, 0, 16384, 0, 0, 0,
+    );
+    if r != TTF_OK {
+        return r;
+    }
+    let r2 = ttf_flatten(fonts, face, px);
+    if r2 != TTF_OK {
+        return r2;
+    }
+    let flat_count = ttf_gget(fonts, 6);
+    let alpha = ttf_slot_alpha(fonts, slot);
+    if flat_count == 0 {
+        ttf_slot_set_metrics(fonts, slot, adv, 0, 0, 0, 0);
+        return TTF_OK;
+    }
+    // Ink bounding box in whole pixels (pen origin at 0,0,
+    // baseline y=0, y down).
+    let mut min_x = ttf_flat_x(fonts, 0);
+    let mut max_x = min_x;
+    let mut min_y = ttf_flat_y(fonts, 0);
+    let mut max_y = min_y;
+    let mut i: usize = 1;
+    while i < flat_count {
+        let x = ttf_flat_x(fonts, i);
+        let y = ttf_flat_y(fonts, i);
+        if x < min_x {
+            min_x = x;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if y > max_y {
+            max_y = y;
+        }
+        i += 1;
+    }
+    let bx = ttf_floor_div(min_x, 256);
+    let by = ttf_floor_div(min_y, 256);
+    let w = ttf_floor_div(max_x + 255, 256) - bx;
+    let h = ttf_floor_div(max_y + 255, 256) - by;
+    if w <= 0 || h <= 0 {
+        ttf_slot_set_metrics(fonts, slot, adv, 0, 0, 0, 0);
+        return TTF_OK;
+    }
+    if w > TTF_GLYPH_MAX_W || h > TTF_GLYPH_MAX_H {
+        return TTF_ERR_SIZE;
+    }
+    // Zero coverage + alpha.
+    let cover = fonts + TTF_OFF_COVER;
+    i = 0;
+    while i < (w * h) as usize {
+        ttf_put_i32(cover, i * 4, 0);
+        poke(alpha, i, 0u8);
+        i += 1;
+    }
+    let flat_contours = ttf_gget(fonts, 7);
+    let cross = fonts + TTF_OFF_CROSS;
+    let mut row: i32 = 0;
+    while row < h {
+        let mut sub: i32 = 0;
+        while sub < 8 {
+            // Sample scanline through this sub-row's centre.
+            let ys = by * 256 + row * 256 + sub * 32 + 16;
+            // Collect edge crossings with winding direction.
+            let mut ncross: usize = 0;
+            let mut cstart: usize = 0;
+            let mut ci: usize = 0;
+            while ci < flat_contours {
+                let cend =
+                    read_u64(fonts + TTF_OFF_FLAT_ENDS + ci * 8) as usize;
+                ci += 1;
+                let mut pi = cstart;
+                while pi < cend {
+                    let pj = if pi + 1 < cend { pi + 1 } else { cstart };
+                    let x0 = ttf_flat_x(fonts, pi);
+                    let y0 = ttf_flat_y(fonts, pi);
+                    let x1 = ttf_flat_x(fonts, pj);
+                    let y1 = ttf_flat_y(fonts, pj);
+                    pi += 1;
+                    if (y0 <= ys && ys < y1) || (y1 <= ys && ys < y0) {
+                        if ncross >= TTF_CROSS_MAX {
+                            return TTF_ERR_GLYPH;
+                        }
+                        let xi = (x0 as i64)
+                            + ((ys - y0) as i64) * ((x1 - x0) as i64)
+                                / ((y1 - y0) as i64);
+                        ttf_put_i32(cross, ncross * 8, xi as i32);
+                        ttf_put_i32(
+                            cross,
+                            ncross * 8 + 4,
+                            if y1 > y0 { 1 } else { -1 },
+                        );
+                        ncross += 1;
+                    }
+                }
+                cstart = cend;
+            }
+            // Insertion sort crossings by x (few per row).
+            let mut si: usize = 1;
+            while si < ncross {
+                let kx = ttf_get_i32(cross, si * 8);
+                let kd = ttf_get_i32(cross, si * 8 + 4);
+                let mut sj = si;
+                while sj > 0 && ttf_get_i32(cross, (sj - 1) * 8) > kx {
+                    ttf_put_i32(
+                        cross,
+                        sj * 8,
+                        ttf_get_i32(cross, (sj - 1) * 8),
+                    );
+                    ttf_put_i32(
+                        cross,
+                        sj * 8 + 4,
+                        ttf_get_i32(cross, (sj - 1) * 8 + 4),
+                    );
+                    sj -= 1;
+                }
+                ttf_put_i32(cross, sj * 8, kx);
+                ttf_put_i32(cross, sj * 8 + 4, kd);
+                si += 1;
+            }
+            // Sweep: fill spans where winding != 0, adding
+            // analytic horizontal coverage (1/256 px units;
+            // a full pixel over 8 sub-rows accumulates 2048).
+            let mut winding: i32 = 0;
+            let mut xi2: usize = 0;
+            while xi2 < ncross {
+                winding += ttf_get_i32(cross, xi2 * 8 + 4);
+                if winding != 0 && xi2 + 1 < ncross {
+                    let mut rx0 = ttf_get_i32(cross, xi2 * 8) - bx * 256;
+                    let mut rx1 =
+                        ttf_get_i32(cross, (xi2 + 1) * 8) - bx * 256;
+                    if rx0 < 0 {
+                        rx0 = 0;
+                    }
+                    if rx1 > w * 256 {
+                        rx1 = w * 256;
+                    }
+                    if rx1 > rx0 {
+                        let first = rx0 / 256;
+                        let last = (rx1 - 1) / 256;
+                        let mut pxi = first;
+                        while pxi <= last {
+                            let mut lo = pxi * 256;
+                            if lo < rx0 {
+                                lo = rx0;
+                            }
+                            let mut hi = (pxi + 1) * 256;
+                            if hi > rx1 {
+                                hi = rx1;
+                            }
+                            if hi > lo {
+                                let idx = (row * w + pxi) as usize;
+                                let cur = ttf_get_i32(cover, idx * 4);
+                                ttf_put_i32(cover, idx * 4, cur + hi - lo);
+                            }
+                            pxi += 1;
+                        }
+                    }
+                }
+                xi2 += 1;
+            }
+            sub += 1;
+        }
+        row += 1;
+    }
+    // Coverage -> alpha.
+    i = 0;
+    while i < (w * h) as usize {
+        let cov = ttf_get_i32(cover, i * 4);
+        let mut a = (cov * 255 + 1024) / 2048;
+        if a > 255 {
+            a = 255;
+        }
+        if a < 0 {
+            a = 0;
+        }
+        poke(alpha, i, a as u8);
+        i += 1;
+    }
+    ttf_slot_set_metrics(fonts, slot, adv, bx, by, w, h);
+    TTF_OK
+}
+
+// Render (or fetch from the bounded LRU cache) the glyph for
+// a codepoint at px.  Returns the cache slot >= 0, or a
+// negative TTF_ERR_*.  Unmapped codepoints render .notdef.
+fn ttf_glyph(fonts: usize, face: usize, px: i32, cp: i32) -> i32 {
+    if !ttf_face_ok(fonts, face) {
+        return TTF_ERR_FACE;
+    }
+    if px < TTF_MIN_PX || px > TTF_MAX_PX {
+        return TTF_ERR_SIZE;
+    }
+    let cp_key = if cp < 0 { 0 } else { cp };
+    let key = ((face as u64) << 56)
+        | (((px as u64) & 255u64) << 48)
+        | ((cp_key as u64) & 4294967295u64);
+    let clock = ttf_gget(fonts, 0) + 1;
+    ttf_gset(fonts, 0, clock);
+    let mut slot: usize = 0;
+    let mut victim: usize = 0;
+    let mut victim_age: usize = 0;
+    let mut have_victim = false;
+    while slot < TTF_CACHE_ENTRIES {
+        let base = ttf_slot_base(fonts, slot);
+        let k = read_u64(base);
+        if k == key {
+            write_u64(base + 8, clock as u64);
+            ttf_gset(fonts, 1, ttf_gget(fonts, 1) + 1);
+            return slot as i32;
+        }
+        if k == 0 {
+            victim = slot;
+            have_victim = true;
+            break;
+        }
+        let age = read_u64(base + 8) as usize;
+        if !have_victim || age < victim_age {
+            victim = slot;
+            victim_age = age;
+            have_victim = true;
+        }
+        slot += 1;
+    }
+    // Miss: rasterize into the victim slot.
+    let gid = ttf_glyph_id(fonts, face, cp);
+    let base = ttf_slot_base(fonts, victim);
+    let was_occupied = read_u64(base) != 0u64;
+    let r = ttf_rasterize(fonts, face, px, gid, victim);
+    if r != TTF_OK {
+        write_u64(base, 0u64);
+        return r;
+    }
+    write_u64(base, key);
+    write_u64(base + 8, clock as u64);
+    ttf_gset(fonts, 2, ttf_gget(fonts, 2) + 1);
+    if was_occupied {
+        ttf_gset(fonts, 3, ttf_gget(fonts, 3) + 1);
+    }
+    victim as i32
+}
+
+// ---- UTF-8 API ----
+
+// Packed decode result: (codepoint + 1) * 8 + byte_len;
+// invalid bytes decode as codepoint -1, length 1.  Same
+// validation as inter.fer: overlong forms, surrogates and
+// values above U+10FFFF are invalid.
+fn ttf_utf8_cont(b: i32) -> bool {
+    b >= 128 && b < 192
+}
+
+fn ttf_utf8_decode(b0: i32, b1: i32, b2: i32, b3: i32, avail: i32) -> i32 {
+    if avail <= 0 || b0 == 0 {
+        return 1; // cp -1, len 1
+    }
+    if b0 < 128 {
+        return (b0 + 1) * 8 + 1;
+    }
+    if b0 >= 194 && b0 < 224 {
+        if avail >= 2 && ttf_utf8_cont(b1) {
+            return ((b0 & 31) * 64 + (b1 & 63) + 1) * 8 + 2;
+        }
+        return 1;
+    }
+    if b0 >= 224 && b0 < 240 {
+        let lo = if b0 == 224 { 160 } else { 128 };
+        let hi = if b0 == 237 { 159 } else { 191 };
+        if avail >= 3 && b1 >= lo && b1 <= hi && ttf_utf8_cont(b2) {
+            return ((b0 & 15) * 4096 + (b1 & 63) * 64 + (b2 & 63) + 1)
+                * 8
+                + 3;
+        }
+        return 1;
+    }
+    if b0 >= 240 && b0 < 245 {
+        let lo = if b0 == 240 { 144 } else { 128 };
+        let hi = if b0 == 244 { 143 } else { 191 };
+        if avail >= 4 && b1 >= lo && b1 <= hi && ttf_utf8_cont(b2) && ttf_utf8_cont(b3) {
+            return ((b0 & 7) * 262144 + (b1 & 63) * 4096
+                + (b2 & 63) * 64
+                + (b3 & 63)
+                + 1)
+                * 8
+                + 4;
+        }
+        return 1;
+    }
+    1
+}
+
+// Pixel width of a UTF-8 string at px, or -1 if the face is
+// not initialised.  Unmapped/invalid codepoints measure as
+// .notdef.
+fn ttf_text_width(fonts: usize, face: usize, px: i32, s: &str) -> i32 {
+    if !ttf_face_ok(fonts, face) {
+        return -1;
+    }
+    let mut w: i32 = 0;
+    let mut i: i32 = 0;
+    while i < s.len() {
+        let avail = s.len() - i;
+        let b0 = s[i] as i32;
+        let mut b1: i32 = 0;
+        let mut b2: i32 = 0;
+        let mut b3: i32 = 0;
+        if avail >= 2 {
+            b1 = s[i + 1] as i32;
+        }
+        if avail >= 3 {
+            b2 = s[i + 2] as i32;
+        }
+        if avail >= 4 {
+            b3 = s[i + 3] as i32;
+        }
+        let packed = ttf_utf8_decode(b0, b1, b2, b3, avail);
+        w += ttf_advance_px(fonts, face, px, packed / 8 - 1);
+        i += packed % 8;
+    }
+    w
+}
+
+// Pixel width of the first n bytes of a NUL-terminated arena
+// buffer (UTF-8), or -1 if the face is not initialised.
+fn ttf_buf_width(
+    fonts: usize,
+    face: usize,
+    px: i32,
+    buf: usize,
+    n: i32,
+) -> i32 {
+    if !ttf_face_ok(fonts, face) {
+        return -1;
+    }
+    let mut w: i32 = 0;
+    let mut i: i32 = 0;
+    while i < n {
+        let b0 = peek(buf, i as usize) as i32;
+        if b0 == 0 {
+            break;
+        }
+        let mut avail: i32 = 1;
+        let mut b1: i32 = 0;
+        let mut b2: i32 = 0;
+        let mut b3: i32 = 0;
+        if i + 1 < n {
+            b1 = peek(buf, (i + 1) as usize) as i32;
+            if b1 != 0 {
+                avail = 2;
+                if i + 2 < n {
+                    b2 = peek(buf, (i + 2) as usize) as i32;
+                    if b2 != 0 {
+                        avail = 3;
+                        if i + 3 < n {
+                            b3 = peek(buf, (i + 3) as usize) as i32;
+                            if b3 != 0 {
+                                avail = 4;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let packed = ttf_utf8_decode(b0, b1, b2, b3, avail);
+        w += ttf_advance_px(fonts, face, px, packed / 8 - 1);
+        i += packed % 8;
+    }
+    w
+}

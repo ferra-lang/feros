@@ -48,7 +48,18 @@ fn irq_handler(vec: usize, err: usize, saved_sp: usize, sched: usize) -> usize {
         // (user_fault); a kernel fault prints CR2 and exits the
         // test, passing only when CR2 is the armed address.
         let cs = read_u64_at(saved_sp + 144);
-        if cs & 3u64 == 3u64 {
+        if cs & 3u64 == 3u64 && heap_demand_fault(sched, err) {
+            // Stage 5: not-present fault inside the task's big
+            // heap. Defer to main (serve_heap_faults), which
+            // maps a chunk and makes the task Ready again; the
+            // faulting instruction then re-executes. The IRQ
+            // handler itself never allocates (PMM race with
+            // main, same reason exec is deferred).
+            let cur = st_get(sched, ST_CURRENT);
+            ta_set(sched, TA_HEAP_FAULT, cur, read_cr2());
+            st_set(sched, task_word(cur, TASK_STATE), TASK_BLOCKED);
+            result = schedule(sched, saved_sp);
+        } else if cs & 3u64 == 3u64 {
             result = user_fault(sched, vec, err, saved_sp);
         } else {
             let cr2 = read_cr2();

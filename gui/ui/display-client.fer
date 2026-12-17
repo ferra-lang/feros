@@ -366,3 +366,40 @@ fn disp_anim_set_enabled(on: usize) -> i64 {
     put_u16(t, 0, on);
     disp_send(21, 2)
 }
+
+// Drag-and-drop (docs/DESKTOP-UI.md section 10).  A client
+// that starts a drag (mouse button held, past its own drag
+// threshold) offers a typed payload to the server:
+// opcode 22 DragOffer (u16 type, u16 len, bytes; type 1 =
+// file path, 2 = text; len <= 400).  The server tracks the
+// offer while the button is held and sends the client under
+// the cursor opcode 24 DragEvent (u32 win, i16 x, i16 y,
+// u8 phase, u16 type, u16 len, bytes): phase 0 = over
+// (repeated as the cursor moves), 1 = drop (button released
+// over this client, payload included), 2 = leave.  The
+// source still receives ordinary mouse move/up events, so it
+// can draw a drag ghost; the drop is delivered to the target
+// before the source's mouse-up.  Opcode 23 DragCancel (from
+// the source, e.g. Esc) ends the drag with a leave event to
+// the current target.  The payload is data only: the target
+// acts on it with its own privileges.
+fn disp_drag_offer(typ: usize, buf: usize, len: usize) -> i64 {
+    if len > 400 {
+        return -1;
+    }
+    let tx = disp_tx();
+    put_u16(tx, 0, typ);
+    put_u16(tx, 2, len);
+    let mut i: usize = 0;
+    while i < len {
+        poke(tx, 4usize + i, peek(buf, i));
+        i += 1;
+    }
+    disp_send(22, 4usize + len)
+}
+
+fn disp_drag_cancel() -> i64 {
+    let tx = disp_tx();
+    put_u16(tx, 0, 0);
+    disp_send(23, 2)
+}

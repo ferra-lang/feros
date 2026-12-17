@@ -1793,6 +1793,7 @@ fn main() {
         st_set(sched, ST_RAM_TOTAL, pmm.total_pages);
         st_set(sched, ST_RAM_FREE, pmm.free_count);
         pty_poll(sched);
+        serve_heap_faults(sched, &mut pmm);
         serve_spawn(sched, &mut pmm, &pt);
         serve_exec(sched, vfs, &mut pmm, &pt);
         serve_wait(sched, &mut pmm, &pt);

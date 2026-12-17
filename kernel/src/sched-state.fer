@@ -35,6 +35,12 @@ const TA_PARENT: usize = 584; // parent task id (0 = init/main)
 const TA_START: usize = 600; // start tick
 const TA_FG: usize = 616; // PTY foreground child task id + 1 (shells)
 const TA_PTY: usize = 632; // PTY flags | cols<<8 | rows<<24 (bit0 = line discipline)
+// Stage 5 big heap (words 648+ were free; state is 2 pages).
+const TA_HEAP_SIZE: usize = 648; // per-task big-heap bytes at USER_BIGHEAP_BASE (0 = none)
+const TA_HEAP_FAULT: usize = 664; // pending demand-fault VA (0 = none; main serves it)
+const TA_HEAP_MAPPED: usize = 680; // demand-mapped heap pages so far (this task)
+const ST_HEAP_FAULTS: usize = 696; // demand chunks served since boot
+const ST_HEAP_PAGES: usize = 697; // demand pages mapped since boot
 const ST_LOG: usize = 16; // schedule log: task ids in decision order
 const ST_LOG_CAP: usize = 64;
 const ST_TASKS: usize = 80; // task slots start here

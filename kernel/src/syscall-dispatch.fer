@@ -452,6 +452,62 @@ fn serve_wait(sched: usize, pmm: &mut Pmm, pt: &PageTables) -> bool {
     false
 }
 
+// Stage 5: serve deferred big-heap demand faults (main's
+// context, where PMM allocation is safe). Each blocked task
+// with a pending fault VA gets its 4 MiB chunk mapped and
+// becomes Ready; on allocation failure the task is killed
+// with exit 137 (OOM) instead of faulting forever.
+fn serve_heap_faults(sched: usize, pmm: &mut Pmm) {
+    let mut i: usize = 1;
+    while i < MAX_TASKS {
+        let va = ta_get(sched, TA_HEAP_FAULT, i);
+        if va != 0
+            && st_get(sched, task_word(i, TASK_STATE)) == TASK_BLOCKED
+        {
+            ta_set(sched, TA_HEAP_FAULT, i, 0);
+            let heap_size = ta_get(sched, TA_HEAP_SIZE, i);
+            let pml4 = ta_get(sched, TA_PML4, i);
+            // bigheap_map_chunk returns mapped + 1, 0 = OOM.
+            let mapped_plus = if pml4 != 0 && heap_size != 0 {
+                bigheap_map_chunk(&mut *pmm, pml4, va, heap_size)
+            } else {
+                0
+            };
+            if mapped_plus != 0 {
+                let mapped = mapped_plus - 1;
+                ta_set(
+                    sched,
+                    TA_HEAP_MAPPED,
+                    i,
+                    ta_get(sched, TA_HEAP_MAPPED, i) + mapped,
+                );
+                st_set(
+                    sched,
+                    ST_HEAP_FAULTS,
+                    st_get(sched, ST_HEAP_FAULTS) + 1,
+                );
+                st_set(
+                    sched,
+                    ST_HEAP_PAGES,
+                    st_get(sched, ST_HEAP_PAGES) + mapped,
+                );
+                st_set(sched, task_word(i, TASK_STATE), TASK_READY);
+            } else {
+                serial_write("bigheap OOM task=");
+                serial_write_dec(i as u64);
+                serial_write(" va=0x");
+                serial_write_hex(va as u64);
+                serial_write(" mapped_pages=");
+                serial_write_dec(ta_get(sched, TA_HEAP_MAPPED, i) as u64);
+                serial_write("\r\n");
+                st_set(sched, task_word(i, TASK_EXIT), 137);
+                st_set(sched, task_word(i, TASK_STATE), TASK_FINISHED);
+            }
+        }
+        i += 1;
+    }
+}
+
 // Serve one pending thread-spawn request (main's context): the
 // new thread shares the caller's address space, identity, log
 // redirect and process id. Returns the new task id, or 0.
@@ -547,7 +603,12 @@ fn do_syscall(saved_sp: usize, sched: usize) -> usize {
     let a2 = read_u64_at(saved_sp + 96) as usize;
     let cur = st_get(sched, ST_CURRENT);
     let mut next_sp = saved_sp;
-    if nr == SYS_EXIT {
+    if heap_syscall_defer(sched, saved_sp, a0, a1, a2) {
+        // Stage 5: big-heap syscall buffer fault-in (see
+        // heap_syscall_defer); main maps the chunk and the
+        // syscall re-executes.
+        next_sp = schedule(sched, saved_sp);
+    } else if nr == SYS_EXIT {
         // Terminate the calling task. Its exit code is kept in
         // the task slot so the kernel (main) can reap it. The
         // finish tick is recorded in TASK_WAKE (free once a task

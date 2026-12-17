@@ -240,6 +240,10 @@ PACKAGES = {
                      status="optional", requires=["display-server"],
                      deps=["ui"],
                      desc="/bin/gui-apps second GUI client window"),
+    "ferbrowser": dict(dir="gui/browser", kind="program",
+                       status="optional", requires=["display-server"],
+                       deps=["ui"],
+                       desc="/bin/ferbrowser FerBrowser shell (Stage 6)"),
     # ---- source libraries ----
     "ui": dict(dir="gui/ui", kind="lib", deps=[],
                desc="vendored ui toolkit + display-client + Inter font"),

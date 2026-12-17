@@ -2,6 +2,90 @@
 // such as cli, or a bad memory access) kills only that task:
 // record the fault, mark the task finished with exit code
 // 128+vec, and schedule the next task. The kernel survives.
+// Stage 5: is this ring-3 page fault a demand fault inside
+// the current task's big heap? Only not-present (err bit 0
+// clear) user faults qualify; a protection fault inside the
+// heap is a real bug and still kills the task.
+fn heap_demand_fault(sched: usize, err: usize) -> bool {
+    if err & 1 != 0 || err & 4 == 0 {
+        return false;
+    }
+    let cur = st_get(sched, ST_CURRENT);
+    let heap_size = ta_get(sched, TA_HEAP_SIZE, cur);
+    if heap_size == 0 {
+        return false;
+    }
+    let cr2 = read_cr2();
+    cr2 >= USER_BIGHEAP_BASE && cr2 < USER_BIGHEAP_BASE + heap_size
+}
+
+// Stage 5: syscall fault-in. A syscall buffer can point at
+// big-heap pages the program has not touched yet (the
+// classic case: read() into a freshly reserved Vec buffer).
+// user_ptr_ok would EFAULT those pages, so at syscall entry
+// any argument (or argument + 65535, the user_ptr_ok length
+// cap, for a buffer spanning a chunk boundary) that lands
+// in the caller's big heap on a not-present page defers the
+// whole syscall: record the fault VA, rewind the saved RIP
+// over the `int 0x80`, block, and let main map the chunk
+// (serve_heap_faults); the syscall then re-executes. A
+// non-pointer argument that happens to fall in the heap
+// range only costs one chunk mapping, then proceeds.
+fn heap_syscall_defer(
+    sched: usize,
+    saved_sp: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+) -> bool {
+    let cur = st_get(sched, ST_CURRENT);
+    let heap_size = ta_get(sched, TA_HEAP_SIZE, cur);
+    if heap_size == 0 {
+        return false;
+    }
+    let pml4 = task_pml4(sched, cur);
+    let heap_end = USER_BIGHEAP_BASE + heap_size;
+    let mut cand: usize = 0;
+    let mut i: usize = 0;
+    while i < 6 {
+        let mut v = a0;
+        if i == 1 {
+            v = a1;
+        } else if i == 2 {
+            v = a2;
+        } else if i == 3 {
+            v = a0 + 65535;
+        } else if i == 4 {
+            v = a1 + 65535;
+        } else if i == 5 {
+            v = a2 + 65535;
+        }
+        if v >= USER_BIGHEAP_BASE && v < heap_end
+            && !page_is_user(pml4, v)
+        {
+            cand = v;
+            break;
+        }
+        i += 1;
+    }
+    if cand == 0 {
+        return false;
+    }
+    // Rewind only over a real `int 0x80` (CD 80) at RIP-2.
+    let rip = read_u64_at(saved_sp + 136) as usize;
+    if rip < 2 {
+        return false;
+    }
+    let phys = va_to_phys_user(pml4, rip - 2);
+    if phys == 0 || read_u16_at(phys) != 32973u16 {
+        return false;
+    }
+    ta_set(sched, TA_HEAP_FAULT, cur, cand);
+    write_u64_at(saved_sp + 136, (rip - 2) as u64);
+    st_set(sched, task_word(cur, TASK_STATE), TASK_BLOCKED);
+    true
+}
+
 fn user_fault(sched: usize, vec: usize, err: usize, saved_sp: usize) -> usize {
     let id = st_get(sched, ST_CURRENT);
     st_set(sched, ST_UFAULT_VEC, vec);
