@@ -57,7 +57,8 @@ names no user — service authors must set `user=`).
   `SYS_AUTH` verifies in kernel context so callers never read
   the shadow file, burns a full Argon2id for unknown/locked
   users to blunt timing probing, zeroes password copies, and
-  upgrades legacy hashes on login. `SYS_SETUID` accepts only
+  upgrades legacy hashes on login. Standard entries carry a
+  `,std=1` PHC marker (see the 2026-12-16 fix below). `SYS_SETUID` accepts only
   the exact uid+gid just authenticated (`auth_pack` in
   `kernel/src/auth.fer`); `SYS_SETPASS` requires root or a
   fresh auth as that user.
@@ -133,6 +134,41 @@ iteration count.
   check at the Group 4 HEAD as well as after this audit
   (pre-existing, not a security regression); fix the gate or
   the line it expects.
+
+## Argon2id non-standard addressing (fixed 2026-12-16)
+
+The kernel Argon2id shipped 2026-12-12 generated the
+data-independent address block in pass 0 slice 0 only at
+block indices divisible by 128, but filling there starts at
+block 2, so blocks 2–127 used a zero/stale address block.
+Hashes were self-consistent within FerOS but did not verify
+against reference libraries at production parameters
+(segment length 2048). The RFC 9106 §5.3 boot vector has
+segment length 2 and fills nothing in slice 0, so it passed
+throughout; the boot self-test now also checks a
+libargon2-cross-checked segment-length-8 vector and pins
+the legacy algorithm, fatal on failure.
+
+Migration: standard shadow entries are marked `,std=1` in
+the PHC parameter list; unmarked `$argon2id$` entries (and
+older `feros1` entries) verify once with their legacy
+algorithm and are rehashed to standard Argon2id on
+successful login through `SYS_AUTH`, covering console
+login, desktop sign-in, `passwd`, and SSH password auth;
+`SYS_SETPASS` (setup/`useradd`/`passwd`) only writes
+standard entries. A wrong password never upgrades an entry,
+and the unknown/locked-user timing burn is unchanged.
+Disk encryption: header-v1 volumes (legacy KDF) still
+unlock with the legacy algorithm and log a hint; new
+volumes are header v2 (standard KDF); re-encryption of a
+v1 volume to v2 happens only with the explicit
+`feros.encrypt=migrate` kernel command line after a
+successful unlock, since there is no key-wrapping layer
+and an interrupted re-encryption is unrecoverable.
+Residual risk: accounts that never log in keep a legacy
+(non-standard, still memory-hard) hash until their next
+successful login, and v1 disk volumes keep the legacy KDF
+until the operator migrates them.
 
 ## Audit cadence
 

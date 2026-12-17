@@ -217,39 +217,96 @@ inside it — the self-build loop closes.
   re-run 5 host + 19/19 guest, selfbuild gate re-run
   20/20 (legacy-size mkimage images unchanged).
 
-## Kernel / self-rebuild feasibility (Stage 4 assessment)
+- **Stage 5 done (2026-12-16): demand-paged big heap; the
+  compiler checks its own sources on FerOS.** A PT_NOTE
+  heap request above 56 MiB (up to 1536 MiB;
+  `--feros-heap` cap raised in both compilers) places the
+  heap at 64 GiB (`USER_BIGHEAP_BASE`, above the 16 GiB
+  identity map, so it collides with no argv/httpd/FB/SHM
+  window and needs no PMM reservation for the pages
+  underneath). The loader maps only image + stack; heap
+  pages are demand-mapped in 4 MiB chunks. A not-present
+  ring-3 fault inside the heap, or a syscall whose buffer
+  argument points at untouched heap pages (read into a
+  freshly reserved Vec), defers to main like exec — the
+  fault handler never allocates, so there is no PMM race
+  with main — main maps the chunk, and the faulting
+  instruction / `int 0x80` (RIP rewound over it)
+  re-executes. Demand pages are not on the load list;
+  reap walks the heap page tables and frees exactly what
+  is present, logging mapped/freed pages. Threads inherit
+  the process heap size. The loader also unmaps a stack
+  guard page (first page above the file image) for
+  Ferra direct ELFs, so stack overflow faults instead of
+  corrupting the `.rodata` tail (Stage 4 root cause);
+  prelude/as-ld ELFs keep their `.bss` layout. Old
+  binaries are unaffected: no pre-Stage-5 compiler could
+  request more than 56 MiB, so the request size alone
+  selects the heap base in both runtimes. Gate:
+  `tests/qemu/stage5-big-heap.sh`, QEMU TCG, minimal
+  kernel, 3072 MiB RAM. Measured 2026-12-16 on the loaded
+  shared host: the probe
+  (`tests/feros-target/big-heap-probe.fer`, heap
+  1024 MiB) touched 320 MiB of heap densely and printed
+  `probe len=41943040 pagesum=573440` in 31.3 s;
+  `/bin/ferra` (6,717,656 bytes, heap 1536 MiB, built by
+  the Rust compiler) ran `ferra check /home/src/main.fer`
+  over its own sources (33 files, 3,846,906 bytes, in the
+  image as `/home/src/*.fer`) and printed
+  `ok: parsed 2398 items, typechecked ok, borrowchecked
+  ok` in 1378.8 s wall under TCG (1814.2 s in the
+  gate-script run, 8/8 guest checks, same loaded host). Host reference the same
+  day: stage-1 checking `main.fer` peaked at 777.2 MiB
+  RSS (29.9 s), so the check needs ~14x the old 56 MiB
+  cap. Serial evidence:
+  `build/screenshots/stage5-serial.log`. The Ferra-repo
+  runtime hunks (`src/elf.rs`, `src/main.rs`,
+  `ferra-src-clean/codegen_codegen.fer`) landed in Ferra
+  commit `2457a1c` together with allocator v2 (the files
+  were shared with that track); the `driver.fer` cap
+  raise is a separate Ferra commit.
+
+## Kernel / self-rebuild feasibility (Stage 4 assessment, updated Stage 5)
 
 Measured on the host with the Ferra-written compiler
 (stage2) unless stated; RSS is peak child RSS.
 
-- **Compiler memory is the hard blocker.** Checking
-  `ferra-src-clean/main.fer` (2,268 items) peaks at
-  900.6 MiB RSS; a full self-build peaks at 1,702.7 MiB.
-  The loader heap cap is 56 MiB inside a 64 MiB load
-  region (argv page at the top), so self-compilation
-  needs ~16x the heap cap just to check, ~30x to build.
-  Raising the cap is not cheap: the argv page, httpd
-  shared page and framebuffer/SHM windows sit directly
-  above the load region, and every prelude hardcodes the
-  argv address. Even the largest single FerOS source,
-  `gui/desktop/desktop.fer` (602,194 bytes), builds at
-  262.7 MiB RSS — 4.7x the cap. By contrast `top.fer`
-  checks within a 16 MiB heap on-device and builds
-  within 48 MiB. Unlock: a compiler memory diet
-  (arena/freeing discipline, streaming phases, dropping
-  the expanded program before codegen) and/or a loader
-  redesign with a much larger heap window; neither is a
-  small change.
+- **Compiler memory: check unlocked (Stage 5), full
+  self-build still blocked.** The demand-paged big heap
+  raises the cap 56 MiB -> 1536 MiB and the compiler now
+  checks its own sources on FerOS (above). A full
+  self-build still does not fit: on the host 2026-12-16
+  stage-1 building `main.fer` was OOM-killed at
+  3,684.5 MiB peak RSS on the shared host (allocator v2;
+  the Stage 4 assessment measured 1,702.7 MiB with the
+  older allocator), so codegen needs well over the
+  1536 MiB heap cap — the cap itself is bounded by
+  `heap_bytes` being i32 in the Ferra-written codegen.
+  Unlock: a compiler memory diet (arena/freeing
+  discipline, streaming phases, dropping the expanded
+  program before codegen) and/or widening heap_bytes to
+  i64 plus a higher cap. Vec growth is a concrete
+  contributor: doubling realloc plus exact size-class
+  free lists retain ~2x the live buffer (measured with
+  the Stage 5 probe: 320 MiB live OOMed a 1024 MiB heap
+  without reserve-first).
 - **No freestanding path in the on-device compiler.**
   The Ferra-written compiler has no `--emit-asm` at all
   ("unknown flag"), and the kernel build is
   `--emit-asm` + GNU `as`/`ld` with `kernel/boot.s`,
   `kernel/isr.s` and `kernel/linker.ld`. Direct
   freestanding compilation of the assembled kernel
-  (`build/minimal/kernel-main.fer`, 869,011 bytes,
-  24,562 lines) fails in codegen: `cannot parse asm!
-  operand 'feros_boot_flags'` (symbol operands in
-  `asm!`), at 456.8 MiB RSS when it fails. There is no
+  (`build/minimal/kernel-main.fer`, 1,011,420 bytes at
+  Stage 5) fails in codegen: `cannot parse asm! operand
+  'feros_boot_flags'` (symbol operands in `asm!`), at
+  1,457.6 MiB host RSS when it fails (2026-12-16,
+  stage-1; the Stage 4 assessment measured 456.8 MiB
+  with the older allocator). Checking the same kernel
+  source (`check --target freestanding-x86_64`, 1,613
+  items) peaks at only 123.2 MiB RSS, so an on-device
+  kernel *check* fits the Stage 5 big heap; it is
+  codegen/asm, not memory, that blocks a kernel build.
+  There is no
   assembler or linker on FerOS. Unlock, in order:
   symbol operands in the direct emitter, then either an
   on-device assembler/linker or a direct-emitter kernel
@@ -275,33 +332,38 @@ Measured on the host with the Ferra-written compiler
 - **mkimage legacy caps are gone (Stage 4, above).**
   Remaining mkimage limits: 120 inodes, prebuilt ELFs
   only (it compiles nothing), no kernel/ISO assembly.
-- **Stack guard:** there is no guard page below the
-  2 MiB FerOS stack; recursion past it corrupts the
-  program image instead of faulting (Stage 4 root
-  cause). A loader guard page would turn that class of
-  bug into a clean fault.
+- **Stack guard: done (Stage 5)** for Ferra direct ELFs
+  (PT_NOTE present): the loader unmaps the first page
+  above the file image, below the 2 MiB stack
+  reservation. Prelude/as-ld ELFs are unchanged.
 
 Ordered unlock list for on-device kernel/self-rebuild:
-(1) compiler memory diet and/or larger loader heap
-window; (2) `asm!` symbol operands in the direct
-emitter; (3) on-device fragment assembly; (4) inode cap
-or source archive; (5) assembler/linker or direct
-kernel layout. None is cheap; (1) alone is a redesign.
+(1) compiler memory diet (full self-build heap) and/or
+i64 heap_bytes + higher cap; (2) `asm!` symbol operands
+in the direct emitter; (3) on-device fragment assembly;
+(4) inode cap or source archive; (5) assembler/linker
+or direct kernel layout. The larger loader heap window
+from the Stage 4 list is done (Stage 5).
 
 ## Honest limits (what is NOT done)
 
-- **The compiler cannot compile itself or the kernel on
-  FerOS.** It runs on FerOS, compiles ordinary
-  single-file programs (Stage 3) and rebuilds a real
-  user package from source (Stage 4), but checking
-  `ferra-src-clean/main.fer` peaks at 900.6 MiB RSS on
-  the host and a full self-build at 1,702.7 MiB — far
-  above the loader's 56 MiB heap cap. The compiler
-  sources themselves (49 files, 3,934,674 bytes) do fit
-  one maximum FerFS volume; memory, the missing
-  freestanding/`--emit-asm` path, host-Python fragment
-  assembly and the 120-inode cap are the blockers (see
-  the feasibility assessment above). `mkimage` still
+- **The compiler checks itself on FerOS (Stage 5) but
+  cannot yet build itself or the kernel there.** It runs
+  on FerOS, compiles ordinary single-file programs
+  (Stage 3), rebuilds a real user package from source
+  (Stage 4), and with the 1536 MiB demand-paged big heap
+  parses/typechecks/borrowchecks its own 33 source files
+  on-device. A full self-build needs well over that heap
+  (host stage-1 self-build OOM-killed at 3,684.5 MiB RSS
+  2026-12-16), and the kernel additionally needs the
+  missing freestanding/`--emit-asm` path, on-device
+  fragment assembly and relief from the 120-inode cap
+  (see the feasibility assessment above). Syscall
+  buffers in the big heap fault in at syscall entry, but
+  only the argument pages (+64 KiB span) are pre-mapped;
+  a buffer the kernel copies through a path that does
+  not validate with user_ptr_ok first is not covered.
+  `mkimage` still
   assembles **prebuilt** package ELFs; it does not
   compile anything. `std::net` and thread spawn/`async`
   remain compile errors on the FerOS target, `munmap`
@@ -351,4 +413,6 @@ setup + mkimage + top) is well under 1 MiB; the exact
 sector count is printed by `mkimage` and checked by the
 gate. Self-built and host-built images both go to
 53,280 sectors (`mkimage --sectors` /
-`mkferfs.py --sectors`). Both are capped at 120 inodes.
+`mkferfs.py --sectors`). Both are capped at 120 inodes. A big-heap program's
+resident pages are bounded by guest RAM, not the
+1536 MiB window: untouched chunks cost no frames.

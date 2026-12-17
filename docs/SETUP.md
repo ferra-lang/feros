@@ -78,8 +78,10 @@ All as root, before any privilege drop:
   with Argon2id (RFC 9106, PHC string format; see
   FEROS.md §10). Setup code never reads password hashes; the
   trigger check only tests that a usable `root:$argon2id$`
-  line exists (a legacy `root:feros1:` line also counts and
-  is upgraded on first login).
+  line exists (a legacy `root:feros1:` line, or an unmarked
+  pre-2026-12-16 legacy Argon2id line, also counts and is
+  upgraded to a standard `,std=1`-marked entry on first
+  login; setup itself only writes standard entries).
 - `/etc/hostname`: the chosen hostname.
 - Network: static writes `/etc/net.conf` + `/etc/resolv.conf`
   and applies the address immediately (`SYS_NETCFG` set +

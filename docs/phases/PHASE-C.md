@@ -127,7 +127,8 @@ it because they all funnel into the kernel: setup
 - Parameters: **m = 8192 KiB, t = 2, p = 1**, 16-byte salt,
   32-byte tag. Shadow line (PHC string format, base64
   without padding):
-  `name:$argon2id$v=19$m=8192,t=2,p=1$<salt>$<tag>`.
+  `name:$argon2id$v=19$m=8192,t=2,p=1,std=1$<salt>$<tag>`
+  (`,std=1` marker added 2026-12-16, see migration bullet).
 - Honest parameter limit: this is **below** the RFC 9106
   second recommended profile (64 MiB, t = 3, p = 4) and the
   OWASP floor (~19 MiB, t = 2). FerOS is single-CPU (extra
@@ -153,8 +154,12 @@ it because they all funnel into the kernel: setup
   RTC/ticks/MAC — weak entropy on CPUs without RDRAND,
   unchanged from Phase D).
 - Verification: the RFC 9106 §5.3 Argon2id test vector
-  (including secret/AD inputs, m = 32 KiB, t = 3, p = 4)
-  and Blake2b-512("abc") run at every boot
+  (including secret/AD inputs, m = 32 KiB, t = 3, p = 4),
+  a libargon2-cross-checked segment-length-8 vector
+  ("hunter2", m = 64 KiB, t = 3, p = 2; added 2026-12-16
+  because the RFC vector's segment length 2 cannot see
+  slice-0 address-block bugs), the same vector under the
+  legacy algorithm, and Blake2b-512("abc") run at every boot
   (`ARGON2ID RFC9106 vector PASS` on serial; failure is
   fatal). Tag comparison is constant-time; unknown/locked/
   malformed entries burn a full production Argon2id verify;
@@ -164,16 +169,29 @@ it because they all funnel into the kernel: setup
   SHA-256 code is kept for that only) and are **upgraded to
   Argon2id on successful login** with a fresh salt; a failed
   upgrade write does not block the login and is retried next
-  time. No new `feros1` hashes are written. Gate:
-  `tests/qemu/phasec.sh migrate` seeds a pre-Argon2id disk
-  (alice + root as `feros1`) and proves wrong-password
-  rejection without upgrade, legacy login + upgrade, Argon2id
-  re-login, root upgrade, and a fully migrated shadow.
+  time. No new `feros1` hashes are written.
+  **2026-12-16:** the Argon2id shipped above was in fact
+  non-standard for segment length > 2 (pass-0 slice-0
+  address block never generated for blocks 2–127, so
+  production hashes did not verify against reference
+  libraries; the RFC vector could not see it). Fixed to
+  RFC 9106. Standard entries now carry a `,std=1` marker in
+  the PHC parameter list; unmarked `$argon2id$` entries are
+  legacy pre-fix hashes that verify once with the old
+  algorithm and are rehashed to standard on successful
+  login, exactly like `feros1`. Gate:
+  `tests/qemu/phasec.sh migrate` seeds alice as a legacy
+  unmarked Argon2id entry (production parameters, tag from
+  the test-only legacy reference
+  `tests/host/legacy_argon2.py`) and root as `feros1`, and
+  proves wrong-password rejection without upgrade, legacy
+  login + upgrade to a `,std=1` entry, standard re-login,
+  root upgrade, and a fully migrated shadow.
 - Each hash logs `argon2id m=8192 t=2 p=1 ticks=N` to serial
   (parameters/duration only) so TCG timing stays measurable.
 
 Gate (`users`, two boots): `useradd alice` assigns uid/gid
-1000; shadow contains `alice:$argon2id$v=19$m=8192,t=2,p=1$`
+1000; shadow contains `alice:$argon2id$v=19$m=8192,t=2,p=1,std=1$`
 and not the plaintext; second boot presents the login
 prompt; wrong password rejected, correct password logs in;
 alice cannot read a root-owned 0600 file or `/etc/shadow`,

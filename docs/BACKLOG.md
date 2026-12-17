@@ -41,7 +41,7 @@ Screenshots in build/screenshots/group1-*.png.
       resize grip, minimize/restore via taskbar; clipboard
       is shell-internal (Ctrl-C/V/X, Files Copy/Paste, no
       cross-client protocol or text selection).
-      Drag-and-drop is NOT done (remains open)
+      Drag-and-drop done 2026-12-16 (see below)
 - [x] Flexible display resolution + native-mode protection
       (Group 1 additions, approved by Dat 2026-12-13):
       virtio-gpu GET_DISPLAY_INFO native mode per scanout is
@@ -90,7 +90,32 @@ Screenshots in build/screenshots/group1-*.png.
       final states, input during animation, off/on
       persistence across sign-out). See DESKTOP-UI.md
       section 8
-- [ ] Real TrueType rasterizer to replace the pre-rendered Inter atlas
+- [x] Real TrueType rasterizer (approved by Dat 2026-12-16,
+      done same day): pure-Ferra glyf rasterizer
+      (gui/ui/ttf.fer; bounds-checked sfnt parsing, cmap
+      format 4/12, simple+composite outlines, quadratic
+      flattening, scanline non-zero-winding AA, bounded
+      160-entry LRU cache, UTF-8 width API, CFF/TTC rejected
+      with distinct errors, no hinting v1) rendering embedded
+      Inter Regular/SemiBold subsets (gui/ui/inter-ttf.fer,
+      hex text like the atlas, charset ASCII + 134 Vietnamese
+      codepoints). The atlas remains as fallback. Host golden
+      test tests/host/ttf-test.py 16/16 (all 230 glyphs x 5
+      sizes vs the FreeType atlas). See DESKTOP-UI.md
+      section 9
+- [x] Drag-and-drop (approved by Dat 2026-12-16, done same
+      day): display-protocol DragOffer/DragCancel/DragEvent
+      (opcodes 22/23/24, server-tracked, typed payload);
+      shell sources Files entries + pinned icons, targets
+      folder entries, Files nav rows, Files window/taskbar
+      button, desktop background, Terminal window/taskbar
+      button (path insert); ghost + target highlight, Esc
+      cancel, C toggles copy (default move, never
+      overwrites; copy uniquifies, recurses with bounded
+      frames; cross-client drops copy). Gate
+      tests/qemu/drag-drop.sh, screenshots
+      build/screenshots/dnd-*.png. See DESKTOP-UI.md
+      section 10
 - [x] Files app: viewer/editor, create/rename/delete
       (Group 1): toolbar New/Folder/Rename/Delete/Edit,
       prompt dialogs, delete confirm; editor is append/
@@ -230,6 +255,21 @@ Screenshots in build/screenshots/group1-*.png.
       5-chunk kernel-install argv). Gated in
       tests/qemu/group2.sh ab (20/20: GRUB boots B, failed
       boot tries=1, GRUB rolls back to A)
+- [x] Argon2id standard-conformance fix + migration
+      (done 2026-12-16): kernel Argon2id was non-standard
+      for segment length > 2 (pass-0 slice-0 address block
+      never generated for blocks 2..127; the RFC 9106
+      section 5.3 boot vector, segment length 2, could not
+      see it). Fixed to RFC 9106; boot self-test adds a
+      libargon2-cross-checked segment-length-8 vector and
+      pins the legacy algorithm, fatal on failure. Standard
+      shadow entries carry a ",std=1" PHC marker; unmarked
+      legacy entries (and feros1) verify once and rehash on
+      successful login via SYS_AUTH. Disk encryption:
+      header v2 = standard KDF for new volumes, v1 volumes
+      still unlock (legacy KDF) and re-encrypt to v2 only
+      with feros.encrypt=migrate. Gates: phasec migrate,
+      group3-diskcrypt (incl. seeded legacy v1 volume)
 - [x] Argon2id parameters configurable (Group 2, done 2026-12-13):
       /etc/argon2.conf (m_kib/t/p), defaults unchanged
       m=8 MiB, t=2, p=1; out-of-bounds values ignored
@@ -294,7 +334,10 @@ Screenshots in build/screenshots/group1-*.png.
       TCG wall-clock on a loaded host, not real hardware
 - [x] Disk encryption (Group 3, done 2026-12-14):
       AES-256-XTS sector encryption of the root FerFS volume,
-      Argon2id-derived key (m=8192,t=2,p=1), header in
+      Argon2id-derived key (m=8192,t=2,p=1; header v2
+      standard KDF since 2026-12-16, v1 legacy volumes
+      unlock and migrate only via feros.encrypt=migrate),
+      header in
       reserved sector 22, unlock prompt at boot, enable with
       feros.encrypt=1 at setup (plain volume converted in
       place). Gate tests/qemu/group3-diskcrypt.sh: convert
@@ -477,15 +520,21 @@ dispatch). See docs/SELFBUILD.md and docs/EDITIONS.md.
       5,847,728-byte compiler, which booted with the
       rebuilt top inside; gated by
       tests/qemu/stage4-rebuild.sh (9 host + 25/25 + 7/7
-      guest checks; docs/SELFBUILD.md). Remaining: the
-      compiler cannot compile itself or the kernel on
-      FerOS (900.6 MiB host RSS for the check, 1,702.7 MiB
-      for a self-build, vs the 56 MiB heap cap; compiler
-      sources are 49 files / 3,934,674 bytes and do fit
-      one volume — memory, no freestanding/--emit-asm
-      path in the on-device compiler, host-Python kernel
-      fragment assembly and the 120-inode cap are the
-      blockers, assessed in docs/SELFBUILD.md),
+      guest checks; docs/SELFBUILD.md). Stage 5 done
+      2026-12-16 — demand-paged big heap: PT_NOTE heap
+      requests above 56 MiB (up to 1536 MiB) place the
+      heap at 64 GiB, demand-mapped in 4 MiB chunks via
+      deferred faults (incl. syscall buffer fault-in);
+      stack guard page for Ferra direct ELFs. The compiler
+      checks its own sources on FerOS (2398 items,
+      1378.8-1814.2 s TCG, 3072 MiB RAM; host check RSS
+      777.2 MiB); gated by tests/qemu/stage5-big-heap.sh
+      (docs/SELFBUILD.md). Remaining: a full self-build
+      needs well over the 1536 MiB cap (host OOM-killed
+      at 3,684.5 MiB RSS) and the kernel needs a
+      freestanding/--emit-asm path, on-device fragment
+      assembly and relief from the 120-inode cap
+      (assessed in docs/SELFBUILD.md),
       std::net/thread-spawn still compile errors; mkimage
       assembles prebuilt package ELFs and does not rebuild
       the kernel (module/autostart changes still need a
@@ -553,11 +602,24 @@ Design + backlog only until Dat dispatches each track.
       it on hosts with a GL stack. Even there, QEMU virgl is
       host rendering (llvmpipe without a GPU), not a guest GPU
       driver; real-hardware GPU drivers remain future work
-- [ ] Browser layer 1 (pure Ferra, new): HTML/DOM/CSS/layout/text,
-      images, HTTPS, tabs/history — documentation/news/simple
-      sites; golden-screenshot + parser-fuzz gates
-- [ ] Browser layer 2: JavaScript engine (bytecode VM) + DOM
-      bindings, events, fetch
+- [~] Browser layer 1 (pure Ferra): FerBrowser core Stages 1-4
+      done in ferra-lang/ferbrowser (HTML/DOM/CSS/layout/paint,
+      HTTP+HTTPS fetch, image decoding on Linux); Stage 6 FerOS
+      shell landed 2026-12-16: /bin/ferbrowser in Desktop/Dev
+      editions (gui/browser/, vendored core amalgamation, tabs/
+      history/address bar/link clicks, about:/file:/data:/plain
+      HTTP over kernel sockets; gate tests/qemu/ferbrowser.sh
+      passes 24 checks (home/example/back/forward/new tab)
+      then the shell panics on about the sixth navigation —
+      per-render allocation churn under the 56 MiB heap cap;
+      screenshot build/screenshots/ferbrowser-feros.png).
+      Remaining layer-1 work on FerOS: HTTPS (amalgamate
+      ecosystem tls/crypto), external CSS/images, desktop
+      launcher entry, golden-screenshot + parser-fuzz gates
+- [~] Browser layer 2: JavaScript engine + DOM bindings +
+      events/timers/fetch done in the core on Linux (FerBrowser
+      Stage 5, v0.4.0); not yet vendored into the FerOS shell
+      (heap headroom under the 56 MiB cap is the pacing item)
 - [ ] Browser layer 3: forms, storage, WebSocket, canvas, media,
       workers, WebAssembly
 - [ ] Browser hardening: per-tab process isolation, permission

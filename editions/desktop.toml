@@ -62,6 +62,7 @@ include = [
     "display-server",
     "desktop",
     "gui-apps",
+    "ferbrowser",
 ]
 
 [services]

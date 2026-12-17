@@ -1,0 +1,13 @@
+# FerOS package: /bin/ferbrowser — FerBrowser shell (Stage 6).
+# Directory package in the FerOS monorepo — see
+# docs/FEROS.md §17.1 and tools/packages.py. The browser core
+# in core.fer is generated from ferra-lang/ferbrowser by its
+# scripts/feros-amalgamate.py; ferbrowser.body.fer is the
+# FerOS shell (tabs/address/history) around it.
+[package]
+name = "ferbrowser"
+version = "0.5.0"
+edition = "1"
+
+[dependencies]
+ui = { path = "../ui" }

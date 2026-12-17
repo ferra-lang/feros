@@ -660,8 +660,9 @@ written and tested on Linux.
   in plaintext** — only a salted hash. The hashing algorithm is
   **Argon2id** (RFC 9106 v=19, implemented in pure Ferra in the
   kernel including Blake2b; verified against the RFC 9106 §5.3
-  test vector at every boot), stored in PHC string format:
-  `name:$argon2id$v=19$m=8192,t=2,p=1$<salt>$<tag>` (base64,
+  test vector plus a segment-fill reference vector at every
+  boot), stored in PHC string format:
+  `name:$argon2id$v=19$m=8192,t=2,p=1,std=1$<salt>$<tag>` (base64,
   no padding; 16-byte salt from the `SYS_GETRANDOM` source —
   RDRAND when present, documented xorshift fallback otherwise —
   32-byte tag, constant-time comparison, password buffers
@@ -688,6 +689,33 @@ written and tested on Linux.
   Argon2id on successful login**; no new `feros1` hashes are
   written. Unknown/locked users burn a full Argon2id verify
   to blunt timing probing.
+  **2026-12-16 Argon2id fix:** the kernel Argon2id shipped
+  2026-12-12 was non-standard for segment length > 2 — in
+  pass 0, slice 0, filling starts at block 2 (blocks 0–1 are
+  seeded) but the data-independent address block was only
+  generated at block indices divisible by 128, so blocks
+  2–127 took their reference index from a zero/stale address
+  block instead of address-block counter 1. It was
+  self-consistent within FerOS but did not verify against
+  reference libraries. The RFC 9106 §5.3 boot vector did not
+  catch it: its segment length is 2, so slice 0 fills
+  nothing (the vector constants were the true RFC values).
+  The boot self-test now also runs a libargon2-cross-checked
+  segment-length-8 vector (and pins the legacy algorithm
+  with the same inputs), fatal on failure. Standard entries
+  carry an explicit `,std=1` marker in the PHC parameter
+  list (a FerOS shadow-format field; stripping it yields a
+  standard PHC string reference libraries verify). Unmarked
+  `$argon2id$` entries are legacy pre-fix hashes: they
+  verify once with the old algorithm and are **rehashed to
+  a standard marked entry on successful login**, like
+  `feros1`; no new legacy hashes are written. Disk
+  encryption used the same KDF: header-v1 volumes still
+  unlock with the legacy algorithm, new volumes are header
+  v2 (standard), and a v1 volume is re-encrypted to v2 only
+  on explicit request (`feros.encrypt=migrate`), never
+  silently, because there is no key-wrapping layer and an
+  interrupted re-encryption is not recoverable.
 - **Commands:** `login` (authenticate a user at the console and
   start their shell) and `useradd` (create an account: allocate
   uid/gid, create the home directory under `/home`, set the

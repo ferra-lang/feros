@@ -102,6 +102,7 @@ fn elf_load_ex(
     }
     let mut base: usize = 0;
     let mut top: usize = 0;
+    let mut filesz_top: usize = 0; // max PT_LOAD va+filesz (guard page)
     let mut i: usize = 0;
     while i < phnum {
         let ph = pp + i * 56;
@@ -117,6 +118,10 @@ fn elf_load_ex(
             if va + memsz > top {
                 top = va + memsz;
             }
+            let filesz = read_u64_at(ph + 32) as usize;
+            if va + filesz > filesz_top {
+                filesz_top = va + filesz;
+            }
         }
         i += 1;
     }
@@ -126,7 +131,13 @@ fn elf_load_ex(
     // Phase D: a PT_NOTE "FerOS" type 1 carries the requested
     // heap size (u64 bytes) for Vec-heavy crypto programs;
     // default USER_HEAP_SIZE, capped at USER_HEAP_MAX.
+    // Stage 5: a request above USER_HEAP_MAX (up to
+    // USER_BIGHEAP_MAX) selects the demand-paged big heap at
+    // USER_BIGHEAP_BASE instead; the contiguous heap above
+    // the image is then zero (image + stack only).
     let mut heap_size = USER_HEAP_SIZE;
+    let mut bigheap_size: usize = 0;
+    let mut has_note = false;
     i = 0;
     while i < phnum {
         let ph = pp + i * 56;
@@ -142,7 +153,15 @@ fn elf_load_ex(
                         && read_u8_at(nbp + 12) == 70u8
                     {
                         let want = read_u64_at(nbp + 20) as usize;
-                        if want > heap_size && want <= USER_HEAP_MAX {
+                        has_note = true;
+                        if want > USER_HEAP_MAX
+                            && want <= USER_BIGHEAP_MAX
+                        {
+                            bigheap_size = want;
+                            heap_size = 0;
+                        } else if want > heap_size
+                            && want <= USER_HEAP_MAX
+                        {
                             heap_size = want;
                         }
                     }
@@ -189,6 +208,20 @@ fn elf_load_ex(
             break;
         }
         va += 4096;
+    }
+    // Stage 5 stack guard: for Ferra direct ELFs (PT_NOTE
+    // present; memsz past filesz is exactly the 2 MiB stack
+    // reservation) unmap the first page above the file image,
+    // so stack overflow faults cleanly instead of silently
+    // corrupting the writable .rodata tail below the stack
+    // (Stage 4 root cause). Prelude/as-ld ELFs have no note
+    // and keep their .bss layout untouched. The guard page
+    // stays on the load list and is freed at reap.
+    if ok && has_note {
+        let guard = (filesz_top + 4095) & PAGE_MASK;
+        if guard + 4096 <= top && guard >= map_base {
+            let _g = pt_unmap_in(pml4, guard);
+        }
     }
     // Copy PT_LOAD bytes into the physical pages directly (main
     // runs on the kernel tables, where the load VA is not this
@@ -264,6 +297,9 @@ fn elf_load_ex(
         return 0;
     }
     ta_set(sched, TA_LOADLIST, id, list);
+    ta_set(sched, TA_HEAP_SIZE, id, bigheap_size);
+    ta_set(sched, TA_HEAP_FAULT, id, 0);
+    ta_set(sched, TA_HEAP_MAPPED, id, 0);
     task_set_cmd(sched, id, kpath, klen);
     ta_set(sched, TA_SVC, id, svc);
     sched_publish(sched, id);

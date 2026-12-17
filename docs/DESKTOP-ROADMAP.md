@@ -103,6 +103,18 @@ Layers, each shippable:
    permission prompts (camera/mic/location), safe-browsing lists,
    auto-update via ferra-pkg.
 
+Status (2026-12-16): layers 1-2 exist as FerBrowser
+(ferra-lang/ferbrowser, Stages 1-5: document + script layers on
+Linux, v0.4.0) and Stage 6 put the shell on FerOS:
+`/bin/ferbrowser` in the Desktop/Dev editions with tabs,
+history, address bar and link clicking, rendering through the
+vendored core; plain HTTP is implemented over kernel sockets
+(not yet gate-proven: the shell panics on about the sixth
+navigation from allocation churn under the 56 MiB heap cap),
+HTTPS and page JavaScript are not wired in the shell yet. Gate:
+`tests/qemu/ferbrowser.sh`, screenshot
+`build/screenshots/ferbrowser-feros.png`.
+
 Gates per layer: WPT-style test subsets, golden screenshots of a
 fixed page corpus in QEMU, fuzzing of every parser (HTML/CSS/JS)
 under the security-audit rules, performance budget per page load.

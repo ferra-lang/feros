@@ -253,6 +253,25 @@ fn reap_loaded_pages(sched: usize, pmm: &mut Pmm, pt: &PageTables, id: usize) ->
         }
         i += 1;
     }
+    // Stage 5: demand-mapped big-heap pages are not on the
+    // load list; walk and free them first (no other live
+    // task shares this address space, checked above).
+    let heap_size = ta_get(sched, TA_HEAP_SIZE, id);
+    if heap_size != 0 {
+        let heap_freed = bigheap_free(&mut *pmm, pml4, heap_size);
+        serial_write("bigheap reap task=");
+        serial_write_dec(id as u64);
+        serial_write(" heap_mib=");
+        serial_write_dec((heap_size / 1048576) as u64);
+        serial_write(" mapped_pages=");
+        serial_write_dec(ta_get(sched, TA_HEAP_MAPPED, id) as u64);
+        serial_write(" freed_pages=");
+        serial_write_dec(heap_freed as u64);
+        serial_write("\r\n");
+        ta_set(sched, TA_HEAP_SIZE, id, 0);
+        ta_set(sched, TA_HEAP_FAULT, id, 0);
+        ta_set(sched, TA_HEAP_MAPPED, id, 0);
+    }
     let freed = free_loadlist(&mut *pmm, list);
     ta_set(sched, TA_LOADLIST, id, 0);
     ta_set(sched, TA_PML4, id, 0);

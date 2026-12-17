@@ -1,0 +1,1595 @@
+// ferbrowser — FerBrowser shell for FerOS (Stage 6).
+//
+// A display-server client window (like gui/apps) whose page
+// viewport is rendered by the FerBrowser core vendored in
+// gui/browser/core.fer (generated from ferra-lang/ferbrowser;
+// HTML/CSS/layout/paint + image decoding + URL). Chrome:
+// title bar, tab strip (up to 6 tabs, per-tab history),
+// back/forward/reload/home, address bar, scrollbar, status
+// bar. Pages: about:home, about:example (the example.com
+// fixture, embedded), file:// local files, data:text/html,
+// and plain http:// fetched over kernel socket syscalls
+// (DNS A query + HTTP/1.1 GET, redirects, chunked bodies).
+// Honest limits: https:// is not wired on FerOS yet (the
+// ecosystem tls/crypto packages are not amalgamated and
+// std::net is a compile error on the freestanding target),
+// page JavaScript does not run in this shell yet (Stage 5
+// engine not vendored), external subresources (CSS/images)
+// are not fetched, one process holds all tabs (no per-tab
+// isolation), and the 56 MiB heap cap bounds page size.
+
+const WIN_W: i32 = 960;
+const WIN_H: i32 = 640;
+const TITLE_H2: i32 = 28;
+const TAB_Y: i32 = 28;
+const TAB_H: i32 = 30;
+const TOOL_Y: i32 = 58;
+const TOOL_H: i32 = 38;
+const VP_Y: i32 = 96;
+const VP_H: i32 = 516;
+const VP_W: i32 = 946; // WIN_W - scrollbar
+const STATUS_Y: i32 = 612;
+const MAX_TABS: i32 = 6;
+const MAX_HIST: i32 = 32;
+const TAB_W: i32 = 150;
+const ADDR_X: i32 = 168;
+const PAGE_CAP: usize = 1048576; // 1 MiB HTML cap (heap)
+
+struct Page {
+    doc: Document,
+    cs: ComputedStyles,
+    lay: Layout,
+    dl: DisplayList,
+    canvas: i64,
+    page_h: i32,
+    px: Vec<u32>, // cached viewport raster (XRGB, VP_W x VP_H)
+}
+
+struct Br {
+    tab_url: Vec<String>,
+    tab_title: Vec<String>,
+    tab_html: Vec<String>,
+    tab_scroll: Vec<i32>,
+    tab_count: i32,
+    active: i32,
+    hist: Vec<String>, // MAX_TABS * MAX_HIST, "" = empty
+    hist_len: Vec<i32>,
+    hist_pos: Vec<i32>,
+    addr: String,
+    addr_focus: bool,
+    addr_select_all: bool,
+    status: String,
+    hover_href: String,
+}
+
+fn br_new() -> Br {
+    let mut tab_url: Vec<String> = Vec::new();
+    let mut tab_title: Vec<String> = Vec::new();
+    let mut tab_html: Vec<String> = Vec::new();
+    let mut tab_scroll: Vec<i32> = Vec::new();
+    let mut hist: Vec<String> = Vec::new();
+    let mut hist_len: Vec<i32> = Vec::new();
+    let mut hist_pos: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < MAX_TABS {
+        tab_url.push(String::from("about:home"));
+        tab_title.push(String::from("New Tab"));
+        tab_html.push(String::from(""));
+        tab_scroll.push(0);
+        hist_len.push(0);
+        hist_pos.push(-1);
+        i += 1;
+    }
+    i = 0;
+    while i < MAX_TABS * MAX_HIST {
+        hist.push(String::from(""));
+        i += 1;
+    }
+    return Br {
+        tab_url: tab_url, tab_title: tab_title, tab_html: tab_html,
+        tab_scroll: tab_scroll, tab_count: 1, active: 0,
+        hist: hist, hist_len: hist_len, hist_pos: hist_pos,
+        addr: String::from("about:home"), addr_focus: false,
+        addr_select_all: false, status: String::from("Ready"),
+        hover_href: String::from(""),
+    };
+}
+
+fn page_blank() -> Page {
+    let doc = html_parse("");
+    let cs = sty_compute(&doc, VP_W as f64, VP_H as f64);
+    // No layout pass here: lay_document with a blank font
+    // faults; the first navigate() lays out for real.
+    let lay = lay_new(doc.kinds.len(), VP_W as f64, VP_H as f64);
+    let dl = pai_build(&doc, &cs, &lay);
+    let px: Vec<u32> = Vec::new();
+    return Page {
+        doc: doc, cs: cs, lay: lay, dl: dl,
+        canvas: css_pack_color(255, 255, 255, 255),
+        page_h: VP_H, px: px,
+    };
+}
+
+// ---- built-in pages ----
+
+fn about_home_html() -> String {
+    return ""
+        + "<!doctype html><html><head><title>FerBrowser Home</title><style>"
+        + "body{font:16px/1.55 sans-serif;margin:0;background:#eef2f7;color:#16283d}"
+        + "main{max-width:640px;margin:48px auto;background:#fff;padding:36px 44px;"
+        + "border:1px solid #c9d4e2;border-radius:10px}"
+        + "h1{font-size:34px;margin:0 0 4px;color:#0e1a2b}"
+        + ".sub{color:#5a6d82;margin:0 0 24px}"
+        + "a{color:#b34a1f}li{margin:8px 0}code{background:#eef2f7;padding:1px 5px}"
+        + ".note{color:#5a6d82;font-size:14px;border-top:1px solid #dbe3ee;"
+        + "padding-top:14px;margin-top:24px}</style></head><body><main>"
+        + "<h1>FerBrowser</h1><p class=sub>A browser written from scratch in "
+        + "pure Ferra, running on FerOS.</p>"
+        + "<ul>"
+        + "<li><a href=\"about:example\">Example Domain</a> — the embedded "
+        + "example.com fixture page</li>"
+        + "<li><a href=\"about:about\">About this build</a> — what works, "
+        + "what does not (yet)</li>"
+        + "</ul>"
+        + "<p>Type an address above: <code>file:///path/page.html</code> for "
+        + "local pages, <code>http://host/</code> for plain HTTP. "
+        + "Ctrl+T opens a tab, Ctrl+L focuses the address bar, "
+        + "PageUp/PageDown scroll.</p>"
+        + "<p class=note>HTTPS and page JavaScript are not wired into the "
+        + "FerOS shell yet; the core engine runs both on Linux.</p>"
+        + "</main></body></html>";
+}
+
+fn about_about_html() -> String {
+    return ""
+        + "<!doctype html><html><head><title>About FerBrowser</title><style>"
+        + "body{font:16px/1.55 sans-serif;margin:0;background:#eef2f7;color:#16283d}"
+        + "main{max-width:640px;margin:40px auto;background:#fff;padding:32px 44px;"
+        + "border:1px solid #c9d4e2;border-radius:10px}h1{font-size:28px;margin:0 0 12px}"
+        + "a{color:#b34a1f}li{margin:6px 0}</style></head><body><main>"
+        + "<h1>About this build</h1>"
+        + "<p>FerBrowser Stage 6: the FerOS shell. The page you are reading "
+        + "was parsed, styled, laid out and painted by the FerBrowser core "
+        + "(HTML, CSS cascade, block/inline/flex/table layout, Inter text) "
+        + "vendored into this program.</p>"
+        + "<p>Works here: tabs, per-tab history, address bar, link clicks, "
+        + "scrolling, local files, plain HTTP.</p>"
+        + "<p>Not yet on FerOS: HTTPS (TLS), page JavaScript, external "
+        + "stylesheets/images, cookies, downloads. Those exist in the core "
+        + "on Linux; wiring them under the 56 MiB heap cap is the next work.</p>"
+        + "<p><a href=\"about:home\">Back to home</a></p>"
+        + "</main></body></html>";
+}
+
+fn example_html() -> String {
+    // tests/fixtures/example.html from ferra-lang/ferbrowser
+    // (https://example.com/ fetched 2026-12-16, verbatim).
+    return ""
+        + "<!doctype html><html lang=en><head><meta charset=utf-8>"
+        + "<link rel=icon href=data:,><meta name=viewport "
+        + "content=\"width=device-width,initial-scale=1\">"
+        + "<title>Example Domain</title><style>html{color-scheme:light dark;"
+        + "background:light-dark(#eee,#222)}body{font:16px/1.6 system-ui,"
+        + "sans-serif;max-width:26em;margin:auto;padding:25vh 2em 2em;"
+        + "text-align:center}</style></head><body><p>This domain is for use "
+        + "in documentation examples without needing permission. This is "
+        + "not a service; avoid relying on it for testing and monitoring "
+        + "purposes.</p><script src=/s.js></script></body></html>";
+}
+
+fn error_html(title: &str, detail: &str) -> String {
+    let mut s = ""
+        + "<!doctype html><html><head><title>";
+    s.push_str(title);
+    s.push_str(&(""
+        + "</title><style>body{font:16px/1.55 sans-serif;margin:0;"
+        + "background:#f7eeee;color:#3d1620}main{max-width:600px;"
+        + "margin:56px auto;background:#fff;padding:32px 40px;"
+        + "border:1px solid #e2c9c9;border-radius:10px}"
+        + "h1{font-size:26px;margin:0 0 12px}a{color:#b34a1f}</style>"
+        + "</head><body><main><h1>"));
+    s.push_str(title);
+    s.push_str("</h1><p>");
+    s.push_str(detail);
+    s.push_str(&(""
+        + "</p><p><a href=\"about:home\">Go to FerBrowser home</a></p>"
+        + "</main></body></html>"));
+    return s;
+}
+
+// ---- chrome text via the core Inter atlas ----
+
+fn br_text_w(font: &WebFont, s: &str, size: f64, weight: i32) -> i32 {
+    return fnt_measure(font, s, size, weight, 0) as i32;
+}
+
+// Draw text with baseline at y; returns pen advance width.
+fn br_text(fb: &mut Fb, font: &WebFont, x: i32, baseline: i32,
+           s: &str, size: f64, weight: i32, colour: u32) -> i32 {
+    let bold = fnt_is_bold(weight);
+    let scale = size / 13.0;
+    let cr = ((colour >> 16) & 255) as i32;
+    let cg = ((colour >> 8) & 255) as i32;
+    let cb = (colour & 255) as i32;
+    let mut pen = x as f64;
+    let mut i = 0;
+    while i < s.len() {
+        let packed = fnt_utf8_at(s, i);
+        let cp = packed / 8;
+        i += packed % 8;
+        let g = fnt_glyph(font, if cp == 160 { 32 } else { cp });
+        let base = g * 7;
+        let bx = pai_metric(font, bold, base + 1) - 8;
+        let by = pai_metric(font, bold, base + 2) - 32;
+        let gw = pai_metric(font, bold, base + 3);
+        let gh = pai_metric(font, bold, base + 4);
+        let off = pai_metric(font, bold, base + 5)
+            + pai_metric(font, bold, base + 6) * 256;
+        if gw > 0 && gh > 0 {
+            let dx = pen + (bx as f64) * scale;
+            let dy = (baseline as f64) + (by as f64) * scale;
+            let dw = (gw as f64) * scale;
+            let dh = (gh as f64) * scale;
+            let x0 = dx as i32;
+            let y0 = dy as i32;
+            let x1 = (dx + dw) as i32;
+            let y1 = (dy + dh) as i32;
+            let mut py = y0;
+            while py <= y1 {
+                let sy = (((py as f64) - dy) / scale) as i32;
+                if sy >= 0 && sy < gh {
+                    let mut px = x0;
+                    while px <= x1 {
+                        let sx = (((px as f64) - dx) / scale) as i32;
+                        if sx >= 0 && sx < gw && px >= 0 && px < fb.w
+                            && py >= 0 && py < fb.h {
+                            let a = if bold {
+                                font.semi_alpha[off + sy * gw + sx] as i32
+                            } else {
+                                font.reg_alpha[off + sy * gw + sx] as i32
+                            };
+                            if a > 0 {
+                                let idx = py * fb.w + px;
+                                let dst = fb.px[idx];
+                                let dr = ((dst >> 16) & 255) as i32;
+                                let dg = ((dst >> 8) & 255) as i32;
+                                let db = (dst & 255) as i32;
+                                fb.px[idx] = rgb(
+                                    dr + (cr - dr) * a / 255,
+                                    dg + (cg - dg) * a / 255,
+                                    db + (cb - db) * a / 255);
+                            }
+                        }
+                        px += 1;
+                    }
+                }
+                py += 1;
+            }
+        }
+        pen += fnt_advance(font, cp, size, weight, 0);
+    }
+    return (pen - (x as f64)) as i32;
+}
+
+// Truncate to fit max_w px, with ".." when cut.
+fn br_fit(font: &WebFont, s: &str, size: f64, weight: i32,
+          max_w: i32) -> String {
+    if br_text_w(font, s, size, weight) <= max_w {
+        return s.clone();
+    }
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let packed = fnt_utf8_at(s, i);
+        let n = packed % 8;
+        let mut cand = out.clone();
+        cand.push_str(&byt_substr(s, i, i + n));
+        if br_text_w(font, &cand, size, weight) > max_w - 12 {
+            break;
+        }
+        out = cand;
+        i += n;
+    }
+    out.push_str("..");
+    return out;
+}
+
+fn br_starts_with(s: &str, prefix: &str) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if (s[i] as i32) != (prefix[i] as i32) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn br_i32_string(v: i32) -> String {
+    if v == 0 {
+        return String::from("0");
+    }
+    let mut n = v;
+    let mut neg = false;
+    if n < 0 {
+        neg = true;
+        n = -n;
+    }
+    let mut rev: Vec<u8> = Vec::new();
+    while n > 0 {
+        rev.push((48 + n % 10) as u8);
+        n = n / 10;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    if neg {
+        out.push(45u8);
+    }
+    let mut i = rev.len() - 1;
+    while i >= 0 {
+        out.push(rev[i]);
+        i -= 1;
+    }
+    return byt_to_string(&out);
+}
+
+// ---- loading: about/file/data/http ----
+
+struct FetchRes {
+    ok: bool,
+    url: String,   // final URL after redirects
+    html: String,
+    status: String, // human status / error detail
+}
+
+// Packed-byte heap buffer (Vec<u64> words; poke/peek address it).
+fn packed_buf(bytes: usize) -> Vec<u64> {
+    let mut v: Vec<u64> = Vec::new();
+    let words = bytes / 8 + 2;
+    let mut i: usize = 0;
+    while i < words {
+        v.push(0u64);
+        i += 1;
+    }
+    return v;
+}
+
+fn packed_to_string(p: usize, len: usize) -> String {
+    let mut b: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < len {
+        b.push(peek(p, i));
+        i += 1;
+    }
+    return byt_to_string(&b);
+}
+
+fn load_file(path: &str) -> FetchRes {
+    let mut buf = packed_buf(PAGE_CAP);
+    let bp = unsafe { (&raw const buf[0]) as usize };
+    let n = read_file(path, bp, PAGE_CAP);
+    if n < 0 {
+        return FetchRes {
+            ok: false, url: String::from(""), html: String::from(""),
+            status: String::from("cannot read file (missing or not permitted)"),
+        };
+    }
+    let html = packed_to_string(bp, n as usize);
+    return FetchRes {
+        ok: true, url: String::from(""), html: html,
+        status: String::from("local file"),
+    };
+}
+
+// DNS A-record query over UDP (kernel socket syscalls).
+// Returns packed IPv4 (ip4 order) or 0.
+fn dns_resolve(host: &str) -> usize {
+    // IPv4 literal?
+    let mut lit = packed_buf(64);
+    let lp = unsafe { (&raw const lit[0]) as usize };
+    let _w = buf_put_str(lp, 0, host);
+    let ip = parse_ip(lp, host.len() as usize);
+    if ip != 0 {
+        return ip;
+    }
+    // Nameserver: kernel netcfg DNS, else QEMU user-net 10.0.2.3.
+    let mut cfg = packed_buf(128);
+    let cp = unsafe { (&raw const cfg[0]) as usize };
+    let mut ns = ip4(10, 0, 2, 3);
+    if netcfg_get(cp) == 0 {
+        let dns = read_u64(cp + 24) as usize;
+        if dns != 0 {
+            ns = dns;
+        }
+    }
+    let s = sys_call(SYS_SOCKET, 2, 2, 0); // AF_INET, SOCK_DGRAM
+    if s < 0 {
+        return 0;
+    }
+    let si = s as usize;
+    let mut q = packed_buf(512);
+    let qp = unsafe { (&raw const q[0]) as usize };
+    // Header: id 0x4642, RD, qdcount 1.
+    poke(qp, 0, 70u8); poke(qp, 1, 66u8);
+    poke(qp, 2, 1u8); poke(qp, 3, 0u8);
+    poke(qp, 4, 0u8); poke(qp, 5, 1u8);
+    let mut off: usize = 12;
+    let mut start: usize = 0;
+    let hn = host.len() as usize;
+    let mut i: usize = 0;
+    while i <= hn {
+        if i == hn || (host[i as i32] as i32) == 46 {
+            let lab = i - start;
+            if lab == 0 || lab > 63 {
+                let _c = sys_call(SYS_SOCK_CLOSE, si, 0, 0);
+                return 0;
+            }
+            poke(qp, off, lab as u8);
+            off += 1;
+            let mut j = start;
+            while j < i {
+                poke(qp, off, host[j as i32] as u8);
+                off += 1;
+                j += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    poke(qp, off, 0u8); off += 1;
+    poke(qp, off, 0u8); poke(qp, off + 1, 1u8); // A
+    poke(qp, off + 2, 0u8); poke(qp, off + 3, 1u8); // IN
+    off += 4;
+    if sys_call(SYS_CONNECT, si, ns, 53) != 0 {
+        // UDP connect may need a retry while ARP resolves.
+        sleep_ms(100);
+        if sys_call(SYS_CONNECT, si, ns, 53) != 0 {
+            let _c = sys_call(SYS_SOCK_CLOSE, si, 0, 0);
+            return 0;
+        }
+    }
+    let mut tries: usize = 0;
+    let mut sent = false;
+    while tries < 20 {
+        if sys_call(SYS_SEND, si, qp, off) == off as i64 {
+            sent = true;
+            break;
+        }
+        tries += 1;
+        sleep_ms(50);
+    }
+    if !sent {
+        let _c = sys_call(SYS_SOCK_CLOSE, si, 0, 0);
+        return 0;
+    }
+    let mut resp = packed_buf(2048);
+    let rp = unsafe { (&raw const resp[0]) as usize };
+    let mut got: i64 = -1;
+    tries = 0;
+    while tries < 100 {
+        let r = sys_call(SYS_RECV, si, rp, 2048);
+        if r > 0 {
+            got = r;
+            break;
+        }
+        tries += 1;
+        sleep_ms(50);
+    }
+    let _c = sys_call(SYS_SOCK_CLOSE, si, 0, 0);
+    if got < 12 {
+        return 0;
+    }
+    let len = got as usize;
+    let ancount = (peek(rp, 6) as usize) * 256 + (peek(rp, 7) as usize);
+    // Skip question section.
+    let mut o: usize = 12;
+    let qd = (peek(rp, 4) as usize) * 256 + (peek(rp, 5) as usize);
+    let mut qi: usize = 0;
+    while qi < qd {
+        o = dns_skip(rp, len, o);
+        o += 4;
+        qi += 1;
+    }
+    let mut ai: usize = 0;
+    while ai < ancount && o + 12 <= len {
+        o = dns_skip(rp, len, o);
+        if o + 10 > len {
+            break;
+        }
+        let rtype = (peek(rp, o) as usize) * 256 + (peek(rp, o + 1) as usize);
+        let rdlen = (peek(rp, o + 8) as usize) * 256
+            + (peek(rp, o + 9) as usize);
+        let rdata = o + 10;
+        if rtype == 1 && rdlen == 4 && rdata + 4 <= len {
+            return ip4(peek(rp, rdata) as usize,
+                       peek(rp, rdata + 1) as usize,
+                       peek(rp, rdata + 2) as usize,
+                       peek(rp, rdata + 3) as usize);
+        }
+        o = rdata + rdlen;
+        ai += 1;
+    }
+    return 0;
+}
+
+fn dns_skip(p: usize, len: usize, off: usize) -> usize {
+    let mut o = off;
+    loop {
+        if o >= len {
+            return len;
+        }
+        let b = peek(p, o) as usize;
+        if b == 0 {
+            return o + 1;
+        }
+        if b >= 192 {
+            return o + 2;
+        }
+        o += 1usize + b;
+    }
+}
+
+// One HTTP/1.1 GET (no TLS). Follows up to 5 redirects.
+// Body cap PAGE_CAP; chunked and Content-Length decoded;
+// gzip is not requested (Accept-Encoding: identity).
+fn http_get(raw_url: &str) -> FetchRes {
+    let mut current = raw_url.clone();
+    let mut hop = 0;
+    while hop < 6 {
+        hop += 1;
+        let u = url_parse(&current);
+        if u.valid == 0 || u.scheme.clone() != "http" {
+            return FetchRes {
+                ok: false, url: current.clone(), html: String::from(""),
+                status: String::from("bad http URL"),
+            };
+        }
+        let ip = dns_resolve(&u.host.clone());
+        if ip == 0 {
+            let mut st = String::from("DNS lookup failed for ");
+            st.push_str(&u.host.clone());
+            return FetchRes {
+                ok: false, url: current.clone(), html: String::from(""),
+                status: st,
+            };
+        }
+        let port = url_effective_port(&u) as usize;
+        let s = sys_call(SYS_SOCKET, 2, 1, 0); // AF_INET, SOCK_STREAM
+        if s < 0 {
+            return FetchRes {
+                ok: false, url: current.clone(), html: String::from(""),
+                status: String::from("socket failed"),
+            };
+        }
+        let si = s as usize;
+        let mut connected = false;
+        let mut tries: usize = 0;
+        while tries < 50 {
+            let r = sys_call(SYS_CONNECT, si, ip, port);
+            if r == 0 {
+                connected = true;
+                break;
+            }
+            if r == -5 { // EIO: refused
+                break;
+            }
+            tries += 1;
+            sleep_ms(100);
+        }
+        if !connected {
+            let _c = sys_call(SYS_SOCK_CLOSE, si, 0, 0);
+            return FetchRes {
+                ok: false, url: current.clone(), html: String::from(""),
+                status: String::from("connection failed or refused"),
+            };
+        }
+        let mut req = String::from("GET ");
+        req.push_str(&url_request_target(&u));
+        req.push_str(" HTTP/1.1\r\nHost: ");
+        req.push_str(&url_host_header(&u));
+        req.push_str(&("\r\nUser-Agent: FerBrowser/0.5.0 (FerOS; x86_64)"
+            + "\r\nAccept: text/html,*/*;q=0.8"
+            + "\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"));
+        let mut rb = packed_buf(req.len() as usize + 64);
+        let rbp = unsafe { (&raw const rb[0]) as usize };
+        let _w = buf_put_str(rbp, 0, &req);
+        let mut sent: usize = 0;
+        tries = 0;
+        while sent < req.len() as usize && tries < 50 {
+            let r = sys_call(SYS_SEND, si, rbp + sent,
+                             (req.len() as usize) - sent);
+            if r > 0 {
+                sent += r as usize;
+            } else {
+                tries += 1;
+                sleep_ms(50);
+            }
+        }
+        // Read until close / cap / idle timeout (5 s).
+        let cap = PAGE_CAP + 65536;
+        let mut resp = packed_buf(cap);
+        let rp = unsafe { (&raw const resp[0]) as usize };
+        let mut got: usize = 0;
+        let mut idle: usize = 0;
+        while got < cap && idle < 100 {
+            let r = sys_call(SYS_RECV, si, rp + got, cap - got);
+            if r > 0 {
+                got += r as usize;
+                idle = 0;
+            } else if r == 0 {
+                break; // closed
+            } else {
+                idle += 1;
+                sleep_ms(50);
+            }
+        }
+        let _c = sys_call(SYS_SOCK_CLOSE, si, 0, 0);
+        if got == 0 {
+            return FetchRes {
+                ok: false, url: current.clone(), html: String::from(""),
+                status: String::from("empty response"),
+            };
+        }
+        let raw = packed_to_string(rp, got);
+        // Split headers / body.
+        let hend = css_find(&raw, "\r\n\r\n", 0);
+        if hend < 0 {
+            return FetchRes {
+                ok: false, url: current.clone(), html: String::from(""),
+                status: String::from("malformed HTTP response"),
+            };
+        }
+        let head = css_lower(&byt_substr(&raw, 0, hend));
+        let mut body = byt_substr(&raw, hend + 4, raw.len());
+        // Status code: "http/1.1 200 ..."
+        let mut code = 0;
+        let sp = css_find(&head, " ", 0);
+        if sp > 0 && sp + 3 < head.len() {
+            code = ((head[sp + 1] as i32) - 48) * 100
+                + ((head[sp + 2] as i32) - 48) * 10
+                + ((head[sp + 3] as i32) - 48);
+        }
+        if code >= 300 && code < 400 {
+            let loc = header_value(&head, &raw, "location:");
+            if loc.len() == 0 {
+                return FetchRes {
+                    ok: false, url: current.clone(),
+                    html: String::from(""),
+                    status: String::from("redirect without Location"),
+                };
+            }
+            let next = url_resolve(&u, &loc);
+            if next.scheme.clone() == "https" {
+                return FetchRes {
+                    ok: false, url: url_to_string(&next),
+                    html: String::from(""),
+                    status: ""
+                        + "redirects to HTTPS, which is not wired on FerOS yet",
+                };
+            }
+            current = url_to_string(&next);
+            continue;
+        }
+        if css_find(&head, "transfer-encoding:", 0) >= 0
+            && css_find(&head, "chunked", 0) >= 0 {
+            body = decode_chunked(&body);
+        }
+        let mut st = String::from("HTTP ");
+        st.push_str(&br_i32_string(code));
+        st.push_str(" over plain HTTP (no TLS, no subresources)");
+        return FetchRes {
+            ok: code >= 200 && code < 300, url: current.clone(),
+            html: body, status: st,
+        };
+    }
+    return FetchRes {
+        ok: false, url: current.clone(), html: String::from(""),
+        status: String::from("too many redirects"),
+    };
+}
+
+// Header value from the raw head (name matched case-insensitively
+// via the lowered copy; value taken from raw at the same offset).
+fn header_value(head_lower: &str, raw: &str, name: &str) -> String {
+    let at = css_find(head_lower, name, 0);
+    if at < 0 {
+        return String::from("");
+    }
+    let mut i = at + name.len();
+    while i < raw.len() && ((raw[i] as i32) == 32 || (raw[i] as i32) == 9) {
+        i += 1;
+    }
+    let mut j = i;
+    while j < raw.len() && (raw[j] as i32) != 13 && (raw[j] as i32) != 10 {
+        j += 1;
+    }
+    return byt_substr(raw, i, j);
+}
+
+fn decode_chunked(body: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < body.len() {
+        // Chunk size line (hex, optional extensions).
+        let mut size = 0;
+        let mut any = false;
+        while i < body.len() {
+            let c = body[i] as i32;
+            if c == 13 || c == 10 || c == 59 {
+                break;
+            }
+            let d = if c >= 48 && c <= 57 {
+                c - 48
+            } else if c >= 97 && c <= 102 {
+                c - 87
+            } else if c >= 65 && c <= 70 {
+                c - 55
+            } else {
+                -1
+            };
+            if d < 0 {
+                break;
+            }
+            size = size * 16 + d;
+            any = true;
+            i += 1;
+        }
+        while i < body.len() && (body[i] as i32) != 10 {
+            i += 1;
+        }
+        i += 1; // past LF
+        if !any || size == 0 {
+            break;
+        }
+        let end = if i + size <= body.len() { i + size } else { body.len() };
+        out.push_str(&byt_substr(body, i, end));
+        i = end;
+        while i < body.len()
+            && ((body[i] as i32) == 13 || (body[i] as i32) == 10) {
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// Resolve address-bar / link input to a loadable URL string.
+fn normalize_input(input: &str) -> String {
+    let s = css_trim(input);
+    if s.len() == 0 {
+        return String::from("about:home");
+    }
+    if css_find(&s, "://", 0) > 0
+        || br_starts_with(&s, "about:")
+        || br_starts_with(&s, "data:")
+        || br_starts_with(&s, "file:") {
+        return s.clone();
+    }
+    if (s[0] as i32) == 47 {
+        let mut out = String::from("file://");
+        out.push_str(&s);
+        return out;
+    }
+    // Bare host/path: assume plain HTTP (HTTPS not wired yet).
+    let mut out = String::from("http://");
+    out.push_str(&s);
+    return out;
+}
+
+fn fetch_url(url: &str) -> FetchRes {
+    if url == "about:home" || url == "about:blank" {
+        return FetchRes {
+            ok: true, url: url.clone(), html: about_home_html(),
+            status: String::from("built-in page"),
+        };
+    }
+    if url == "about:example" {
+        return FetchRes {
+            ok: true, url: url.clone(), html: example_html(),
+            status: String::from("embedded example.com fixture"),
+        };
+    }
+    if url == "about:about" {
+        return FetchRes {
+            ok: true, url: url.clone(), html: about_about_html(),
+            status: String::from("built-in page"),
+        };
+    }
+    if br_starts_with(url, "about:") {
+        return FetchRes {
+            ok: false, url: url.clone(),
+            html: error_html("Unknown about: page",
+                "This build has about:home, about:example and about:about."),
+            status: String::from("unknown about: page"),
+        };
+    }
+    if br_starts_with(url, "file://") {
+        let path = byt_substr(url, 7, url.len());
+        let mut r = load_file(&path);
+        r.url = url.clone();
+        if !r.ok {
+            r.html = error_html("File not found",
+                "FerBrowser could not read that local file.");
+        }
+        return r;
+    }
+    if br_starts_with(url, "data:text/html") {
+        let comma = css_find(url, ",", 0);
+        if comma >= 0 {
+            let enc = byt_substr(url, comma + 1, url.len());
+            let bytes = url_percent_decode(&enc);
+            return FetchRes {
+                ok: true, url: url.clone(),
+                html: byt_to_string(&bytes),
+                status: String::from("data: URL"),
+            };
+        }
+    }
+    if br_starts_with(url, "https://") {
+        return FetchRes {
+            ok: false, url: url.clone(),
+            html: error_html("HTTPS is not wired on FerOS yet",
+                &("The FerBrowser core fetches HTTPS on Linux via the "
+                + "ecosystem TLS 1.3 client, but that stack is not "
+                + "amalgamated into this FerOS program yet and std::net "
+                + "does not compile for the freestanding target. "
+                + "Plain http://, file:// and about: pages work here.")),
+            status: String::from("HTTPS not wired on FerOS yet"),
+        };
+    }
+    if br_starts_with(url, "http://") {
+        let mut r = http_get(url);
+        if r.html.len() == 0 {
+            let mut detail = String::from("The request failed: ");
+            detail.push_str(&r.status.clone());
+            detail.push_str(".");
+            r.html = error_html("Could not load page", &detail);
+        }
+        return r;
+    }
+    return FetchRes {
+        ok: false, url: url.clone(),
+        html: error_html("Unsupported address",
+            "Use about:, file://, data:text/html or http:// addresses."),
+        status: String::from("unsupported scheme"),
+    };
+}
+
+// ---- rendering + navigation ----
+
+fn br_box_count(page: &Page) -> i32 {
+    let mut n = 0;
+    let mut i = 0;
+    while i < page.lay.kind.len() {
+        if page.lay.kind[i] != 9 {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn raster(page: &mut Page, font: &WebFont, scroll: i32) {
+    // Drop the old cache first (56 MiB heap cap). The core
+    // rasters packed XRGB directly: an RGB Vec<u8> would be
+    // ~12 MiB of 8-byte slots at this viewport.
+    let empty: Vec<u32> = Vec::new();
+    page.px = empty;
+    page.px = pai_raster_packed(&page.doc, &page.cs, font, &page.dl,
+                                VP_W, VP_H, scroll as f64,
+                                page.canvas);
+}
+
+// Parse/style/layout/paint the active tab's stored HTML.
+fn render_active(br: &mut Br, page: &mut Page, font: &WebFont) {
+    let t = br.active;
+    let html = br.tab_html[t].clone();
+    // Free the previous page's arenas before allocating the
+    // new ones (56 MiB heap cap; see raster()).
+    *page = page_blank();
+    page.doc = html_parse(&html);
+    page.cs = sty_compute(&page.doc, VP_W as f64, VP_H as f64);
+    page.lay = lay_document(&page.doc, &page.cs, font,
+                            VP_W as f64, VP_H as f64);
+    page.dl = pai_build(&page.doc, &page.cs, &page.lay);
+    page.canvas = pai_canvas_color(&page.doc, &page.cs);
+    page.page_h = page.lay.page_height as i32;
+    if page.page_h < VP_H {
+        page.page_h = VP_H;
+    }
+    let title = dom_title(&page.doc);
+    if title.len() > 0 {
+        br.tab_title[t] = title;
+    } else {
+        br.tab_title[t] = br.tab_url[t].clone();
+    }
+    let max_scroll = page.page_h - VP_H;
+    if br.tab_scroll[t] > max_scroll {
+        br.tab_scroll[t] = max_scroll;
+    }
+    if br.tab_scroll[t] < 0 {
+        br.tab_scroll[t] = 0;
+    }
+    raster(page, font, br.tab_scroll[t]);
+}
+
+fn hist_push(br: &mut Br, url: &str) {
+    let t = br.active;
+    if br.hist_pos[t] < br.hist_len[t] - 1 {
+        br.hist_len[t] = br.hist_pos[t] + 1; // drop forward entries
+    }
+    if br.hist_len[t] >= MAX_HIST {
+        let mut i = 0;
+        while i < MAX_HIST - 1 {
+            br.hist[t * MAX_HIST + i] =
+                br.hist[t * MAX_HIST + i + 1].clone();
+            i += 1;
+        }
+        br.hist_len[t] = MAX_HIST - 1;
+    }
+    let at = br.hist_len[t];
+    br.hist[t * MAX_HIST + at] = url.clone();
+    br.hist_len[t] = at + 1;
+    br.hist_pos[t] = at;
+}
+
+fn navigate(br: &mut Br, page: &mut Page, font: &WebFont,
+            raw_url: &str, push: bool) {
+    let url = normalize_input(raw_url);
+    br.status = String::from("Loading...");
+    let r = fetch_url(&url);
+    let t = br.active;
+    let final_url = if r.url.len() > 0 { r.url.clone() } else { url.clone() };
+    br.tab_url[t] = final_url.clone();
+    br.tab_html[t] = r.html.clone();
+    br.tab_scroll[t] = 0;
+    if push {
+        hist_push(&mut *br, &final_url);
+    }
+    br.addr = final_url.clone();
+    br.addr_focus = false;
+    br.addr_select_all = false;
+    br.hover_href = String::from("");
+    render_active(&mut *br, &mut *page, font);
+    let mut st = r.status.clone();
+    st.push_str(" — ");
+    st.push_str(&br_i32_string(br_box_count(&*page)));
+    st.push_str(" boxes, ");
+    st.push_str(&br_i32_string(page.page_h));
+    st.push_str(" px tall");
+    br.status = st;
+    print_str("ferbrowser: navigate ");
+    print_str(&final_url);
+    print_str(" title=");
+    print_str(&br.tab_title[t].clone());
+    print_str(" boxes=");
+    print_num(br_box_count(&*page) as usize);
+    print_str("\r\n");
+}
+
+fn go_back(br: &mut Br, page: &mut Page, font: &WebFont) {
+    let t = br.active;
+    if br.hist_pos[t] <= 0 {
+        br.status = String::from("No earlier page in this tab");
+        return;
+    }
+    br.hist_pos[t] -= 1;
+    let url = br.hist[t * MAX_HIST + br.hist_pos[t]].clone();
+    print_str("ferbrowser: back to ");
+    print_str(&url);
+    print_str("\r\n");
+    navigate(&mut *br, &mut *page, font, &url, false);
+}
+
+fn go_forward(br: &mut Br, page: &mut Page, font: &WebFont) {
+    let t = br.active;
+    if br.hist_pos[t] >= br.hist_len[t] - 1 {
+        br.status = String::from("No later page in this tab");
+        return;
+    }
+    br.hist_pos[t] += 1;
+    let url = br.hist[t * MAX_HIST + br.hist_pos[t]].clone();
+    print_str("ferbrowser: forward to ");
+    print_str(&url);
+    print_str("\r\n");
+    navigate(&mut *br, &mut *page, font, &url, false);
+}
+
+fn new_tab(br: &mut Br, page: &mut Page, font: &WebFont, url: &str) {
+    if br.tab_count >= MAX_TABS {
+        br.status = String::from("Tab limit reached (6)");
+        return;
+    }
+    let t = br.tab_count;
+    br.tab_count += 1;
+    br.active = t;
+    br.hist_len[t] = 0;
+    br.hist_pos[t] = -1;
+    br.tab_scroll[t] = 0;
+    print_str("ferbrowser: new tab ");
+    print_num(br.tab_count as usize);
+    print_str("\r\n");
+    navigate(&mut *br, &mut *page, font, url, true);
+}
+
+// Returns false when the last tab closed (app should exit).
+fn close_tab(br: &mut Br, page: &mut Page, font: &WebFont,
+             idx: i32) -> bool {
+    if br.tab_count <= 1 {
+        return false;
+    }
+    let mut i = idx;
+    while i < br.tab_count - 1 {
+        br.tab_url[i] = br.tab_url[i + 1].clone();
+        br.tab_title[i] = br.tab_title[i + 1].clone();
+        br.tab_html[i] = br.tab_html[i + 1].clone();
+        br.tab_scroll[i] = br.tab_scroll[i + 1];
+        br.hist_len[i] = br.hist_len[i + 1];
+        br.hist_pos[i] = br.hist_pos[i + 1];
+        let mut j = 0;
+        while j < MAX_HIST {
+            br.hist[i * MAX_HIST + j] =
+                br.hist[(i + 1) * MAX_HIST + j].clone();
+            j += 1;
+        }
+        i += 1;
+    }
+    br.tab_count -= 1;
+    if br.active >= br.tab_count {
+        br.active = br.tab_count - 1;
+    }
+    br.addr = br.tab_url[br.active].clone();
+    print_str("ferbrowser: close tab, ");
+    print_num(br.tab_count as usize);
+    print_str(" left\r\n");
+    render_active(&mut *br, &mut *page, font);
+    return true;
+}
+
+fn switch_tab(br: &mut Br, page: &mut Page, font: &WebFont, idx: i32) {
+    if idx < 0 || idx >= br.tab_count || idx == br.active {
+        return;
+    }
+    br.active = idx;
+    br.addr = br.tab_url[idx].clone();
+    br.addr_focus = false;
+    print_str("ferbrowser: switch tab ");
+    print_num((idx + 1) as usize);
+    print_str(" ");
+    print_str(&br.tab_url[idx].clone());
+    print_str("\r\n");
+    render_active(&mut *br, &mut *page, font);
+}
+
+fn scroll_to(br: &mut Br, page: &mut Page, font: &WebFont, y: i32) {
+    let max_scroll = page.page_h - VP_H;
+    let mut v = y;
+    if v > max_scroll {
+        v = max_scroll;
+    }
+    if v < 0 {
+        v = 0;
+    }
+    if v != br.tab_scroll[br.active] {
+        br.tab_scroll[br.active] = v;
+        raster(page, font, v);
+    }
+}
+
+// Href of the link under viewport point (x, y), or "".
+fn link_at(page: &Page, x: i32, y: i32, scroll: i32) -> String {
+    let doc_y = (y + scroll) as f64;
+    let fx = x as f64;
+    // Text runs first (inline links have no box of their own).
+    let mut r = 0;
+    while r < page.lay.run_node.len() {
+        let node = page.lay.run_node[r];
+        if node >= 0 && node < page.cs.font_size.len() {
+            let fs = page.cs.font_size[node];
+            if fx >= page.lay.run_x[r]
+                && fx <= page.lay.run_x[r] + page.lay.run_w[r]
+                && doc_y >= page.lay.run_y[r] - fs
+                && doc_y <= page.lay.run_y[r] + fs * 0.35 {
+                let href = ancestor_href(page, node);
+                if href.len() > 0 {
+                    return href;
+                }
+            }
+        }
+        r += 1;
+    }
+    // Atomic/block boxes (image links, block links).
+    let mut b = 0;
+    while b < page.lay.node.len() {
+        if page.lay.kind[b] != 9 {
+            let node = page.lay.node[b];
+            if node >= 0
+                && fx >= page.lay.x[b]
+                && fx <= page.lay.x[b] + page.lay.w[b]
+                && doc_y >= page.lay.y[b]
+                && doc_y <= page.lay.y[b] + page.lay.h[b] {
+                let href = ancestor_href(page, node);
+                if href.len() > 0 {
+                    return href;
+                }
+            }
+        }
+        b += 1;
+    }
+    return String::from("");
+}
+
+fn ancestor_href(page: &Page, node: i32) -> String {
+    let mut n = node;
+    let mut depth = 0;
+    while n >= 0 && depth < 64 {
+        if page.doc.names[n].clone() == "a" {
+            let href = dom_get_attr(&page.doc, n, "href");
+            if href.len() > 0 {
+                return href;
+            }
+        }
+        n = page.doc.parents[n];
+        depth += 1;
+    }
+    return String::from("");
+}
+
+fn follow_link(br: &mut Br, page: &mut Page, font: &WebFont,
+               href: &str) {
+    print_str("ferbrowser: link ");
+    print_str(href);
+    print_str("\r\n");
+    if br_starts_with(href, "#") {
+        br.status = String::from("In-page anchor (not scrolled yet)");
+        return;
+    }
+    // Absolute-scheme hrefs navigate directly (url_resolve
+    // mangles about:example against an about: base).
+    let colon = css_find(href, ":", 0);
+    let slash = css_find(href, "/", 0);
+    if colon > 0 && (slash < 0 || colon < slash) {
+        navigate(&mut *br, &mut *page, font, href, true);
+        return;
+    }
+    let base = url_parse(&br.tab_url[br.active].clone());
+    if base.valid == 1 {
+        let resolved = url_resolve(&base, href);
+        if resolved.valid == 1 {
+            navigate(&mut *br, &mut *page, font, &url_to_string(&resolved), true);
+            return;
+        }
+    }
+    navigate(&mut *br, &mut *page, font, href, true);
+}
+
+// ---- drawing ----
+
+fn draw_button(fb: &mut Fb, theme: &Theme, x: i32, enabled: bool) {
+    let bg = if enabled { theme.button_bg } else { theme.title_bg_unfocused };
+    fb_fill_rect(&mut *fb, x, TOOL_Y + 4, 36, 30, bg);
+    fb_rect(&mut *fb, x, TOOL_Y + 4, 36, 30, theme.button_border);
+}
+
+fn draw(br: &Br, page: &Page, font: &WebFont, theme: &Theme,
+        fb: &mut Fb) {
+    fb_clear(&mut *fb, theme.window_bg);
+    // Title bar.
+    fb_fill_rect(&mut *fb, 0, 0, WIN_W, TITLE_H2, theme.title_bg);
+    let mut title = String::from("FerBrowser — ");
+    title.push_str(&br.tab_title[br.active].clone());
+    let t = br_fit(font, &title, 15.0, 600, WIN_W - 70);
+    let _w = br_text(&mut *fb, font, 12, 19, &t, 15.0, 600, theme.title_fg);
+    fb_fill_rect(&mut *fb, WIN_W - 34, 4, 26, 20, theme.button_bg_pressed);
+    let _x = br_text(&mut *fb, font, WIN_W - 25, 19, "x", 15.0, 600,
+                     theme.title_fg);
+    // Tab strip.
+    fb_fill_rect(&mut *fb, 0, TAB_Y, WIN_W, TAB_H, theme.title_bg_unfocused);
+    let mut i = 0;
+    while i < br.tab_count {
+        let x = 6 + i * (TAB_W + 4);
+        let active = i == br.active;
+        let bg = if active { theme.window_bg } else { theme.button_bg };
+        fb_fill_rect(&mut *fb, x, TAB_Y + 4, TAB_W, TAB_H - 4, bg);
+        if active {
+            fb_fill_rect(&mut *fb, x, TAB_Y + 4, TAB_W, 3, theme.accent);
+        }
+        let label = br_fit(font, &br.tab_title[i].clone(), 13.0, 400,
+                           TAB_W - 34);
+        let _lw = br_text(&mut *fb, font, x + 10, TAB_Y + 22, &label, 13.0,
+                          400, theme.text_fg);
+        let _cw = br_text(&mut *fb, font, x + TAB_W - 18, TAB_Y + 22, "x",
+                          13.0, 400, theme.text_fg);
+        i += 1;
+    }
+    if br.tab_count < MAX_TABS {
+        let x = 6 + br.tab_count * (TAB_W + 4);
+        fb_fill_rect(&mut *fb, x, TAB_Y + 4, 30, TAB_H - 4, theme.button_bg);
+        let _pw = br_text(&mut *fb, font, x + 10, TAB_Y + 23, "+", 16.0, 600,
+                          theme.text_fg);
+    }
+    // Toolbar buttons: back, forward, reload, home.
+    let t = br.active;
+    let can_back = br.hist_pos[t] > 0;
+    let can_fwd = br.hist_pos[t] < br.hist_len[t] - 1;
+    draw_button(&mut *fb, theme, 8, can_back);
+    draw_button(&mut *fb, theme, 48, can_fwd);
+    draw_button(&mut *fb, theme, 88, true);
+    draw_button(&mut *fb, theme, 128, true);
+    let fg = theme.button_fg;
+    let dim = theme.title_fg_unfocused;
+    let cy = TOOL_Y + 19;
+    // Back chevron.
+    let c1 = if can_back { fg } else { dim };
+    fb_line(&mut *fb, 33, cy - 8, 19, cy, c1);
+    fb_line(&mut *fb, 19, cy, 33, cy + 8, c1);
+    fb_line(&mut *fb, 34, cy - 8, 20, cy, c1);
+    fb_line(&mut *fb, 20, cy, 34, cy + 8, c1);
+    // Forward chevron.
+    let c2 = if can_fwd { fg } else { dim };
+    fb_line(&mut *fb, 61, cy - 8, 75, cy, c2);
+    fb_line(&mut *fb, 75, cy, 61, cy + 8, c2);
+    fb_line(&mut *fb, 60, cy - 8, 74, cy, c2);
+    fb_line(&mut *fb, 74, cy, 60, cy + 8, c2);
+    // Reload: circular arrow (octagon arc + arrowhead).
+    let cx = 106;
+    fb_line(&mut *fb, cx - 4, cy - 9, cx + 5, cy - 9, fg);
+    fb_line(&mut *fb, cx + 5, cy - 9, cx + 9, cy - 4, fg);
+    fb_line(&mut *fb, cx + 9, cy - 4, cx + 9, cy + 5, fg);
+    fb_line(&mut *fb, cx + 9, cy + 5, cx + 4, cy + 9, fg);
+    fb_line(&mut *fb, cx + 4, cy + 9, cx - 5, cy + 9, fg);
+    fb_line(&mut *fb, cx - 5, cy + 9, cx - 9, cy + 4, fg);
+    fb_line(&mut *fb, cx - 9, cy + 4, cx - 9, cy - 5, fg);
+    fb_line(&mut *fb, cx - 9, cy - 5, cx - 4, cy - 9, fg);
+    fb_fill_rect(&mut *fb, cx + 2, cy - 13, 8, 4, fg);
+    // Home: roof + walls.
+    let hx = 146;
+    fb_line(&mut *fb, hx - 10, cy - 2, hx, cy - 11, fg);
+    fb_line(&mut *fb, hx, cy - 11, hx + 10, cy - 2, fg);
+    fb_line(&mut *fb, hx - 7, cy - 2, hx - 7, cy + 9, fg);
+    fb_line(&mut *fb, hx + 7, cy - 2, hx + 7, cy + 9, fg);
+    fb_line(&mut *fb, hx - 7, cy + 9, hx + 7, cy + 9, fg);
+    // Address bar.
+    let addr_w = WIN_W - ADDR_X - 10;
+    fb_fill_rect(&mut *fb, ADDR_X, TOOL_Y + 4, addr_w, 30, theme.input_bg);
+    let border = if br.addr_focus { theme.accent } else { theme.input_border };
+    fb_rect(&mut *fb, ADDR_X, TOOL_Y + 4, addr_w, 30, border);
+    if br.addr_focus && br.addr_select_all {
+        let tw = br_text_w(font, &br.addr.clone(), 14.0, 400);
+        let hl = if tw + 12 < addr_w { tw + 12 } else { addr_w - 4 };
+        fb_fill_rect(&mut *fb, ADDR_X + 3, TOOL_Y + 7, hl, 24,
+                     theme.list_highlight);
+    }
+    // Show the tail when the address is longer than the field.
+    let mut shown = br.addr.clone();
+    while br_text_w(font, &shown, 14.0, 400) > addr_w - 24
+        && shown.len() > 4 {
+        shown = byt_substr(&shown, 1, shown.len());
+    }
+    let aw = br_text(&mut *fb, font, ADDR_X + 10, TOOL_Y + 24, &shown, 14.0,
+                     400, theme.text_fg);
+    if br.addr_focus && !br.addr_select_all {
+        fb_fill_rect(&mut *fb, ADDR_X + 12 + aw, TOOL_Y + 9, 2, 20,
+                     theme.accent);
+    }
+    // Viewport: blit cached raster.
+    if page.px.len() >= VP_W * VP_H {
+        let mut y = 0;
+        while y < VP_H {
+            let row = y * VP_W;
+            let dst = (VP_Y + y) * WIN_W;
+            let mut x = 0;
+            while x < VP_W {
+                fb.px[dst + x] = page.px[row + x];
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+    // Scrollbar.
+    fb_fill_rect(&mut *fb, VP_W, VP_Y, WIN_W - VP_W, VP_H,
+                 theme.title_bg_unfocused);
+    if page.page_h > VP_H {
+        let thumb_h = VP_H * VP_H / page.page_h;
+        let th = if thumb_h < 28 { 28 } else { thumb_h };
+        let max_scroll = page.page_h - VP_H;
+        let ty = VP_Y + (VP_H - th) * br.tab_scroll[br.active]
+            / max_scroll;
+        fb_fill_rect(&mut *fb, VP_W + 2, ty, WIN_W - VP_W - 4, th,
+                     theme.button_bg);
+    }
+    // Status bar.
+    fb_fill_rect(&mut *fb, 0, STATUS_Y, WIN_W, WIN_H - STATUS_Y,
+                 theme.taskbar_bg);
+    let status = if br.hover_href.len() > 0 {
+        br.hover_href.clone()
+    } else {
+        br.status.clone()
+    };
+    let sfit = br_fit(font, &status, 13.0, 400, WIN_W - 190);
+    let _sw = br_text(&mut *fb, font, 12, STATUS_Y + 19, &sfit, 13.0, 400,
+                      theme.taskbar_fg);
+    let mut right = br_i32_string(br.tab_scroll[br.active]);
+    right.push_str(" / ");
+    right.push_str(&br_i32_string(page.page_h - VP_H));
+    right.push_str(" px");
+    let rw = br_text_w(font, &right, 13.0, 400);
+    let _rw = br_text(&mut *fb, font, WIN_W - 12 - rw, STATUS_Y + 19, &right,
+                      13.0, 400, theme.taskbar_fg);
+}
+
+fn present(fb: &Fb, win: usize) {
+    let shm = disp_shm_va();
+    let total = (fb.w * fb.h) as usize;
+    let mut i: usize = 0;
+    while i + 1 < total {
+        let pair = (fb.px[i as i32] as u64)
+            | ((fb.px[(i + 1) as i32] as u64) << 32);
+        write_u64(shm + i * 4, pair);
+        i += 2;
+    }
+    if i < total {
+        write_u32(shm + i * 4, fb.px[i as i32]);
+    }
+    // Damage in horizontal strips: one 960x640 damage rect
+    // never reached the scanout (window stayed black while
+    // the server held correct pixels); strips composite and
+    // flush incrementally.
+    let mut sy: usize = 0;
+    while sy < WIN_H as usize {
+        let _d = disp_damage(win, 0, sy, WIN_W as usize, 80);
+        sy += 80;
+        sleep_ms(20);
+    }
+}
+
+// ---- input ----
+
+// Returns false when the app should exit.
+fn on_click(br: &mut Br, page: &mut Page, font: &WebFont,
+            x: i32, y: i32) -> bool {
+    if y < TITLE_H2 {
+        if x >= WIN_W - 34 && x < WIN_W - 8 && y >= 4 && y < 24 {
+            print_str("ferbrowser: close box, exiting\r\n");
+            return false;
+        }
+        return true;
+    }
+    if y >= TAB_Y && y < TAB_Y + TAB_H {
+        let mut i = 0;
+        while i < br.tab_count {
+            let tx = 6 + i * (TAB_W + 4);
+            if x >= tx && x < tx + TAB_W {
+                if x >= tx + TAB_W - 24 {
+                    return close_tab(&mut *br, &mut *page, font, i);
+                }
+                switch_tab(&mut *br, &mut *page, font, i);
+                return true;
+            }
+            i += 1;
+        }
+        let px = 6 + br.tab_count * (TAB_W + 4);
+        if x >= px && x < px + 30 && br.tab_count < MAX_TABS {
+            new_tab(&mut *br, &mut *page, font, "about:home");
+        }
+        return true;
+    }
+    if y >= TOOL_Y && y < TOOL_Y + TOOL_H {
+        if x >= 8 && x < 44 {
+            go_back(&mut *br, &mut *page, font);
+        } else if x >= 48 && x < 84 {
+            go_forward(&mut *br, &mut *page, font);
+        } else if x >= 88 && x < 124 {
+            let url = br.tab_url[br.active].clone();
+            print_str("ferbrowser: reload ");
+            print_str(&url);
+            print_str("\r\n");
+            navigate(&mut *br, &mut *page, font, &url, false);
+        } else if x >= 128 && x < 164 {
+            navigate(&mut *br, &mut *page, font, "about:home", true);
+        } else if x >= ADDR_X {
+            br.addr_focus = true;
+            br.addr_select_all = true;
+        }
+        return true;
+    }
+    if y >= VP_Y && y < VP_Y + VP_H {
+        br.addr_focus = false;
+        br.addr_select_all = false;
+        if x >= VP_W {
+            // Scrollbar jump.
+            if page.page_h > VP_H {
+                let frac = (y - VP_Y) as f64 / (VP_H as f64);
+                scroll_to(&mut *br, &mut *page, font,
+                          (frac * ((page.page_h - VP_H) as f64)) as i32);
+            }
+            return true;
+        }
+        let href = link_at(&*page, x, y - VP_Y, br.tab_scroll[br.active]);
+        if href.len() > 0 {
+            follow_link(&mut *br, &mut *page, font, &href);
+        }
+        return true;
+    }
+    return true;
+}
+
+fn on_key(br: &mut Br, page: &mut Page, font: &WebFont, key: usize) {
+    // Ctrl shortcuts (ASCII control codes from the display server).
+    if key == 20 { // Ctrl+T
+        new_tab(&mut *br, &mut *page, font, "about:home");
+        return;
+    }
+    if key == 12 { // Ctrl+L
+        br.addr = br.tab_url[br.active].clone();
+        br.addr_focus = true;
+        br.addr_select_all = true;
+        return;
+    }
+    if key == 18 { // Ctrl+R
+        let url = br.tab_url[br.active].clone();
+        navigate(&mut *br, &mut *page, font, &url, false);
+        return;
+    }
+    if br.addr_focus {
+        if key == 10 || key == 13 {
+            let input = br.addr.clone();
+            navigate(&mut *br, &mut *page, font, &input, true);
+        } else if key == 27 {
+            br.addr = br.tab_url[br.active].clone();
+            br.addr_focus = false;
+            br.addr_select_all = false;
+        } else if key == 8 || key == 127 {
+            if br.addr_select_all {
+                br.addr = String::from("");
+                br.addr_select_all = false;
+            } else if br.addr.len() > 0 {
+                br.addr = byt_substr(&br.addr.clone(), 0,
+                                     br.addr.len() - 1);
+            }
+        } else if key >= 32 && key < 127 {
+            let mut ch: Vec<u8> = Vec::new();
+            ch.push(key as u8);
+            if br.addr_select_all {
+                br.addr = byt_to_string(&ch);
+                br.addr_select_all = false;
+            } else {
+                br.addr.push_str(&byt_to_string(&ch));
+            }
+        }
+        return;
+    }
+    let scroll = br.tab_scroll[br.active];
+    if key == KEY_PAGE_DOWN {
+        scroll_to(&mut *br, &mut *page, font, scroll + VP_H - 48);
+    } else if key == KEY_PAGE_UP {
+        scroll_to(&mut *br, &mut *page, font, scroll - VP_H + 48);
+    } else if key == KEY_DOWN {
+        scroll_to(&mut *br, &mut *page, font, scroll + 48);
+    } else if key == KEY_UP {
+        scroll_to(&mut *br, &mut *page, font, scroll - 48);
+    } else if key == KEY_HOME {
+        scroll_to(&mut *br, &mut *page, font, 0);
+    } else if key == KEY_END {
+        scroll_to(&mut *br, &mut *page, font, page.page_h);
+    } else if key == 32 {
+        scroll_to(&mut *br, &mut *page, font, scroll + VP_H - 48);
+    }
+}
+
+fn main() {
+    // Heap scratch (stack arrays alias locals; see gui-apps).
+    let mut scratch_vec: Vec<u64> = Vec::new();
+    let mut si: usize = 0;
+    while si < 1024 {
+        scratch_vec.push(0u64);
+        si += 1;
+    }
+    let bp: usize = unsafe { (&raw const scratch_vec[0]) as usize };
+    init_scratch(bp);
+    if disp_connect(WIN_W as usize, WIN_H as usize) != 0 {
+        print_str("ferbrowser: cannot connect to display server\r\n");
+        exit(1);
+    }
+    let win = disp_create_window(32, 56, WIN_W as usize, WIN_H as usize,
+                                 "FerBrowser");
+    if win < 0 {
+        print_str("ferbrowser: create window failed\r\n");
+        exit(1);
+    }
+    print_str("ferbrowser: window up\r\n");
+    let theme = theme_default();
+    let font = fnt_load();
+    let mut fb = fb_new(WIN_W, WIN_H);
+    let mut br = br_new();
+    let mut page = page_blank();
+    // Optional initial URL from argv[1].
+    let mut initial = String::from("about:home");
+    if argc() > 1 {
+        let p = argv_ptr(1);
+        if p != 0 {
+            initial = packed_to_string(p, buf_len(p));
+        }
+    }
+    navigate(&mut br, &mut page, &font, &initial, true);
+    draw(&br, &page, &font, &theme, &mut fb);
+    present(&fb, win as usize);
+    sleep_ms(300);
+    present(&fb, win as usize); // first damage can race server composite
+
+    let mut msg_vec: Vec<u64> = Vec::new();
+    let mut mi: usize = 0;
+    while mi < 128 {
+        msg_vec.push(0u64);
+        mi += 1;
+    }
+    let msg: usize = unsafe { (&raw const msg_vec[0]) as usize };
+    let mut dragging_scroll = false;
+    loop {
+        let op = disp_poll(msg);
+        if op < 0 {
+            print_str("ferbrowser: display server gone, exiting\r\n");
+            exit(0);
+        }
+        if op == 0 {
+            sleep_ms(10);
+            continue;
+        }
+        let mut redraw = false;
+        if op == 8 {
+            let x = get_i16(msg, 5) as i32;
+            let y = get_i16(msg, 7) as i32;
+            let kind = peek(msg, 10) as usize;
+            if kind == 1 {
+                if x >= VP_W && y >= VP_Y && y < VP_Y + VP_H {
+                    dragging_scroll = true;
+                }
+                if !on_click(&mut br, &mut page, &font, x, y) {
+                    exit(0);
+                }
+                redraw = true;
+            } else if kind == 2 {
+                dragging_scroll = false;
+            } else if kind == 0 && dragging_scroll {
+                if page.page_h > VP_H {
+                    let frac = (y - VP_Y) as f64 / (VP_H as f64);
+                    let max_s = page.page_h - VP_H;
+                    scroll_to(&mut br, &mut page, &font,
+                              (frac * (max_s as f64)) as i32);
+                    redraw = true;
+                }
+            } else if kind == 3 {
+                // Hover: link preview in the status bar.
+                let mut href = String::from("");
+                if x < VP_W && y >= VP_Y && y < VP_Y + VP_H {
+                    href = link_at(&page, x, y - VP_Y,
+                                   br.tab_scroll[br.active]);
+                }
+                if href.clone() != br.hover_href.clone() {
+                    br.hover_href = href;
+                    redraw = true;
+                }
+            }
+        } else if op == 9 {
+            let key = get_u32(msg, 5);
+            if key == 23 { // Ctrl+W
+                let act = br.active;
+                if !close_tab(&mut br, &mut page, &font, act) {
+                    print_str("ferbrowser: last tab closed, exiting\r\n");
+                    exit(0);
+                }
+            } else {
+                on_key(&mut br, &mut page, &font, key);
+            }
+            redraw = true;
+        } else if op == 10 {
+            print_str("ferbrowser: close requested, exiting\r\n");
+            exit(0);
+        }
+        if redraw {
+            draw(&br, &page, &font, &theme, &mut fb);
+            present(&fb, win as usize);
+        }
+    }
+}
